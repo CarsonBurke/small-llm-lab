@@ -195,6 +195,25 @@ classify the answer by which algorithm's output it equals exactly:
 
 This is the only training-time trajectory available.
 
+**Result (2026-10-29, `postraining/runs/ljepa_mech_behaviour_v1_20261029`,
+`mech_behaviour`, dev bench outcomes only).** Rates are the share of wrong
+deterministic answers in a class, against the swapped-answer chance rate (20
+draws). At r15438 iteration 12000 unless stated:
+- place_value: off-by-one place is .63 against .17 at iteration 0. By
+  iteration 12000 one wrong answer is left.
+- add_or_sub: operand echo .42 against .00.
+- div: the unreduced fraction .48 against .00.
+- round: the wrong rounding direction (the round-up bit) .36 against .00.
+- kth_biggest: off-by-one k .39 against .11, the extreme .18 against .07.
+- gcd: the smaller operand .70 against .01 (.39 at iteration 6000).
+- div_remainder: echo .18 against .01.
+- add_sub_multiple: prefix-frontier .09 against .04 and echo .34 against .23,
+  but sub-expression ("tree") values .12 against .13, at chance.
+- linear_1d: no class above chance.
+- sort: duplicates are .51 against .52. Structural classes do not depend on
+  the prompt, so this null cannot separate them; it is uninformative here.
+These are behavioural motivation for §4's hypotheses, not mechanism evidence.
+
 ### 4.1 numbers__place_value ("What is the P digit of N?")
 
 Variables: place index k (units = 0), length L, index from the left L−1−k,
@@ -395,6 +414,50 @@ set:
   the full probe. Per-variable subspaces (the row spaces of the probe weights,
   orthonormalised) are exported for step 5.
 
+**Result (2026-10-29, `postraining/runs/ljepa_mech_probes_v2_20261029`, report
+`ljepa_mech_probe_report_v2_20261029/report.json`).** 512 dev prompts per
+module per checkpoint; train N 264-456 per (module, target, split), recorded
+per cell in the report. The template split did not run for place_value
+`place` (held-out templates carry places the train rows lack), for div (one
+held-out template too few) or for place_value `length` and sort `n` on the
+range split. The table is held-out-template accuracy (range for div), r15438
+at iteration 12000 against the parent: P is the best prompt-state cell
+(q_last or `<think>`), T the best slot cell, z the best z_s, A the best
+answer-side cell. Selectivity is in the report.
+
+| module | target | kind | majority / surface | parent P / T / z | r15438 P / T / z / A |
+|---|---|---|---|---|---|
+| place_value | digit | computed | .14 / .39 | .17 / .98 / .98 | .17 / .98 / .94 / .99 |
+| place_value | left_index | computed | .01 / .02 | .44 / .93 / .89 | .43 / .88 / .80 / .88 |
+| add_or_sub | negative | computed | .49 / .64 | .60 / .94 / .94 | .57 / .90 / .90 / .88 |
+| div | negative (range) | computed | .45 / .54 | .58 / 1.00 / 1.00 | .58 / 1.00 / 1.00 / 1.00 |
+| sort | first_index | computed | .26 / .20 | .30 / .45 / .41 | .32 / .56 / .45 / .50 |
+| round | exponent | explicit | .00 / .77 | .35 / .66 / .50 | .29 / .61 / .57 / .57 |
+| round | round_up | computed | .42 / .75 | .59 / .66 / .55 | .64 / .66 / .61 / .67 |
+| kth_biggest | k | explicit | .19 / 1.00 | .14 / .74 / .22 | .19 / .84 / .40 / .89 |
+| gcd | gcd_mod10 | computed | .09 / .35 | .43 / .53 / .51 | .44 / .48 / .44 / .48 |
+| pair | answer_code | computed | .00 / .40 | .68 / .70 / .65 | .68 / .65 / .63 / .67 |
+| linear_1d, linear_2d, add_sub_multiple, div_remainder | mod-10 intermediates | computed | ≈ .1 | ≈ majority | ≈ majority (≤ .27) |
+
+What this shows, and what it does not:
+- Several computed variables are linearly decodable at the slots (and from z)
+  far above the prompt state: the place_value digit and left index, the sign
+  of add_or_sub and div, and less strongly sort's first index. Slot positions
+  attend to the question, so "above the prompt state" means computed at the
+  slot positions, not necessarily carried forward by z.
+- **The codes are mostly present at the parent.** The place_value digit is
+  .98 at the parent's slots 1-4, where the parent answers place_value .635.
+  RL did not create these codes. Whether RL made the answer *use* them is
+  C1's question.
+- **Decodability is not use.** r15412 at iteration 7500 answers place_value
+  .967, but its slot digit code falls to .52 (template split), while its
+  answer side reads the digit at .98. Correlationally, at least one
+  checkpoint answers place_value without a strong linear digit code in its
+  thoughts.
+- The weak modules (linear, add_sub_multiple, div_remainder) show no
+  intermediate above majority anywhere, consistent with §4.7's
+  pre-registered low causal power.
+
 ### 5.3 Causal tests (step 5, the core)
 
 Common design:
@@ -448,6 +511,20 @@ Common design:
   state? Use two multi-label "candidate present" probes: their joint positives
   against independence, and the prototype logits of z for each candidate's
   first token.
+
+**C2 result (2026-10-29, `postraining/runs/ljepa_mech_superposition_v1_20261029`,
+group run of the capture: 128 prompts per module, 16 draws).** At every
+checkpoint and module the draws barely change the answer distribution:
+I(s; c) is 0.001-0.037 nats against a shuffle null of 0.6-1.6. Separate
+sampled trajectories, each committed to a candidate, are **refuted**. The
+uncertainty sits within one state: the per-draw entropy at r15438 is 0.80
+(kth_biggest), 0.76 (closest), 1.37 (linear_2d) and 0.01 (place_value). The
+sampled reward equals the per-draw target probability and the deterministic
+run's (for example div .35 / .36 / .36), so reward variance comes from
+decoding the answer latents, not from the thought draws. Not separated yet:
+whether the within-state spread is thought content (several candidates coded
+at once) or the decoder's temperature over one code. That needs the
+representation check above.
 
 **C3. KV / causal-path patches (latest-z recurrence against a persistent scratchpad).**
 - Thoughts reach the answer only through attention (§1). Three paths are
@@ -526,6 +603,52 @@ A family whose MDE is larger than the effect size plausible from necessity v2
 requires the exact-counterfactual rate to beat both the random-subspace and
 the matched-magnitude controls under Holm.
 
+#### C1 job 1 (pre-registered 2026-10-29, before any C1 outcome)
+
+Built mechanically by `mech_c1_spec` (snapshot `mech_c1_v2_20261029`, commit
+ea6c4f8) into `postraining/runs/ljepa_mech_probe_report_v2_20261029/c1_spec.json`,
+from the probe report's site rule and necessity v2's outcomes at r15438.
+- **Primary checkpoint:** r15438 at iteration 12000 only. parent and r15412
+  at iteration 7500 run the same specs as secondary (not in the family).
+  r15482 at iteration 1500 (historical, retired estimator) is not run.
+- **Holm family:** 10 specs × 2 controls (random subspace, matched
+  magnitude) = **20** contrasts, familywise α = 0.05. Each contrast is the
+  exact counterfactual rate under the probe swap against the control,
+  exact two-sided McNemar.
+- **Sites:** the most selective slot cell on the held-out template split
+  (range where the template split did not run), excluding block4 and h at
+  slot 7. **Rank:** the smallest r ∈ {1, 2, 4, 8} within 0.02 of the full
+  probe, else min(classes − 1, 8). Caveat: the rank curves were measured in
+  standardised coordinates, and the swap's U is the raw-coordinate row
+  space, so a rank below classes − 1 transfers only approximately.
+- **Power rule:** the MDE is exact McNemar at α/20 = 0.0025 (Holm's first
+  step), power 0.8, control rate p0 = 0.02, assuming independent paired
+  outcomes. The ceiling is necessity v2's single-slot foreign-swap change rate
+  at the site's slot, among r15438's control-correct prompts. It is lenient:
+  donors are mostly other modules, any change counts, and it is a point
+  estimate. A spec is **underpowered** when ceiling − p0 < MDE. The job
+  applies this rule at its actual N and also reports the MDE at the observed
+  control rates. Expected N = pool × the capture's det accuracy × the donor
+  pairing rate.
+
+| spec | site (slot, layer) | split | rank | probe acc / selectivity | ceiling (N) | expected N | MDE | label |
+|---|---|---|---|---|---|---|---|---|
+| pv_place | 1, block4 | range | 4 | .98 / .76 | .000 (255) | ~1200 | .030 | underpowered |
+| pv_left_index | 4, block3 | template | 4 | .87 / .81 | .188 (255) | ~1250 | .030 | — |
+| pv_digit | 3, input | template | 8 | .97 / .81 | .227 (255) | ~1275 | .030 | — |
+| pv_length | 0, z | template | 1 | 1.00 / .43 | .000 (255) | ~1100 | .0325 | underpowered |
+| sort_descending | 5, h | template | 1 | .98 / .56 | .318 (88) | ~487 | .0525 | — |
+| sort_first_index | 1, block3 | template | 2 | .56 / .31 | .045 (88) | ~487 | .0525 | underpowered |
+| div_negative | 4, block4 | range | 1 | .93 / .41 | .172 (93) | ~488 | .0525 | — |
+| addsub_negative | 2, block1 | template | 1 | .88 / .50 | .000 (42) | ~213 | .095 | underpowered |
+| round_round_up | 3, block1 | template | 1 | .64 / .28 | .106 (104) | ~577 | .0475 | — |
+| round_exponent | 6, h | template | 8 | .61 / .60 | .144 (104) | ~577 | .0475 | — |
+
+The four underpowered specs stay in the family of 20 as pre-registered;
+dropping them now, after seeing which are underpowered, would change the family
+after the fact. A "—" label means only that the lenient ceiling does not rule
+the spec out; it does not mean adequately powered.
+
 ### 5.4 Constraint: no BPTT across thinking steps
 
 - Nothing in this study trains, and nothing propagates gradients backward
@@ -575,7 +698,7 @@ Status ∈ {untested, supported, refuted, inconclusive, underpowered}.
 | LIN-collect / LIN-elim / LIN-prior | linear_1d/2d | collected A, B (det) decodable; wrong answers = prior or echo | probes, behavioural | accuracy 12–14%, thoughts null | — | underpowered (causal) |
 | REM-quot / REM-longdiv | div_remainder | q or partial remainders decodable | probes | accuracy 3.5% | — | underpowered (causal) |
 | GCD-euclid / GCD-small | gcd | Euclid chain against the smaller operand or a factor | probes, behavioural, C1 | — | — | untested |
-| SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | — | decoder temperature, rather than thought content, spreads mass | untested |
+| SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | I(s; c) 0.001-0.037 nats against a 0.6-1.6 shuffle null; per-draw entropy up to 1.37; sampled reward = per-draw target probability | decoder temperature, rather than thought content, spreads mass | separate trajectories refuted; one-state superposition inconclusive (content against temperature untested) |
 | KV-SCRATCH | all | KV-only patch carries the effect; latest-only hurts | C3 | — | — | untested |
 | KV-RECUR | all | recurrence-only patch carries the effect; latest-only is harmless | C3 | — | — | untested |
 | BASIN | all | answer invariant out to α·σ along random directions, then jumps to a frontier candidate | C4 | — | the std head simply keeps σ below the basin radius | untested |
