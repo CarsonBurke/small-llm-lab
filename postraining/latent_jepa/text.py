@@ -506,7 +506,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
                     think_override: Tensor | None = None, thought_noise: bool = True,
-                    answer_noise: bool = True, static_kv: bool = True) -> EpisodeRollout:
+                    answer_noise: bool = True, static_kv: bool = False) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -553,6 +553,11 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     (decoded and fed back as z is; a sampled decoder still draws its token). Either way every Gaussian draw is still taken from
     ``generator``, so the answer draws stay the control's, draw for draw
     (common random numbers).
+
+    ``static_kv``: one-latent steps replay CUDA graphs over static caches
+    (``decode.StaticDecoder``; the eager kernels at the eager shapes, so the
+    eager result) instead of growing dict caches. Opt-in, for rl.py
+    (``TextEnv.static_kv``); a branch point past step 0 keeps dict caches.
 
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact

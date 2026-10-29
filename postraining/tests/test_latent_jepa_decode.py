@@ -1,10 +1,11 @@
 """Static-KV decoding (``latent_jepa.decode``) against the dict-cache
 rollout it replaces.
 
-Tolerances, fixed before measurement. The actor is IEEE fp32; the static
-step changes only the step attention's key range (all ``max_len`` keys,
-the unwritten ones masked, instead of exactly the written ones), so the
-two paths differ by fp32 summation order at most:
+Tolerances, fixed before measurement. The actor is IEEE fp32. Every
+attention reads exactly the keys written so far (views of the static
+buffers, with the dict caches' shapes and values) through the same
+kernels, so the two paths can differ at most by a kernel's response to a
+strided view:
 
 - per tensor, max |static - eager| <= ``ATOL_SCALE`` * max(1, max |eager|)
   for the predictor's mu and hidden state, the decoder's logits and log
@@ -15,14 +16,16 @@ two paths differ by fp32 summation order at most:
 - the noise draws equal bitwise: the generator is consumed in the same
   order by the same kernels.
 
-The CUDA graph path is held to the same tolerances on the real checkpoint
-and batch shape by the CUDA tests at the end (run through mlq)."""
+The CUDA graph path is held to the same tolerances by the CUDA tests at
+the end (run through mlq); on the real checkpoint and batch the in-run
+measurement (perf_ljepa_20261029/tools/step_parity.py) is bitwise."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
+from postraining.latent_jepa import decode as D
 from postraining.latent_jepa import policy as P
 from postraining.latent_jepa import vocab as V
 from postraining.latent_jepa.decode import StaticDecoder, static_decoder
@@ -135,6 +138,47 @@ def test_a_decoder_is_kept_per_model_row_count_and_column_bucket():
     assert longer.length > window and longer.length % 32 == 0 and longer is static_decoder(model, 4, longer.length)
 
 
+def test_only_the_two_most_recent_decoders_are_kept():
+    model, _ = model_and_decoder()
+    a, b = static_decoder(model, 2, 1), static_decoder(model, 3, 1)
+    assert static_decoder(model, 2, 1) is a  # a is now the most recent
+    static_decoder(model, 4, 1)  # drops b, the least recent
+    assert static_decoder(model, 2, 1) is a and static_decoder(model, 3, 1) is not b
+
+
+def test_static_decoding_is_opt_in():
+    import inspect
+
+    from postraining.latent_jepa.env import TextEnv
+    assert inspect.signature(episode_rollout).parameters["static_kv"].default is False
+    assert inspect.signature(TextEnv).parameters["static_kv"].default is False
+
+
+def _prefilled(model, rows=2):
+    tokens, key_valid, positions = _left_pad([[1, 2, 3]] * rows, V.PAD, "cpu")
+    caches = model.new_caches()
+    model.predict(model.encode(tokens), caches=caches, positions=positions, mask=padded_mask(key_valid))
+    return caches, key_valid
+
+
+def test_static_decoding_refuses_autocast_and_hooks():
+    """A graph cannot read autocast's weight-cast cache, and would run a
+    hook once, at capture: both are refused, never silently mishandled."""
+    model, _ = model_and_decoder()
+    with torch.no_grad():
+        caches, key_valid = _prefilled(model)
+        dec = StaticDecoder(model, 2)
+        with torch.autocast("cpu", torch.bfloat16), pytest.raises(ValueError, match="autocast"):
+            dec.load(caches, key_valid)
+        handle = model.predictor.blocks[0].register_forward_hook(lambda *_: None)
+        try:
+            with pytest.raises(ValueError, match="hooks"):
+                dec.load(caches, key_valid)
+        finally:
+            handle.remove()
+        dec.load(caches, key_valid)
+
+
 @pytest.mark.parametrize("think", [False, True])
 def test_a_padded_batch_may_write_more_columns_than_the_window(think):
     """Rows are left-padded to the longest prompt and each stops at its own
@@ -192,3 +236,25 @@ def test_cuda_graph_reads_in_place_updates_and_recaptures_moved_weights():
     blk = model.predictor.blocks[0]
     blk.qkv.weight = torch.nn.Parameter(blk.qkv.weight.detach() * 1.1)
     compare(*both())
+
+
+@cuda
+def test_cuda_graphs_are_captured_again_when_the_matmul_precision_changes():
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, decoder = model_and_decoder(5)
+    model, decoder = model.cuda(), decoder.cuda()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False).cuda()
+
+    def run(static):
+        return episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=4, think=True,
+                               generator=torch.Generator("cuda").manual_seed(1), static_kv=static)
+
+    run(True)
+    dec = next(iter(D._DECODERS[model].values()))
+    before = dict(dec.graphs)
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        compare(run(True), run(False))
+        assert all(dec.graphs[n] is not before[n] for n in before if n in dec.graphs)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = False

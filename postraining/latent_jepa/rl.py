@@ -196,7 +196,7 @@ from postraining.rollout_report import LABELS, _pick_key, purge_rollout_samples_
 from . import policy as P
 from .action_derivatives import REPLAY_TOLERANCE, action_derivatives, check_replay
 from .critic import CODECS, Critic, critic_loss, sequence
-from .decode import DECODE_SCHEMA
+from .decode import DECODE_SCHEMA, EAGER_DECODE_SCHEMA
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import maxrl_coefficients
@@ -1668,6 +1668,7 @@ def main(argv=None):
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
+    env.static_kv = args.arm == "latent"  # latent rollouts on static caches and CUDA graphs (``decode``)
     if args.credit_region == "think" and args.arm == "token":
         raise SystemExit("--credit-region think is a latent-arm option")
     parents = {"pretrain": pre.digest}
@@ -1713,7 +1714,7 @@ def main(argv=None):
         value_head = P.BackboneQ(base).to(device)
         copied = P.check_critic_copy(value_head, base, actor)
     contract = {"stage": "rl", "arm": args.arm, **env.contract(), "precision": ACTOR_PRECISION,
-                "decode": DECODE_SCHEMA if args.arm == "latent" else "dict_kv_eager/v1",
+                "decode": DECODE_SCHEMA if env.static_kv else EAGER_DECODE_SCHEMA,
                 "model": pre.contract["config" if args.arm == "latent" else "token"],
                 "parents": parents, "critic_gate_pass": gate_pass, "prompt_plan": plan.contract(),
                 "policy": std_head.contract() | {"std_lr": args.std_lr, "std_trained": args.estimator in STD_TRAINED,

@@ -272,10 +272,12 @@ class TextEnv:
     think_roles = roles
     default_max_branch = 4
 
-    def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0):
+    def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False):
         if think < 0 or think and corpus.slots:
             raise ValueError("free thinking slots go on a corpus without forced slots")
         self.corpus, self.vocab, self.max_answer, self.think = corpus, corpus.vocab, max_answer, think
+        # Latent rollouts on static caches and CUDA graphs (``decode``): rl.py's, recorded in its contract.
+        self.static_kv = static_kv
         self.slots = corpus.slots + think  # every prompt's slot count
         self.train = self._pool(corpus.splits["train"]).fitting(corpus.seq_len, self.slots)
         self.dev = self._pool(corpus.splits["dev"]).fitting_as_bytes(corpus.seq_len, self.slots)
@@ -320,7 +322,7 @@ class TextEnv:
                              prefix=prefix, forced=forced, bottleneck=bottleneck, noise_at=noise_at, std=std,
                              think=bool(self.think), decode_generator=decode_generator, horizon=horizon,
                              think_forced=think_forced, think_override=think_override, thought_noise=thought_noise,
-                             answer_noise=answer_noise)
+                             answer_noise=answer_noise, static_kv=self.static_kv)
         return Rollout(prompts, ro.prompt_latents, ro.prompt_valid, ro.latents, ro.means, ro.noise, ro.tokens,
                        ro.valid, ro.rewards, ro.answers, ro.group, ro.valid.clone(), ro.think, ro.think_means,
                        ro.think_noise, ro.prompt_tokens)

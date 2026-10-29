@@ -23,16 +23,24 @@ holds it to a tolerance; the in-run measurement is bitwise). A graph per
 column costs one capture per column the run reaches; the graphs share one
 memory pool, and are replayed one at a time.
 
-A graph reads the model's parameters by address: the graphs are kept per
-(model, rows, length) and, checked at each ``load`` (once per rollout),
-dropped when any parameter or buffer has moved (an optimizer that replaces
-rather than updates a tensor). In-place updates (every optimizer step,
-``load_state_dict``) are read by the next replay.
+A graph freezes what its capture read on the host. Checked at each
+``load`` (once per rollout), the graphs are dropped and captured again
+when any parameter or buffer has moved (an optimizer that replaces rather
+than updates a tensor) or the matmul precision or determinism setting has
+changed; in-place updates (every optimizer step, ``load_state_dict``) are
+read by the next replay. What a graph cannot honour is refused: autocast
+(its weight-cast cache lives outside the graph) and module hooks (they
+would run once, at capture).
+
+The path is opt-in (``episode_rollout(static_kv=True)``, which ``rl.py``
+selects through ``TextEnv.static_kv`` and records as ``DECODE_SCHEMA``):
+every other caller keeps the dict-cache path its results were made with.
 """
 
 from __future__ import annotations
 
 import weakref
+from collections import OrderedDict
 
 import torch
 from torch import Tensor
@@ -40,6 +48,7 @@ from torch import Tensor
 # The rollout's execution contract: recorded with the run, so a change of
 # decode path is a contract change, never silent.
 DECODE_SCHEMA = "static_kv_cuda_graph_per_column/v2"
+EAGER_DECODE_SCHEMA = "dict_kv_eager/v1"
 
 
 class StaticKV:
@@ -84,7 +93,7 @@ class StaticDecoder:
         self.fed = torch.zeros(rows, 1, cfg.latent_dim, dtype=p.dtype, device=p.device)
         self.positions = torch.zeros(rows, 1, dtype=torch.long, device=p.device)
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, tuple[Tensor, Tensor]]] = {}
-        self.pool = self.addresses = None
+        self.pool = self.signature = None
 
     # -- state -------------------------------------------------------------
     def load(self, caches: list[dict], key_valid: Tensor):
@@ -93,6 +102,11 @@ class StaticDecoder:
         n = key_valid.shape[1]
         if key_valid.shape[0] != self.rows or n > self.length:
             raise ValueError("the caches do not fit this decoder")
+        model = self.model_ref()
+        if torch.is_autocast_enabled(self.device.type):
+            raise ValueError("static decoding runs outside autocast (a graph cannot read its weight-cast cache)")
+        if _hooked(model):
+            raise ValueError("static decoding runs without module hooks (a graph would run them once, at capture)")
         for kb, vb, cache in zip(self.k, self.v, caches):
             if cache["k"].shape[2] != n:
                 raise ValueError("every layer caches the same keys")
@@ -100,8 +114,8 @@ class StaticDecoder:
             vb[:, :, :n] = cache["v"]
         self.mask[:, :n] = key_valid
         self.filled = n
-        if self.graphs and self.addresses != self._addresses(self.model_ref()):
-            self.graphs = {}  # a tensor the graphs read has moved: capture again
+        if self.graphs and self.signature != _signature(model):
+            self.graphs = {}  # something the graphs froze has changed: capture again
 
     def chunk(self, latents: Tensor, positions: Tensor, mask: Tensor, key_valid: Tensor) -> tuple[Tensor, Tensor]:
         """Eager ``predict`` of several latents at the next columns, the
@@ -120,12 +134,9 @@ class StaticDecoder:
         return self.model_ref().predict(self.fed, caches=self.layers, positions=self.positions,
                                         mask=self.mask[:, None, None, :n + 1])
 
-    def _addresses(self, model) -> tuple[int, ...]:
-        return tuple(t.data_ptr() for t in (*model.parameters(), *model.buffers()))
-
     def _capture(self, n: int):
         if not self.graphs:
-            self.pool, self.addresses = torch.cuda.graph_pool_handle(), self._addresses(self.model_ref())
+            self.pool, self.signature = torch.cuda.graph_pool_handle(), _signature(self.model_ref())
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side):
@@ -158,7 +169,28 @@ class StaticDecoder:
         return out
 
 
+def _signature(model) -> tuple:
+    """What a capture freezes from the host: every tensor address the graph
+    reads, and the settings that choose its kernels."""
+    return (tuple(t.data_ptr() for t in (*model.parameters(), *model.buffers())),
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32,
+            torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled())
+
+
+def _hooked(model) -> bool:
+    """Whether a forward hook (global or on any of the model's modules)
+    would run inside the captured forward."""
+    from torch.nn.modules import module as M
+    if M._global_forward_hooks or M._global_forward_pre_hooks:
+        return True
+    return any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+
+
 COLUMN_BUCKET = 32
+# Decoders kept per model, most recent last: the training batch's and one
+# other (a bench's), each holding its buffers (512 KB per row at the
+# current config) and its graphs' pool.
+KEPT_DECODERS = 2
 
 
 def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
@@ -167,14 +199,18 @@ def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
     left-padded to the batch's longest prompt and each row stops at its
     own window end, so a batch can write more columns than the window
     (``cfg.max_len``) holds positions: the buffers hold the window, or
-    ``columns`` rounded up to ``COLUMN_BUCKET`` past it. Captures are kept
-    per (rows, length): the training batch, the bench's, and rare long
-    batches."""
+    ``columns`` rounded up to ``COLUMN_BUCKET`` past it. The
+    ``KEPT_DECODERS`` most recently used (rows, length) decoders are kept
+    with their captures; an older one is dropped."""
     length = max(model.cfg.max_len, -(-columns // COLUMN_BUCKET) * COLUMN_BUCKET)
-    per = _DECODERS.setdefault(model, {})
-    if (rows, length) not in per:
-        per[rows, length] = StaticDecoder(model, rows, length)
-    return per[rows, length]
+    per = _DECODERS.setdefault(model, OrderedDict())
+    key = rows, length
+    if key not in per:
+        per[key] = StaticDecoder(model, rows, length)
+    per.move_to_end(key)
+    while len(per) > KEPT_DECODERS:
+        per.popitem(last=False)
+    return per[key]
 
 
 _DECODERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
