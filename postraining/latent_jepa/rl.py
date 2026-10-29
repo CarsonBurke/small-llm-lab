@@ -865,7 +865,7 @@ def score_objective(log_ratio: torch.Tensor, advantage: torch.Tensor, m: torch.T
         return trajectory_mean(-advantage * log_ratio.exp(), m)
     # The denominator is the row count: sum over each trajectory's actions, mean over rows.
     return clipped_policy_loss(log_ratio, torch.zeros_like(log_ratio), advantage.expand_as(log_ratio), m, *clip,
-                               denominator=log_ratio.new_tensor(float(m.shape[0])), estimate_kl=False)[0]
+                               denominator=log_ratio.new_full((), float(m.shape[0])), estimate_kl=False)[0]
 
 
 def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1261,11 +1261,15 @@ def kl_spread_tags(terms: dict) -> dict:
     --train-decoder the total also holds the decoder part (answer slots).
     Deferred (``telemetry.resolve``)."""
     valid = terms["kl_valid"]
-    if not valid.any():
+    # One host read for the valid actions' flat indices (each boolean index would be its own), the
+    # same elements in the same row-major order.
+    index = valid.flatten().nonzero().squeeze(1)
+    if not index.numel():
         return {}
     parts = terms["kl_actions"]
-    v = torch.stack([kl[valid].float() for kl in parts.values()])
-    stats = torch.cat([torch.quantile(v, v.new_tensor(KL_QUANTILES), dim=1).T, v.amax(1, keepdim=True)], 1)
+    v = torch.stack([kl.flatten().index_select(0, index).float() for kl in parts.values()])
+    quantiles = to_device(torch.tensor(KL_QUANTILES, dtype=v.dtype), v.device)
+    stats = torch.cat([torch.quantile(v, quantiles, dim=1).T, v.amax(1, keepdim=True)], 1)
     out = {}
     for part, row in zip(parts, stats):
         out |= {f"kl/post_update_action{part}_p{round(100 * p)}": x for p, x in zip(KL_QUANTILES, row)}

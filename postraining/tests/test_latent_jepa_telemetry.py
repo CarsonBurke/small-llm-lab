@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from postraining.latent_jepa import vocab as V
-from postraining.latent_jepa.rl import adam_snrs, grad_norms, rollout_tags
+from postraining.latent_jepa.rl import KL_QUANTILES, KL_SPIKE, adam_snrs, grad_norms, kl_spread_tags, masked_mean, rollout_tags
 from postraining.latent_jepa.telemetry import HostReduce, read, resolve, to_device
 from postraining.tests.test_latent_jepa_rl_policy import FakePrompts, fake_rollout
 
@@ -147,3 +147,36 @@ def test_horizon_stop_is_the_step_the_device_loop_reads_all_done():
             if j == steps - 1 or done.all():
                 break
         assert horizon_stop(horizon.tolist(), last.tolist(), max_len, steps) == j
+
+
+def eager_kl_spread_tags(terms):
+    """``rl.kl_spread_tags`` as it was before its boolean indexes became one index read."""
+    valid = terms["kl_valid"]
+    if not valid.any():
+        return {}
+    parts = terms["kl_actions"]
+    v = torch.stack([kl[valid].float() for kl in parts.values()])
+    stats = torch.cat([torch.quantile(v, v.new_tensor(KL_QUANTILES), dim=1).T, v.amax(1, keepdim=True)], 1)
+    out = {}
+    for part, row in zip(parts, stats):
+        out |= {f"kl/post_update_action{part}_p{round(100 * p)}": float(x) for p, x in zip(KL_QUANTILES, row)}
+        out[f"kl/post_update_action{part}_max"] = float(row[-1])
+    total = parts[""]
+    out["kl/post_update_action_above_spike_fraction"] = float(masked_mean((total > KL_SPIKE).float(), valid))
+    out["kl/post_update_action_max_column"] = int(total.masked_fill(~valid, -math.inf).amax(0).argmax())
+    return out
+
+
+@pytest.mark.parametrize("density", [0.0, 0.03, 0.6, 1.0])
+def test_kl_spread_tags_equal_the_eager_reads_bitwise(density):
+    g = torch.Generator().manual_seed(4)
+    rows, cols = 37, 13
+    valid = torch.rand(rows, cols, generator=g) < density
+    # Non-contiguous parts, as the latent arm's padded decoder part and sliced KLs can be.
+    parts = {"": torch.rand(cols, rows, generator=g).T * 0.06,
+             "_mean_part": torch.rand(rows, cols, generator=g, dtype=torch.float64),
+             "_decoder_part": torch.nn.functional.pad(torch.rand(rows, cols - 3, generator=g), (3, 0))}
+    terms = {"kl_valid": valid, "kl_actions": parts}
+    deferred, eager = resolve(kl_spread_tags(terms)), eager_kl_spread_tags(terms)
+    assert list(deferred) == list(eager) and deferred == eager
+    assert bool(eager) == bool(valid.any())
