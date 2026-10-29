@@ -24,8 +24,20 @@ E[R | z] is the expected reward of the sampled decoder policy exactly, with
 no token-draw noise in it, and differentiable in the decoder: the gradient
 of E[R] with respect to the prototypes is E_z[grad E[R | z]], with no
 likelihood ratio. Probabilities run in float64; a path below its range
-contributes zero, as its gradient effectively does. The recursion is
-dense contractions, deterministic on CUDA.
+contributes zero, as its gradient effectively does.
+
+On CUDA the recursion runs as one Triton program per row, forward and
+backward (``_ExpectedExactMatch``): the slot loop stays in registers, so a
+call is a constant number of launches whatever the horizon. The backward
+runs the adjoint recursion
+  beta_j[b] = [j valid] (p_j(</answer>) [b = n] + sum over edges b -> b' by
+              v of p_j(v) beta_{j+1}[b']),  beta_A = 0,
+with dE/dlog p_j(v) = p_j(v) sum over its edges b -> b' of alpha_j[b]
+beta_{j+1}[b'] and dE/dlog p_j(</answer>) = [j valid] alpha_j[n]
+p_j(</answer>). Every sum is a reduction within one program (edges sharing a
+token are summed before the one store), so nothing is accumulated atomically
+and the result is deterministic. ``reference`` is the torch form (the CPU
+path), the dense contractions it must match.
 """
 
 from __future__ import annotations
@@ -35,6 +47,8 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from . import vocab as V
@@ -65,6 +79,9 @@ class LatticeBuilder:
 
     def __init__(self, vocab: V.Vocabulary):
         self.end_answer = vocab.end_answer
+        if vocab.end_answer < vocab.text_ids:
+            # The kernel's backward stores the stop gradient apart from the edges'.
+            raise ValueError("</answer> is a text token")
         ids: dict[bytes, list[int]] = {}
         for token in range(vocab.text_ids):
             piece = vocab.token_bytes(token)
@@ -100,14 +117,10 @@ class LatticeBuilder:
                              max(map(len, golds)))
 
 
-def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) -> Tensor:
-    """(B,) E[R | z]: the probability that tokens drawn independently from
-    ``logp`` (B, A, V), the decoder's log softmax at each answer slot,
-    spell exactly the gold answer and then ``</answer>`` within the row's
-    ``valid`` (B, A) slots (a prefix of each row), in float64."""
+def reference(logp: Tensor, valid: Tensor, lattice: AnswerLattice) -> Tensor:
+    """``expected_exact_match`` as dense torch contractions, one slot at a
+    time: the CPU path, and what the CUDA kernels must match."""
     rows, slots, _ = logp.shape
-    if valid.shape != (rows, slots):
-        raise ValueError("valid marks the answer slots of logp")
     edge_p = logp.gather(-1, lattice.token[:, None, :].expand(rows, slots, -1)).double().exp() * lattice.edge[:, None, :]
     stop_p = logp[..., lattice.end_answer].double().exp()
     offsets = lattice.max_length + 1
@@ -123,3 +136,143 @@ def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) ->
         step = torch.einsum("be,ben->bn", alpha.gather(1, lattice.src) * edge_p[:, j], into)
         alpha = torch.where(live[:, None], step, torch.zeros_like(step))
     return total
+
+
+@triton.jit
+def _row(src_ptr, dst_ptr, token_ptr, edge_ptr, length_ptr, s_lb, s_le, s_mb, s_me, s_n, b, edges,
+         BLOCK_E: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Row b's lattice: the edges' source and destination one-hots (E, N),
+    their tokens, which edges are real, and the gold length n."""
+    re = tl.arange(0, BLOCK_E)
+    rn = tl.arange(0, BLOCK_N)
+    emask = re < edges
+    src = tl.load(src_ptr + b * s_lb + re * s_le, mask=emask, other=-1)
+    dst = tl.load(dst_ptr + b * s_lb + re * s_le, mask=emask, other=-1)
+    token = tl.load(token_ptr + b * s_lb + re * s_le, mask=emask, other=-1)
+    real = tl.load(edge_ptr + b * s_mb + re * s_me, mask=emask, other=0) != 0
+    n = tl.load(length_ptr + b * s_n)
+    return src[:, None] == rn[None, :], dst[:, None] == rn[None, :], token, real, rn == n, emask
+
+
+@triton.jit
+def _slot(logp_ptr, valid_ptr, s_pb, s_pa, s_vb, s_va, b, j, token, real, emask, end_answer):
+    """Slot j of row b: whether it is valid, p_j(</answer>) and each edge's p_j(v) (0 off the lattice)."""
+    live = tl.load(valid_ptr + b * s_vb + j * s_va) != 0
+    stop = tl.exp(tl.load(logp_ptr + b * s_pb + j * s_pa + end_answer).to(tl.float64))
+    lp = tl.load(logp_ptr + b * s_pb + j * s_pa + token, mask=emask, other=0.0).to(tl.float64)
+    return live, stop, tl.where(real, tl.exp(lp), 0.0)
+
+
+@triton.jit
+def _forward_kernel(logp_ptr, valid_ptr, src_ptr, dst_ptr, token_ptr, edge_ptr, length_ptr, total_ptr, alpha_ptr,
+                    slots, edges, end_answer, s_pb, s_pa, s_vb, s_va, s_lb, s_le, s_mb, s_me, s_n,
+                    RECORD: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_N: tl.constexpr):
+    b = tl.program_id(0).to(tl.int64)
+    from_src, into, token, real, at_n, emask = _row(src_ptr, dst_ptr, token_ptr, edge_ptr, length_ptr,
+                                                    s_lb, s_le, s_mb, s_me, s_n, b, edges, BLOCK_E, BLOCK_N)
+    rn = tl.arange(0, BLOCK_N)
+    alpha = tl.where(rn == 0, 1.0, 0.0).to(tl.float64)
+    total = tl.full((), 0.0, tl.float64)
+    for j in range(slots):
+        live, stop, p = _slot(logp_ptr, valid_ptr, s_pb, s_pa, s_vb, s_va, b, j, token, real, emask, end_answer)
+        if RECORD:
+            tl.store(alpha_ptr + (b * slots + j) * BLOCK_N + rn, alpha)
+        total += tl.where(live, tl.sum(tl.where(at_n, alpha, 0.0)) * stop, 0.0)
+        # alpha[src_e] by its one-hot (exact: one nonzero term), then each destination's sum over its edges.
+        flow = tl.sum(tl.where(from_src, alpha[None, :], 0.0), 1) * p
+        alpha = tl.where(live, tl.sum(tl.where(into, flow[:, None], 0.0), 0), 0.0)
+    tl.store(total_ptr + b, total)
+
+
+@triton.jit
+def _backward_kernel(logp_ptr, valid_ptr, src_ptr, dst_ptr, token_ptr, edge_ptr, length_ptr, grad_total_ptr,
+                     alpha_ptr, grad_ptr, slots, edges, end_answer, s_pb, s_pa, s_vb, s_va, s_lb, s_le, s_mb, s_me,
+                     s_n, s_gt, s_db, s_da, BLOCK_E: tl.constexpr, BLOCK_N: tl.constexpr):
+    b = tl.program_id(0).to(tl.int64)
+    from_src, into, token, real, at_n, emask = _row(src_ptr, dst_ptr, token_ptr, edge_ptr, length_ptr,
+                                                    s_lb, s_le, s_mb, s_me, s_n, b, edges, BLOCK_E, BLOCK_N)
+    rn = tl.arange(0, BLOCK_N)
+    re = tl.arange(0, BLOCK_E)
+    # Edges sharing a token add into its one gradient entry: each token's sum is stored by its first edge.
+    same = (token[:, None] == token[None, :]) & real[None, :]
+    first = real & (tl.sum(tl.where(same & (re[None, :] < re[:, None]), 1, 0), 1) == 0)
+    g = tl.load(grad_total_ptr + b * s_gt).to(tl.float64)
+    beta = tl.zeros((BLOCK_N,), tl.float64)  # beta_{j+1}
+    for t in range(slots):
+        j = slots - 1 - t
+        live, stop, p = _slot(logp_ptr, valid_ptr, s_pb, s_pa, s_vb, s_va, b, j, token, real, emask, end_answer)
+        alpha = tl.load(alpha_ptr + (b * slots + j) * BLOCK_N + rn)
+        ahead = tl.sum(tl.where(into, beta[None, :], 0.0), 1)  # beta_{j+1}[dst_e]
+        d_edge = tl.where(live, tl.sum(tl.where(from_src, alpha[None, :], 0.0), 1) * ahead, 0.0) * g * p
+        d_token = tl.sum(tl.where(same, d_edge[None, :], 0.0), 1)
+        tl.store(grad_ptr + b * s_db + j * s_da + token, d_token, mask=first)
+        d_stop = tl.where(live, tl.sum(tl.where(at_n, alpha, 0.0)) * g, 0.0) * stop
+        tl.store(grad_ptr + b * s_db + j * s_da + end_answer, d_stop)
+        back = tl.sum(tl.where(from_src, (p * ahead)[:, None], 0.0), 0)
+        beta = tl.where(live, back + tl.where(at_n, stop, 0.0), 0.0)
+
+
+def _launch(rows: int, lattice: AnswerLattice) -> dict:
+    edges = lattice.token.shape[1]
+    block_e = triton.next_power_of_2(edges)
+    block_n = triton.next_power_of_2(lattice.max_length + 1)
+    warps = max(1, min(8, block_e * block_n // 1024))
+    return {"grid": (rows,), "edges": edges, "block_e": block_e, "block_n": block_n, "warps": warps}
+
+
+class _ExpectedExactMatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logp: Tensor, valid: Tensor, lattice: AnswerLattice, record: bool) -> Tensor:
+        """``record``: keep each slot's alpha for the backward (a graph will need it)."""
+        rows, slots, _ = logp.shape
+        launch = _launch(rows, lattice)
+        total = torch.empty(rows, dtype=torch.float64, device=logp.device)
+        alpha = torch.empty((rows, slots, launch["block_n"]) if record else (1,), dtype=torch.float64,
+                            device=logp.device)
+        _forward_kernel[launch["grid"]](
+            logp, valid, lattice.src, lattice.dst, lattice.token, lattice.edge, lattice.length, total, alpha,
+            slots, launch["edges"], lattice.end_answer, logp.stride(0), logp.stride(1), valid.stride(0),
+            valid.stride(1), *_lattice_strides(lattice), RECORD=record, BLOCK_E=launch["block_e"],
+            BLOCK_N=launch["block_n"], num_warps=launch["warps"])
+        if record:
+            ctx.save_for_backward(logp, valid, alpha)
+            ctx.lattice = lattice
+        return total
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_total: Tensor):
+        logp, valid, alpha = ctx.saved_tensors
+        lattice = ctx.lattice
+        rows, slots, _ = logp.shape
+        launch = _launch(rows, lattice)
+        grad = torch.zeros_like(logp, memory_format=torch.contiguous_format)
+        _backward_kernel[launch["grid"]](
+            logp, valid, lattice.src, lattice.dst, lattice.token, lattice.edge, lattice.length, grad_total, alpha,
+            grad, slots, launch["edges"], lattice.end_answer, logp.stride(0), logp.stride(1), valid.stride(0),
+            valid.stride(1), *_lattice_strides(lattice), grad_total.stride(0), grad.stride(0), grad.stride(1),
+            BLOCK_E=launch["block_e"], BLOCK_N=launch["block_n"], num_warps=launch["warps"])
+        return grad, None, None, None
+
+
+def _lattice_strides(lattice: AnswerLattice) -> tuple[int, int, int, int, int]:
+    """src, dst and token share one layout (columns of the builder's table); edge and length have their own."""
+    if not lattice.src.stride() == lattice.dst.stride() == lattice.token.stride():
+        raise ValueError("lattice src, dst and token differ in layout")
+    return (*lattice.src.stride(), *lattice.edge.stride(), lattice.length.stride(0))
+
+
+def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) -> Tensor:
+    """(B,) E[R | z]: the probability that tokens drawn independently from
+    ``logp`` (B, A, V), the decoder's log softmax at each answer slot,
+    spell exactly the gold answer and then ``</answer>`` within the row's
+    ``valid`` (B, A) slots (a prefix of each row), in float64. On CUDA one
+    kernel per direction (``_ExpectedExactMatch``); elsewhere ``reference``."""
+    rows, slots, _ = logp.shape
+    if valid.shape != (rows, slots):
+        raise ValueError("valid marks the answer slots of logp")
+    if not logp.is_cuda or rows == 0:
+        return reference(logp, valid, lattice)
+    if logp.stride(-1) != 1:
+        logp = logp.contiguous()
+    return _ExpectedExactMatch.apply(logp, valid, lattice, torch.is_grad_enabled() and logp.requires_grad)
