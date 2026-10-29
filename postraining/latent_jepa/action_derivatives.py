@@ -18,10 +18,14 @@ from .marginal import expected_exact_match
 from .text import think_columns
 
 # The replayed rollout must reproduce the free run before its derivatives are
-# read (``action_derivatives``' check): the action fixed point, the return at
-# the replay's own actions (it moves by d . (f(z) - z), first order in the
-# residual; G's within-group spread is ~5e-2), and the adjoint's convergence.
-REPLAY_TOLERANCE = {"replay_residual": 1e-4, "replay_return_err": 1e-4, "adjoint_change": 1e-6}
+# read (``action_derivatives``' check). The action fixed point's residual is
+# in the noise's units, |f(z) - z| / sigma: a misaligned or stale replay is
+# off by O(1) there, while the teacher-forced pass's fp32 drift from the
+# KV-cached rollout is ~4e-4 (MLQ 15426's worst over 32 batches), so 1e-2
+# catches the first with a margin a long run's moving actor keeps. The return
+# at the replay's own actions moves by d . (f(z) - z), first order in that
+# residual (G's within-group spread is ~5e-2). The adjoint converges exactly.
+REPLAY_TOLERANCE = {"replay_residual_eps": 1e-2, "replay_return_err": 1e-3, "adjoint_change": 1e-6}
 
 
 def replay(ro, z: Tensor):
@@ -53,8 +57,9 @@ def action_derivatives(actor, std_head, decoder, ro, lattice) -> tuple[Tensor, d
     """(B, K + A, k) d = dG/d eps of every valid action of ``ro`` (0 at the
     invalid ones), G = E[R | z] of the replayed answer latents: sigma times
     the causal adjoint of z = mu(z_<t) + sigma(z_<t) eps, the recorded
-    noise held. Also the replay's consistency: its largest |f(z) - z| (the
-    teacher-forced pass reproducing the free run's actions), |G(f(z)) -
+    noise held. Also the replay's consistency: its largest |f(z) - z| / sigma
+    (the teacher-forced pass reproducing the free run's actions, in the
+    noise's units), |G(f(z)) -
     ro.rewards| (the return at the replay's own actions), and the adjoint's
     last relative change."""
     from .rl import latent_policy
@@ -72,7 +77,7 @@ def action_derivatives(actor, std_head, decoder, ro, lattice) -> tuple[Tensor, d
     with torch.no_grad():
         refit = replay(ro, torch.where(valid[..., None], f.detach(), actions))
         g_f = expected_exact_match(decoder(refit.latents).float().log_softmax(-1), ro.valid, lattice)
-    check = {"replay_residual": float(((f.detach() - z.detach()).abs() * mask).max()),
+    check = {"replay_residual_eps": float(((f.detach() - z.detach()).abs() / std.detach() * mask).max()),
              "replay_return_err": float((g_f - ro.rewards).abs().max()), "adjoint_change": change}
     return (std.detach() * lam).detach(), check
 

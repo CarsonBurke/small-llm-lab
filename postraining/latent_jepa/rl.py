@@ -746,10 +746,13 @@ def stein_tags(u: torch.Tensor, d: torch.Tensor, m: torch.Tensor, group: int, th
     """The critic's action term against the exact derivatives d (B, W, k) of a
     batch it has not trained on: E[u . d] = E[u . u*] (Stein), so ``gain``
     = 2 u . d - |u|^2 is unbiased for the action term's expected MSE
-    reduction over c, and ``cos_lower`` = E[u . d] / sqrt(E|u|^2 E|d|^2)
-    bounds cos(u, u*) from below; at the first thought, which a group's rows
-    share, the unbiased |u*|^2 (off-diagonal pairs of the group's d_0) and
-    u . u*, whose ratio over a run is cos(u, u*) itself."""
+    reduction over c, and ``cos_lower`` = E[u . d] / sqrt(E|u|^2 E|d|^2), a
+    ratio of sample means (consistent, not unbiased), lower-bounds the
+    pooled (uncentered) correlation of u with u* when E[u . d] >= 0
+    (E|d|^2 >= E|u*|^2) and is an upper bound below 0; at the first thought,
+    which a group's rows share, the unbiased |u*|^2 (off-diagonal pairs of
+    the group's d_0) and u . u*, whose means over updates give that pooled
+    correlation itself (``transition_gate``'s cos)."""
     u, d = u.double(), d.double()
     tags = {}
     regions = [("", m)] + ([("_think", m & (torch.arange(m.shape[1], device=m.device) < think)),
@@ -775,15 +778,19 @@ def stein_tags(u: torch.Tensor, d: torch.Tensor, m: torch.Tensor, group: int, th
 def q_step(critic, opt, matrix_opt, c: torch.Tensor, u: torch.Tensor, eps: torch.Tensor, rewards: torch.Tensor,
            m: torch.Tensor, tags: dict, target: str = "return", d: torch.Tensor | None = None
            ) -> tuple[torch.Tensor, torch.Tensor]:
-    """One step of the Q critic on the batch whose values (c, Q) its own
-    forward just computed, regressing Q on each row's return at every valid
-    action (MSE, lambda = 1, as the drill's critic); returns those values
+    """One step of the Q critic on the batch whose values (c, u) its own
+    forward just computed, by ``target``'s regression at every valid action
+    (``q_target``: Q on each row's return, MSE, lambda = 1, as the drill's
+    critic, or c on it and u on the derivatives d); returns (c, Q) as served
     detached, the ones the baseline serves. Its parameters are its own, so
     no actor parameter receives this gradient. The matrix optimizer's
-    momentum is the caller's (``set_matrix_momentum``). ``target``:
-    ``q_target``'s, the stein target reading the action derivatives d."""
+    momentum is the caller's (``set_matrix_momentum``). Under stein ``q/loss``
+    is that target's, with its c and u terms apart (``q/loss_c``, ``q/loss_u``)."""
     q = c + (u * eps.detach().float()).sum(-1)
     loss = q_loss(target, c, u, eps.detach().float(), rewards, m, d)
+    if target == "stein":
+        tags["q/loss_c"] = float(masked_mean((c.detach() - rewards[:, None]).square(), m))
+        tags["q/loss_u"] = float(masked_mean((u.detach() - d).square().sum(-1), m))
     for o in (opt, matrix_opt):
         if o is not None:
             o.zero_grad(set_to_none=True)
@@ -1813,16 +1820,17 @@ def main(argv=None):
             ro.rewards, success = expected.float(), expected
         return prompts, ro, lattice, shown, success, marginal_tags
 
-    def derivatives(ro, lattice, u, valid, batch: int, tags: dict):
+    def derivatives(ro, lattice, batch: int, tags: dict):
         """--q-target stein: the behavior rollout's exact action derivatives
-        d = dG/d eps (fail-closed on its replay check), and the critic's
-        served u against them before its step (``stein_tags``); else None."""
+        d = dG/d eps (fail-closed on its replay check), computed before the
+        critic's forward so the actor's replay graph is freed before the
+        critic's exists; else None."""
         if args.q_target != "stein":
             return None
         start = time.perf_counter()
         d, check = action_derivatives(actor, std_head, decoder if behavior is None else behavior, ro, lattice)
         check_replay(check, f"plan batch {batch}")
-        tags |= {f"stein/{k}": v for k, v in check.items()} | stein_tags(u.detach(), d, valid, args.group, ro.think)
+        tags |= {f"stein/{k}": v for k, v in check.items()}
         torch.cuda.synchronize()
         tags["perf/stein_seconds"] = time.perf_counter() - start
         return d
@@ -1849,9 +1857,11 @@ def main(argv=None):
         collect_seconds = time.perf_counter() - start
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
         _, _, eps, action_valid = ro.actions()
+        d = derivatives(ro, lattice, batch, tags)
         with torch.autocast("cuda", torch.bfloat16):
             c, u, _ = value_head.values(ro, eps)
-        d = derivatives(ro, lattice, u, action_valid, batch, tags)
+        if d is not None:
+            tags |= stein_tags(u.detach(), d, action_valid, args.group, ro.think)
         if value_matrix_opt is not None:
             tags["optim/q_matrix_momentum"] = set_matrix_momentum(value_matrix_opt, batch, args)
         c, q = q_step(value_head, value_opt, value_matrix_opt, c, u, eps, ro.rewards, action_valid, tags,
@@ -2006,9 +2016,11 @@ def main(argv=None):
             elif args.baseline == "q":
                 # The standardized noise each action was drawn with: E_pi Q = c exactly.
                 eps = ro.actions()[2]
+                d = derivatives(ro, lattice, batch, tags)
                 with torch.autocast("cuda", torch.bfloat16):
                     c, u, _ = value_head.values(ro, eps)
-                d = derivatives(ro, lattice, u, action_valid, batch, tags)
+                if d is not None:
+                    tags |= stein_tags(u.detach(), d, action_valid, args.group, ro.think)
                 if value_matrix_opt is not None:
                     # The critic's own update count: the warmup's updates, then one per iteration.
                     set_matrix_momentum(value_matrix_opt, batch, args)

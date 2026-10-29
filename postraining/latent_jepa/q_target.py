@@ -14,11 +14,14 @@ losses' gradients agree in expectation over the action's noise eps_t ~ N(0, I)
         E[2 (u - d)]                   = 2 (u - E[d])        stein,
 
 and E[G eps_t | s_t] = E[d_t | s_t] = u*_t by Stein's lemma (G is smooth in
-eps_t). So ``stein`` is the same critic objective, its fixed point and every
-expected step included; only the estimator of u's gradient changes, from G's
-projection on eps (its noise every later action's and the decoder's) to the
-derivative itself. Backbone gradients follow by the chain rule, linear in
-both heads' errors.
+eps_t). So ``stein`` is the same critic objective: the same population loss
+up to a constant, E(c - V)^2 + E|u - u*|^2, so the same fixed point even
+with a shared backbone and limited capacity, and the same expected
+gradient. Not the same optimizer step: Adam and NorMuon normalize each
+parameter's gradient by its noise, and G's projection on eps carries
+roughly 64 E[G^2] of noise into u's gradient against E|d|^2 for the
+derivative, so the shared backbone's gradient moves from u-noise-dominated
+to c-dominated, and c's fit changes along with u's.
 """
 
 from __future__ import annotations

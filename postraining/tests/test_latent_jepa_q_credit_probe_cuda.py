@@ -83,7 +83,7 @@ def test_probe_runs_end_to_end(run, tmp_path):
     result = json.loads((out / "probe.json").read_text())
     assert result["schema"] == "q_credit_probe/v2" and result["blocks"] == 3
     assert result["plan_batches"] == [2, 5]
-    assert result["replay"]["adjoint_change"] == 0 and result["replay"]["replay_residual"] < 1e-4
+    assert result["replay"]["adjoint_change"] == 0 and result["replay"]["replay_residual_eps"] < 1e-2
     entry = result["gradient_actor"]["return"]
     assert entry["snr_batch"] == entry["snr"]  # one batch per block
     assert not (out / "probe.json.tmp").exists()
