@@ -463,9 +463,16 @@ Common design:
   otherwise accuracy, with CRN.
 
 **C4. Noise-direction response (basins against diffuse uncertainty).**
+- **Analysis only.** This is forward-mode analysis (finite perturbations and
+  JVPs) of frozen checkpoints. It never feeds a learning signal. Per the
+  binding no-BPTT constraint (2026-10-29), `action_derivatives` and
+  causal-adjoint (reverse-mode through thinking steps) quantities are **not**
+  evidence in the ledger.
 - At the deterministic thoughts, perturb z_s by α·σ_s⊙v.
   - v is either a random unit vector or a top right-singular vector of the
-    Jacobian of the answer-candidate margins (JVPs via `torch.func`).
+    Jacobian of the answer-candidate margins. That Jacobian is built from 64
+    forward-mode JVPs, one per basis direction of z_s, with `torch.func.jvp`,
+    and then decomposed by SVD. No reverse mode is used.
   - α ∈ {0.5, 1, 2, 4, 8}.
 - Measure:
   - P(answer unchanged) against α along random and top-J directions;
@@ -486,6 +493,18 @@ Common design:
   RL trained the encoder, the decoder and the predictor jointly. They are
   reported only as a descriptive bound, never as evidence of where a
   computation lives.
+
+### 5.4 Constraint: no BPTT across thinking steps
+
+- Nothing in this study trains, and nothing propagates gradients backward
+  through the thought chain to produce evidence.
+- The DAS rotations in C1 are fit only on the intervention subspace at one
+  site, on frozen weights, with held-out pairs. They are the one fitted
+  object, so the lead approves them before any C1 DAS job runs. The
+  probe-derived subspaces need no fitting.
+- C4's JVPs run forward-mode only.
+- Causal jobs (C1-C5) are queued only after the lead reviews this plan and
+  ledger.
 
 ## 6. Engineering and provenance
 
