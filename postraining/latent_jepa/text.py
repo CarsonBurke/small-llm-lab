@@ -31,6 +31,7 @@ import torch
 from torch import Tensor
 
 from . import vocab as V
+from .decode import static_decoder
 from .model import padded_mask
 from .telemetry import to_device
 
@@ -505,7 +506,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
                     think_override: Tensor | None = None, thought_noise: bool = True,
-                    answer_noise: bool = True) -> EpisodeRollout:
+                    answer_noise: bool = True, static_kv: bool = True) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -616,6 +617,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             raise ValueError("each row's forced latents must precede its last answer slot")
         free_at = int(forced.max())
     caches = model.new_caches()
+    # One-latent steps run on static caches (``decode.StaticDecoder``, a CUDA graph replay each) unless
+    # the loop expands its rows mid-run (a branch point past step 0), which dict caches serve.
+    static = static_kv and branch_at <= 0
+    dec = None
     if think:
         plain = model.encode(torch.cat([tokens[:, :cols.start], tokens[:, cols.stop:]], 1))
         e = torch.cat([plain[:, :cols.start], plain.new_zeros(plain.shape[0], slots, plain.shape[-1]),
@@ -634,6 +639,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         head = cols.start
         mu, h = model.predict(e[:, :head], caches=caches, positions=positions[:, :head],
                               mask=padded_mask(key_valid[:, :head]))
+        if static:
+            dec = static_decoder(model, rows)
+            dec.load(caches, key_valid[:, :head])
         for s, t in enumerate(range(cols.start, cols.stop)):
             mu, h = mu[:, -1].float(), h[:, -1]
             scale = noise_scale if std is None else std(h)
@@ -643,11 +651,17 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             if think_override is not None and bool(think_override[s]):
                 z = think_forced[:, s].float()
             prompt_latents[:, t], think_means[:, s], think_noise[:, s] = z, mu, eps
-            mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
-                                  mask=key_valid[:, None, None, :t + 1])
+            if dec is not None:
+                mu, h = dec.step(z[:, None], positions[:, t:t + 1])
+            else:
+                mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
+                                      mask=key_valid[:, None, None, :t + 1])
         tail = slice(cols.stop, width)
-        mu, h = model.predict(e[:, tail], caches=caches, positions=positions[:, tail],
-                              mask=padded_mask(key_valid)[:, :, tail])
+        if dec is not None:
+            mu, h = dec.chunk(e[:, tail], positions[:, tail], padded_mask(key_valid)[:, :, tail], key_valid[:, tail])
+        else:
+            mu, h = model.predict(e[:, tail], caches=caches, positions=positions[:, tail],
+                                  mask=padded_mask(key_valid)[:, :, tail])
         group, branch_at = 1, -1  # already expanded: the answer loop never branches
     mu, h = mu[:, -1].float(), h[:, -1]
     latents, means, noise = (torch.zeros(rows, steps, k, device=device) for _ in range(3))
@@ -699,9 +713,16 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         if bottleneck:
             history = torch.cat([history, token[:, None]], 1)
             fed = model.encode(history[:, -window:])[:, -1].float()
-        key_valid = torch.cat([key_valid, torch.ones(rows, 1, dtype=torch.bool, device=device)], 1)
-        mu, h = model.predict(fed[:, None], caches=caches, positions=(last + j + 1).clamp(max=model.cfg.max_len - 1)[:, None],
-                              mask=key_valid[:, None, None, :])
+        step_positions = (last + j + 1).clamp(max=model.cfg.max_len - 1)[:, None]
+        if static:
+            if dec is None:  # the prompt was prefilled into the dict caches (and expanded at step 0)
+                dec = static_decoder(model, rows)
+                dec.load(caches, key_valid)
+            mu, h = dec.step(fed[:, None], step_positions)
+        else:
+            key_valid = torch.cat([key_valid, torch.ones(rows, 1, dtype=torch.bool, device=device)], 1)
+            mu, h = model.predict(fed[:, None], caches=caches, positions=step_positions,
+                                  mask=key_valid[:, None, None, :])
         mu, h = mu[:, 0].float(), h[:, 0]
     # Free from step 0, the loop stops at the first step after which every row is done (or its last):
     # every column through j holds a valid slot and none after it, so the trim needs no device read.

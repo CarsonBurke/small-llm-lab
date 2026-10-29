@@ -72,6 +72,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .decode import StaticKV
 from .linear_ce import linear_cross_entropy
 from .linear_ce import reference as linear_ce_reference
 from .lookup import lookup_backward
@@ -191,7 +192,9 @@ class Block(nn.Module):
             if causal or cache is not None or mask is not None:
                 raise ValueError("last-position output is for bidirectional encoder windows")
             q, x, t = q[:, :, -1:], x[:, -1:], 1
-        if cache is not None:
+        if isinstance(cache, StaticKV):
+            k, v = cache.append(k, v)
+        elif cache is not None:
             if "k" in cache:
                 k = torch.cat([cache["k"], k], 2)
                 v = torch.cat([cache["v"], v], 2)

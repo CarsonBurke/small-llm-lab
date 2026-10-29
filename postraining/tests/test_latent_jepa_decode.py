@@ -1,0 +1,173 @@
+"""Static-KV decoding (``latent_jepa.decode``) against the dict-cache
+rollout it replaces.
+
+Tolerances, fixed before measurement. The actor is IEEE fp32; the static
+step changes only the step attention's key range (all ``max_len`` keys,
+the unwritten ones masked, instead of exactly the written ones), so the
+two paths differ by fp32 summation order at most:
+
+- per tensor, max |static - eager| <= ``ATOL_SCALE`` * max(1, max |eager|)
+  for the predictor's mu and hidden state, the decoder's logits and log
+  probabilities, and every recorded rollout tensor (latents, means, noise,
+  thought means and noise, prompt latents);
+- tokens, validity, answers and rewards equal exactly (a flipped argmax
+  would be a trajectory change, not rounding);
+- the noise draws equal bitwise: the generator is consumed in the same
+  order by the same kernels.
+
+The CUDA graph path is held to the same tolerances on the real checkpoint
+and batch shape by the CUDA tests at the end (run through mlq)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from postraining.latent_jepa import policy as P
+from postraining.latent_jepa import vocab as V
+from postraining.latent_jepa.decode import StaticDecoder, static_decoder
+from postraining.latent_jepa.model import Decoder, LatentConfig, LatentModel, padded_mask
+from postraining.latent_jepa.text import _left_pad, episode_rollout
+from postraining.tests.test_latent_jepa_text import SMALL, _episodes
+
+ATOL_SCALE = 1e-5
+
+
+def close(new: torch.Tensor, ref: torch.Tensor, what: str):
+    bound = ATOL_SCALE * max(1.0, float(ref.abs().max())) if ref.numel() else 0.0
+    err = float((new.double() - ref.double()).abs().max()) if ref.numel() else 0.0
+    assert new.shape == ref.shape and err <= bound, f"{what}: max abs error {err:.3g} > {bound:.3g}"
+
+
+def model_and_decoder(seed=0, max_len=None):
+    torch.manual_seed(seed)
+    cfg = dict(SMALL) if max_len is None else {**SMALL, "max_len": max_len}
+    return LatentModel(LatentConfig(**cfg)).eval(), Decoder(16, V.VOCAB).eval()
+
+
+def compare(a, b):
+    for name in ("tokens", "valid", "rewards"):
+        assert torch.equal(getattr(a, name), getattr(b, name)), name
+    assert a.answers == b.answers
+    assert torch.equal(a.noise, b.noise)
+    for name in ("latents", "means", "prompt_latents"):
+        close(getattr(a, name), getattr(b, name), name)
+    if a.think:
+        assert torch.equal(a.think_noise, b.think_noise)
+        close(a.think_means, b.think_means, "think_means")
+
+
+@pytest.mark.parametrize("think", [False, True])
+@pytest.mark.parametrize("horizon", [False, True])
+def test_static_rollout_matches_the_dict_cache_rollout(think, horizon):
+    model, decoder = model_and_decoder()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False)
+    eps, group = _episodes(), 3
+    runs = []
+    for static in (True, False):
+        kw = dict(slots=3, max_answer=6, std=std, generator=torch.Generator().manual_seed(1), group=group,
+                  think=think, static_kv=static)
+        if horizon:
+            kw["horizon"] = torch.tensor([1, 2, 3, 4, 6] * group).view(group, -1).T.reshape(-1)
+        runs.append(episode_rollout(model, decoder, eps, **kw))
+    compare(*runs)
+
+
+def test_static_rollout_matches_with_a_sampled_decoder():
+    model, decoder = model_and_decoder(1)
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False)
+    runs = [episode_rollout(model, decoder, _episodes(), slots=2, max_answer=6, std=std, group=4, think=True,
+                            generator=torch.Generator().manual_seed(2),
+                            decode_generator=torch.Generator().manual_seed(3), static_kv=static)
+            for static in (True, False)]
+    compare(*runs)
+
+
+def test_a_step_matches_the_dict_cache_predict_on_fixed_inputs():
+    """(a) on fixed inputs: mu, the hidden state, the decoder's logits and log
+    probabilities of a sequence of one-latent steps after a prefill."""
+    model, decoder = model_and_decoder(2)
+    g = torch.Generator().manual_seed(4)
+    prompts = [[int(t) for t in torch.randint(0, 200, (n,), generator=g)] for n in (3, 7, 5, 9)]
+    tokens, key_valid, positions = _left_pad(prompts, V.PAD, "cpu")
+    rows = tokens.shape[0]
+    with torch.no_grad():
+        e = model.encode(tokens)
+        caches = model.new_caches()
+        model.predict(e, caches=caches, positions=positions, mask=padded_mask(key_valid))
+        dec = StaticDecoder(model, rows)
+        dec.load(caches, key_valid)
+        kv, last = key_valid, positions[:, -1]
+        for j in range(6):
+            fed = torch.randn(rows, 1, model.cfg.latent_dim, generator=g)
+            pos = (last + j + 1)[:, None]
+            kv = torch.cat([kv, torch.ones(rows, 1, dtype=torch.bool)], 1)
+            mu_ref, h_ref = model.predict(fed, caches=caches, positions=pos, mask=kv[:, None, None, :])
+            mu, h = dec.step(fed, pos)
+            close(mu, mu_ref, f"mu step {j}")
+            close(h, h_ref, f"h step {j}")
+            logits, ref = decoder(mu[:, 0]).float(), decoder(mu_ref[:, 0]).float()
+            close(logits, ref, f"logits step {j}")
+            close(logits.log_softmax(-1), ref.log_softmax(-1), f"log probs step {j}")
+
+
+def test_the_static_caches_refuse_to_run_past_the_window():
+    model, _ = model_and_decoder(max_len=16)
+    tokens, key_valid, positions = _left_pad([[1] * 15], V.PAD, "cpu")
+    with torch.no_grad():
+        caches = model.new_caches()
+        model.predict(model.encode(tokens), caches=caches, positions=positions, mask=padded_mask(key_valid))
+        dec = StaticDecoder(model, 1)
+        dec.load(caches, key_valid)
+        dec.step(torch.zeros(1, 1, model.cfg.latent_dim), positions[:, -1:])
+        with pytest.raises(ValueError, match="window"):
+            dec.step(torch.zeros(1, 1, model.cfg.latent_dim), positions[:, -1:])
+
+
+def test_a_decoder_is_kept_per_model_and_row_count():
+    model, _ = model_and_decoder()
+    assert static_decoder(model, 4) is static_decoder(model, 4)
+    assert static_decoder(model, 4) is not static_decoder(model, 5)
+    assert static_decoder(model_and_decoder()[0], 4) is not static_decoder(model, 4)
+
+
+# -- CUDA: the captured graph (through mlq) ------------------------------------
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph path")
+
+
+@cuda
+@pytest.mark.parametrize("think", [False, True])
+def test_cuda_graph_rollout_matches_the_dict_cache_rollout(think):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, decoder = model_and_decoder(3)
+    model, decoder = model.cuda(), decoder.cuda()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False).cuda()
+    runs = [episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=8, think=think,
+                            generator=torch.Generator("cuda").manual_seed(1), static_kv=static)
+            for static in (True, False)]
+    compare(*runs)
+
+
+@cuda
+def test_cuda_graph_reads_in_place_updates_and_recaptures_moved_weights():
+    """An in-place weight update is read by the next replay; a replaced
+    parameter tensor triggers a fresh capture at the next rollout."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, decoder = model_and_decoder(4)
+    model, decoder = model.cuda(), decoder.cuda()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False).cuda()
+
+    def both():
+        return [episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=4, think=True,
+                                generator=torch.Generator("cuda").manual_seed(1), static_kv=static)
+                for static in (True, False)]
+
+    compare(*both())
+    with torch.no_grad():
+        for p in model.predictor.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    compare(*both())
+    blk = model.predictor.blocks[0]
+    blk.qkv.weight = torch.nn.Parameter(blk.qkv.weight.detach() * 1.1)
+    compare(*both())

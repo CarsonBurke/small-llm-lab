@@ -187,6 +187,7 @@ from postraining.rollout_report import LABELS, _pick_key, purge_rollout_samples_
 from . import policy as P
 from .action_derivatives import REPLAY_TOLERANCE, action_derivatives, check_replay
 from .critic import CODECS, Critic, critic_loss, sequence
+from .decode import DECODE_SCHEMA
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import maxrl_coefficients
@@ -1626,6 +1627,7 @@ def main(argv=None):
         value_head = P.BackboneQ(base).to(device)
         copied = P.check_critic_copy(value_head, base, actor)
     contract = {"stage": "rl", "arm": args.arm, **env.contract(), "precision": ACTOR_PRECISION,
+                "decode": DECODE_SCHEMA if args.arm == "latent" else "dict_kv_eager/v1",
                 "model": pre.contract["config" if args.arm == "latent" else "token"],
                 "parents": parents, "critic_gate_pass": gate_pass, "prompt_plan": plan.contract(),
                 "policy": std_head.contract() | {"std_lr": args.std_lr, "std_trained": args.estimator in STD_TRAINED,
