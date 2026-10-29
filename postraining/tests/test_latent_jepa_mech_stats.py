@@ -36,3 +36,14 @@ def test_mde_shrinks_with_n_and_power_is_monotone():
     assert S.mcnemar_power(300, 0.02, 0.10, alpha) > S.mcnemar_power(300, 0.02, 0.03, alpha)
     # p0 = 0: a sign test needs about log2(2 / alpha) one-sided discordants.
     assert 0.02 < S.mde(500, 0.0, alpha) < 0.04
+
+
+def test_cluster_bootstrap_widens_with_shared_donors():
+    rng = np.random.default_rng(0)
+    a = rng.integers(0, 2, 300)
+    b = np.zeros(300)
+    lo1, hi1 = S.cluster_bootstrap_difference(a, b, np.arange(300), np.random.default_rng(1))
+    lo2, hi2 = S.cluster_bootstrap_difference(a, b, np.repeat(np.arange(10), 30), np.random.default_rng(1))
+    assert lo1 < a.mean() < hi1
+    # ten big clusters of i.i.d. rows: comparable width, never degenerate
+    assert hi2 > lo2

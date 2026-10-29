@@ -1,0 +1,104 @@
+"""``mech_rollout.think_rollout`` on the real parent model (CUDA; submit with
+mlq). The intervention rollout with no intervention, or with an intervention
+that changes nothing, must be ``env.rollout``'s deterministic run exactly; a
+layer-0 residual patch must be the same as feeding the shifted thought."""
+
+from __future__ import annotations
+
+import os
+from argparse import Namespace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from postraining.latent_jepa.env import TextEnv, load_pretrained
+from postraining.latent_jepa.mech_rollout import PathPlan, think_rollout
+from postraining.latent_jepa.runs import main_checkout
+from postraining.latent_jepa.think_necessity import policy_at
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA; submit with mlq")
+PRETRAIN = Path("postraining/runs/ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt")
+SLOTS = 8
+
+
+@pytest.fixture(scope="module")
+def setup():
+    # A frozen snapshot is not a git checkout: the job names the checkpoint.
+    path = Path(os.environ["LJEPA_PRETRAIN"]) if "LJEPA_PRETRAIN" in os.environ else main_checkout() / PRETRAIN
+    if not path.exists():
+        pytest.skip(f"{path} is not present")
+    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    pre = load_pretrained(path, device, arm="latent")
+    actor, _, decoder, _, _, _, _ = policy_at(pre, "parent", "parent", Namespace(think_slots=SLOTS, initial_std=0.1),
+                                              device)
+    corpus = pre.env.corpus
+    env = TextEnv(corpus, pre.env.max_answer, think=SLOTS)
+    panel = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, SLOTS).panel(12, 0)
+    return actor, decoder, env, panel
+
+
+def run(setup, **kw):
+    actor, decoder, env, panel = setup
+    return think_rollout(actor, decoder, panel, slots=SLOTS, max_answer=env.max_answer, **kw)
+
+
+def test_no_intervention_is_the_deterministic_run(setup):
+    actor, decoder, env, panel = setup
+    det = env.rollout(actor, decoder, panel)
+    out = run(setup, record=True)
+    assert out["answers"] == det.answers
+    assert torch.equal(out["tokens"], det.tokens) and torch.equal(out["thought_means"], det.think_means)
+    hor = torch.full((len(panel),), 3, device=out["tokens"].device)
+    assert torch.equal(run(setup, horizon=hor)["valid"].sum(1), hor)
+
+
+def test_null_interventions_change_nothing(setup):
+    base = run(setup, record=True)
+    for layer in range(6):
+        out = run(setup, residual_patch=(layer, 4, lambda v: v + 0.0))
+        assert torch.equal(out["tokens"], base["tokens"])
+    for mode in ("kv_all", "recurrence", "kv_readout", "kv_slots"):
+        for slot in (2, 5):
+            out = run(setup, plan=PathPlan(mode, slot, base["thoughts"][:, slot].clone()))
+            assert torch.equal(out["tokens"], base["tokens"]), (mode, slot)
+            assert torch.equal(out["thought_means"], base["thought_means"]), (mode, slot)
+
+
+def test_layer0_patch_is_the_shifted_thought(setup):
+    actor = setup[0]
+    base = run(setup, record=True)
+    g = torch.Generator(device="cuda").manual_seed(0)
+    shift = torch.randn(base["thoughts"][:, 3].shape, device="cuda", generator=g)
+    forced = base["thoughts"].clone()
+    forced[:, 3] += shift
+    fed = run(setup, think_forced=forced, think_override=torch.arange(SLOTS, device="cuda") == 3)
+    w = actor.predictor_in.weight
+    patched = run(setup, residual_patch=(0, 3, lambda v: v + shift @ w.T))
+    assert (fed["thought_means"] - patched["thought_means"]).abs().max() < 1e-4
+    assert np.mean([a == b for a, b in zip(fed["answers"], patched["answers"])]) > 0.95
+    assert not torch.equal(fed["thought_means"][:, 4:], base["thought_means"][:, 4:])  # the shift does act
+
+
+def test_patches_and_knockouts_act_downstream_only(setup):
+    base = run(setup, record=True)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    for layer in (2, 5):
+        noise = torch.randn(base["recorded"][:, 3, layer].shape, device="cuda", generator=g) * 5
+        out = run(setup, residual_patch=(layer, 3, lambda v, n=noise: v + n), record=True)
+        # slots up to 3 read nothing patched; the patched layer at slot 3 is the clean state plus the noise
+        assert torch.equal(out["thought_means"][:, :4], base["thought_means"][:, :4])
+        assert torch.allclose(out["recorded"][:, 3, layer], base["recorded"][:, 3, layer] + noise, atol=1e-4)
+        assert torch.equal(out["recorded"][:, 3, :layer], base["recorded"][:, 3, :layer])
+        assert not torch.equal(out["thought_means"][:, 4:], base["thought_means"][:, 4:])
+    for mode in ("knockout_all", "knockout_slots"):
+        out = run(setup, plan=PathPlan(mode, 3))
+        assert torch.equal(out["thought_means"][:, :4], base["thought_means"][:, :4])
+        assert not torch.equal(out["thought_means"][:, 4:], base["thought_means"][:, 4:])
+    out = run(setup, plan=PathPlan("knockout_readout", 3))
+    assert torch.equal(out["thought_means"], base["thought_means"])  # slots still see it
+    out = run(setup, plan=PathPlan("latest_only"))
+    assert torch.equal(out["thought_means"][:, :2], base["thought_means"][:, :2])  # slot 0, 1 see one slot or none

@@ -107,15 +107,29 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
                   residual_patch: tuple[int, int, object] | None = None, plan: PathPlan | None = None,
                   record: bool = False) -> dict:
     plan = plan or PathPlan()
+    if model.training:
+        raise ValueError("an eval-mode model (training BatchNorm would mix rows)")
+    if slots < 1:
+        raise ValueError("a thinking rollout has slots")
     if residual_patch is not None and plan.mode in DUAL_MODES:
         raise ValueError("a residual patch and a dual-step plan would both act on one step")
+    if record and plan.mode in DUAL_MODES:
+        raise ValueError("a dual-step plan runs slot j twice: record the clean run instead")
     if (think_forced is None) != (think_override is None):
         raise ValueError("think_forced and think_override come together")
+    if think_override is not None and think_override.shape != (slots,):
+        raise ValueError("think_override marks each slot")
     device, vocab = next(model.parameters()).device, episodes.vocab
     pred = model.predictor
     base = [episodes.prompt(i, slots) for i in range(len(episodes))]
     tokens, key_valid, positions = _left_pad(base, vocab.pad, device)
     rows, width = tokens.shape
+    if think_forced is not None and think_forced.shape[:2] != (rows, slots):
+        raise ValueError("think_forced holds every row's slots")
+    if plan.donor is not None and plan.donor.shape[0] != rows:
+        raise ValueError("the donor thought holds one row per episode")
+    if horizon is not None and horizon.shape != (rows,):
+        raise ValueError("horizon holds one count per row")
     cols = think_columns(width, slots)
     if not (tokens[:, cols] == vocab.slot).all():
         raise ValueError("thinking prompts end in the slots and their two closing tokens")
@@ -138,13 +152,13 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
         s = state["slot"]
         if s is None:
             return None
-        if record:
-            recorded[:, s, index] = x[:, -1].float()
+        out = None
         if residual_patch is not None and residual_patch[0] == index and residual_patch[1] == s:
-            x = x.clone()
-            x[:, -1] = residual_patch[2](x[:, -1].float()).to(x.dtype)
-            return x
-        return None
+            out = x.clone()
+            out[:, -1] = residual_patch[2](x[:, -1].float()).to(x.dtype)
+        if record:  # the state that flows on (patched, if this is the patched layer)
+            recorded[:, s, index] = (x if out is None else out)[:, -1].float()
+        return out
 
     def input_hook(_module, args):
         x = touch(0, args[0])

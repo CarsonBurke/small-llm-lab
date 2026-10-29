@@ -57,10 +57,15 @@ def test_fit_subspace_swaps_the_probe_read(tmp_path):
 def test_validate_spec_rejects_unknown_sites():
     good = {"id": "a", "module": "numbers__place_value", "variable": "place", "target": "place", "slot": 3,
             "layer": "z", "rank": 2, "l2": 0.01}
-    MC.validate_spec([good], 8)
-    for bad in ({**good, "layer": "block9"}, {**good, "slot": 8}, {**good, "variable": "carry"}):
+    primary = {**good, "primary": True}
+    assert MC.validate_spec({"holm_family": 4, "specs": [primary]}, 8, ["a", "b"]) == [primary]
+    with pytest.raises(SystemExit):  # the family size is pre-registered
+        MC.validate_spec({"holm_family": 2, "specs": [primary]}, 8, ["a", "b"])
+    for bad in ({**good, "layer": "block9"}, {**good, "slot": 8}, {**good, "variable": "carry"},
+                {**good, "slot": 7, "layer": "h"}, {**good, "slot": 7, "layer": "block4"}):
         with pytest.raises(SystemExit):
-            MC.validate_spec([bad], 8)
+            MC.validate_spec({"holm_family": 0, "specs": [bad]}, 8, ["a"])
+    MC.validate_spec({"holm_family": 0, "specs": [{**good, "slot": 6, "layer": "h"}]}, 8, ["a"])
     with pytest.raises(SystemExit):
-        MC.validate_spec([good, good], 8)
+        MC.validate_spec({"holm_family": 0, "specs": [good, good]}, 8, ["a"])
     json.dumps(good)

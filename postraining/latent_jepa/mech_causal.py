@@ -79,7 +79,16 @@ def spec_seed(seed: int, *parts: str) -> int:
     return int(hashlib.sha256("|".join([str(seed), *parts]).encode()).hexdigest()[:15], 16)
 
 
-def validate_spec(specs: list[dict], slots: int) -> None:
+# Layers whose state at a slot writes no K/V (the last block's output and h
+# feed only the final norm and mu): they act only through the next thought,
+# so at the last slot they act on nothing.
+RECURRENCE_ONLY = ("block4", "h")
+
+
+def validate_spec(plan: dict, slots: int, primary_labels: list[str]) -> list[dict]:
+    """The pre-registered specs, checked; the Holm family size must equal
+    the primary specs times the controls times the primary checkpoints."""
+    specs = plan["specs"]
     ids = [s["id"] for s in specs]
     if len(set(ids)) != len(ids):
         raise SystemExit("spec ids are unique")
@@ -88,8 +97,14 @@ def validate_spec(specs: list[dict], slots: int) -> None:
             raise SystemExit(f"{s['id']}: no interchange for {s['module']} {s['variable']}")
         if not 0 <= s["slot"] < slots or s["layer"] not in ("z", *LAYER_NAMES):
             raise SystemExit(f"{s['id']}: the site is a slot and z or a captured layer")
+        if s["slot"] == slots - 1 and s["layer"] in RECURRENCE_ONLY:
+            raise SystemExit(f"{s['id']}: {s['layer']} at the last slot reaches nothing")
         if s["rank"] < 1 or s["l2"] <= 0:
             raise SystemExit(f"{s['id']}: rank >= 1, l2 > 0")
+    family = sum(bool(s.get("primary")) for s in specs) * len(CONTROLS) * len(primary_labels)
+    if family != plan["holm_family"]:
+        raise SystemExit(f"the specs make a Holm family of {family}, not the pre-registered {plan['holm_family']}")
+    return specs
 
 
 def fit_subspace(capture: Path, label: str, prompts: pd.DataFrame, spec: dict, columns: list[str]) -> dict:
@@ -123,6 +138,12 @@ def fit_subspace(capture: Path, label: str, prompts: pd.DataFrame, spec: dict, c
     train_acc = float((MP.predict(w, (x - mu) / sd)[0] == y).float().mean())
     return {"U": u[:, :r].contiguous(), "singular_values": sv.numpy(), "n_fit": int(keep.sum()),
             "classes": len(ok), "grad_norm": float(gnorm[0]), "fit_accuracy": train_acc}
+
+
+def site_state(run: dict, slot: int, layer: int | None) -> torch.Tensor:
+    """(rows, D) the site's state in a recorded ``think_rollout``: the thought z
+    fed at ``slot`` (layer None), or that layer at the step consuming it."""
+    return (run["thoughts"][:, slot] if layer is None else run["recorded"][:, slot, layer]).float().cpu()
 
 
 def random_frames(n: int, d: int, r: int, gen: torch.Generator) -> torch.Tensor:
@@ -159,12 +180,16 @@ def main(argv=None):
         ap.error("--checkpoint takes distinct label=path pairs")
     if not set(args.primary) <= {c[0] for c in checkpoints}:
         ap.error("--primary names checkpoints")
-    specs = json.loads(args.spec.read_text())
-    validate_spec(specs, args.think_slots)
+    specs = validate_spec(json.loads(args.spec.read_text()), args.think_slots, args.primary)
     capture_manifest = json.loads((args.capture / "manifest.json").read_text())
     for label, _ in checkpoints:
         if label not in capture_manifest["checkpoints"]:
             raise SystemExit(f"{label}: not in the capture (its subspaces come from there)")
+    prompts = pd.read_parquet(args.capture / "prompts.parquet")
+    for spec in specs:  # the target exists for the module (before any GPU work)
+        first = prompts.question[prompts.module == spec["module"]].iloc[0]
+        if spec["target"] not in MP.targets(MV.parse(spec["module"], first)):
+            raise SystemExit(f"{spec['id']}: {spec['target']} is not a probe target of {spec['module']}")
 
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = False  # rl.py's actor precision
@@ -181,7 +206,6 @@ def main(argv=None):
     env = TextEnv(corpus, pre.env.max_answer, think=slots)
     dev = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, env.slots)
     full = dev.panel(len(dev), 0)  # every dev prompt, in each module's capture permutation
-    prompts = pd.read_parquet(args.capture / "prompts.parquet")
     columns = capture_manifest["columns"]
     modules = sorted({s["module"] for s in specs})
     pool_idx, problems = [], {}
@@ -216,7 +240,8 @@ def main(argv=None):
         clean = think_rollout(actor, decoder, pool, slots=slots, max_answer=env.max_answer, record=True)
         mismatch = sum(a != b for a, b in zip(det.answers, clean["answers"]))
         mean_err = float((det.think_means - clean["thought_means"]).abs().max())
-        if mismatch or mean_err > 1e-5:
+        if mismatch or not torch.equal(det.think_means, clean["thought_means"]) or \
+                not torch.equal(det.tokens, clean["tokens"]):
             raise SystemExit(f"{label}: think_rollout differs from env.rollout ({mismatch} answers, "
                              f"thought means {mean_err:.3g})")
         correct = np.array([a == g for a, g in zip(clean["answers"], pool.answers)])
@@ -231,43 +256,57 @@ def main(argv=None):
             cp = [problems[i] for i in cand]
             donor = CF.pair(cp, cp, spec["variable"], rng)
             same = CF.pair(cp, cp, spec["variable"], rng, rule=CF.same_value)
-            keep = (donor >= 0) & (same >= 0)
-            rec, don, sam = cand[keep], cand[donor[keep]], cand[same[keep]]
+            # The primary contrasts need only a donor; same_value is scored where a same-value donor exists.
+            keep = donor >= 0
+            rec, don, sam = cand[keep], cand[donor[keep]], cand[np.maximum(same[keep], 0)]
+            has_same = same[keep] >= 0
+            report["specs"][sid] = {"recipients": len(rec), "candidates": len(cand),
+                                    "no_donor": int((donor < 0).sum()), "same_value_recipients": int(has_same.sum())}
+            if len(rec) == 0:
+                print(f"{label} {sid}: no recipients", flush=True)
+                continue
             sub = fit_subspace(args.capture, label, prompts, spec, columns)
             subspaces[f"{label}/{sid}"] = sub["U"].numpy()
             u = sub["U"]
-            if spec["layer"] == "z":
-                site = clean["thoughts"][:, spec["slot"]].float().cpu()
-            else:
-                site = clean["recorded"][:, spec["slot"], LAYER_NAMES.index(spec["layer"])].float().cpu()
-            d = deltas(site[rec], site[don], site[sam], u, gen)
             part = pool.select(rec)
+            layer = LAYER_NAMES.index(spec["layer"]) if spec["layer"] != "z" else None
+            # The recipients' own batch, unpatched: its answers must be the pool run's (fail closed), and the
+            # recipients' site states come from it; the donors' come from the pool run.
+            own = think_rollout(actor, decoder, part, slots=slots, max_answer=env.max_answer, record=True)
+            moved = sum(a != clean["answers"][i] for a, i in zip(own["answers"], rec))
+            if moved:
+                raise SystemExit(f"{label} {sid}: {moved} recipients answer differently in their own batch")
+            x, x_pool = site_state(own, spec["slot"], layer), site_state(clean, spec["slot"], layer)
+            d = deltas(x, x_pool[don], x_pool[sam], u, gen)
+            d["same_value"][~torch.as_tensor(has_same)] = 0
             preds = [CF.predictions(problems[r], problems[j]) for r, j in zip(rec, don)]
             preds_same = [CF.predictions(problems[r], problems[j]) for r, j in zip(rec, sam)]
-            report["specs"][sid] = {"recipients": len(rec), "candidates": len(cand),
-                                    "no_donor": int((donor < 0).sum()), "no_same_value_donor": int((same < 0).sum()),
-                                    **{k: v for k, v in sub.items() if k not in ("U", "singular_values")},
-                                    "delta_norms": {c: float(v.norm(dim=1).mean()) for c, v in d.items()},
-                                    "site_norm": float(site[rec].norm(dim=1).mean())}
+            report["specs"][sid].update({
+                **{k: v for k, v in sub.items() if k not in ("U", "singular_values")},
+                "singular_values": sub["singular_values"].tolist(),
+                "delta_norms": {c: float(v.norm(dim=1).mean()) for c, v in d.items()},
+                "site_norm": float(x.norm(dim=1).mean())})
             for cond in CONDITIONS:
                 delta = d[cond].to(device)
-                if spec["layer"] == "z":
-                    forced = clean["thoughts"][torch.as_tensor(rec, device=device)].clone()
+                if layer is None:
+                    forced = own["thoughts"].clone()
                     forced[:, spec["slot"]] += delta
                     override = torch.arange(slots, device=device) == spec["slot"]
                     out = think_rollout(actor, decoder, part, slots=slots, max_answer=env.max_answer,
                                         think_forced=forced, think_override=override)
                 else:
                     out = think_rollout(actor, decoder, part, slots=slots, max_answer=env.max_answer,
-                                        residual_patch=(LAYER_NAMES.index(spec["layer"]), spec["slot"],
-                                                        lambda x, delta=delta: x + delta))
+                                        residual_patch=(layer, spec["slot"], lambda v, delta=delta: v + delta))
                 cats = preds_same if cond == "same_value" else preds
                 for i, (a, pr) in enumerate(zip(out["answers"], cats)):
-                    records.append({"checkpoint": label, "spec": sid, "condition": cond,
+                    if cond == "same_value" and not has_same[i]:
+                        continue
+                    records.append({"checkpoint": label, "spec": sid, "condition": cond, "row": i,
                                     "recipient": pool.questions[rec[i]],
                                     "donor": pool.questions[(sam if cond == "same_value" else don)[i]],
+                                    "donor_index": int((sam if cond == "same_value" else don)[i]),
                                     "answer": a, **{f"is_{k}": v for k, v in
-                                                    CF.classify(a, pr, lambda x, y: x == y).items()},
+                                                    CF.classify(a, pr, lambda p, q: p == q).items()},
                                     **{f"pred_{k}": v for k, v in pr.items()}})
             print(f"{label} {sid}: {len(rec)} recipients ({len(cand)} correct)", flush=True)
         manifest["checkpoints"][label] = report
@@ -278,32 +317,50 @@ def main(argv=None):
     frame.to_parquet(args.out_dir / "outcomes.parquet")
     np.savez(args.out_dir / "subspaces.npz", **subspaces)
     rng = np.random.default_rng(args.seed)
+    tested = set()
     for (label, sid), g in frame.groupby(["checkpoint", "spec"], sort=True):
         spec = next(s for s in specs if s["id"] == sid)
         target = f"is_cf_{spec['variable']}"
-        by = {c: g[g.condition == c].reset_index(drop=True) for c in CONDITIONS}
+        by = {c: g[g.condition == c].sort_values("row").reset_index(drop=True) for c in CONDITIONS}
         cats = [c for c in g.columns if c.startswith("is_")]
         entry = {"rates": {c: {k: float(by[c][k].mean()) for k in cats if by[c][k].notna().all()}
-                           for c in CONDITIONS}, "n": len(by["probe"]), "contrasts": {}}
+                           for c in CONDITIONS}, "n": len(by["probe"]),
+                 "same_value_n": len(by["same_value"]), "contrasts": {}}
         for ctl in CONTROLS:
+            if not (by["probe"].row.to_numpy() == by[ctl].row.to_numpy()).all():
+                raise SystemExit(f"{label} {sid}: unpaired outcomes")
             a, b = by["probe"][target].to_numpy(), by[ctl][target].to_numpy()
             test = ST.mcnemar(a, b)
-            test["ci95"] = ST.bootstrap_difference(a, b, np.zeros(len(a)), rng)
+            test["ci95_donor_clustered"] = ST.cluster_bootstrap_difference(a, b, by["probe"].donor_index.to_numpy(),
+                                                                           rng)
             entry["contrasts"][ctl] = test
             if spec.get("primary") and label in args.primary:
                 summary["primary"].append({"checkpoint": label, "spec": sid, "control": ctl, "p": test["p"]})
-        unchanged = by["same_value"]["is_unchanged"].to_numpy()
-        entry["same_value_unchanged"] = float(unchanged.mean())
+                tested.add((label, sid))
+        entry["same_value_unchanged"] = float(by["same_value"]["is_unchanged"].mean()) if len(by["same_value"]) \
+            else None
         entry["none_unchanged"] = float(by["none"]["is_unchanged"].mean())
         summary["specs"][f"{label}/{sid}"] = entry
+    # A pre-registered primary contrast with no recipients stays in the family, untested (p = 1).
+    for label in args.primary:
+        for spec in specs:
+            if spec.get("primary") and (label, spec["id"]) not in tested:
+                summary["primary"] += [{"checkpoint": label, "spec": spec["id"], "control": ctl, "p": 1.0,
+                                        "untested": True} for ctl in CONTROLS]
+    if len(summary["primary"]) != json.loads(args.spec.read_text())["holm_family"]:
+        raise SystemExit("the primary family is not the pre-registered size")
     adjusted, reject = ST.holm([c["p"] for c in summary["primary"]])
     for c, p, r in zip(summary["primary"], adjusted, reject):
         c["p_holm"], c["reject"] = p, r
     for key, entry in summary["specs"].items():
         label, sid = key.split("/", 1)
-        entry["beats_both_controls_under_holm"] = all(any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and
-                                     c["reject"] and entry["contrasts"][ctl]["difference"] > 0
-                                     for c in summary["primary"]) for ctl in CONTROLS)
+        spec = next(s for s in specs if s["id"] == sid)
+        if not (spec.get("primary") and label in args.primary):
+            entry["beats_both_controls_under_holm"] = None  # not in the confirmatory family
+            continue
+        entry["beats_both_controls_under_holm"] = all(
+            any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and c["reject"]
+                and entry["contrasts"][ctl]["difference"] > 0 for c in summary["primary"]) for ctl in CONTROLS)
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     manifest["sha256"] = {str(p.relative_to(args.out_dir)): sha256_file(p)
                           for p in sorted(args.out_dir.rglob("*")) if p.is_file()}

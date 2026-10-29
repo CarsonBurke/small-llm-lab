@@ -54,6 +54,20 @@ def bootstrap_difference(a: np.ndarray, b: np.ndarray, strata: np.ndarray, rng: 
     return float(lo), float(hi)
 
 
+def cluster_bootstrap_difference(a: np.ndarray, b: np.ndarray, clusters: np.ndarray, rng: np.random.Generator,
+                                 draws: int = 2000) -> tuple[float, float]:
+    """95% CI of mean(a - b), resampling whole clusters (recipients that share
+    a donor are not independent)."""
+    diff = np.asarray(a, np.float64) - np.asarray(b, np.float64)
+    ids, inverse = np.unique(clusters, return_inverse=True)
+    sums = np.bincount(inverse, diff, len(ids))
+    sizes = np.bincount(inverse, minlength=len(ids)).astype(np.float64)
+    pick = rng.integers(0, len(ids), (draws, len(ids)))
+    boots = sums[pick].sum(1) / sizes[pick].sum(1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
 def mcnemar_power(n: int, p0: float, delta: float, alpha: float) -> float:
     """Exact power of the two-sided McNemar test at level ``alpha`` with n
     recipients, the control rate p0 and the treatment rate p0 + delta,
