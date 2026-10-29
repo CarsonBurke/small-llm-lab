@@ -127,3 +127,23 @@ def test_rollout_tags_equal_the_eager_reads_bitwise():
     ro.rewards = torch.rand(rows, generator=g)  # E[R | z]-like rewards
     deferred, eager = resolve(rollout_tags(ro, prompts, V.END_ANSWER)), eager_rollout_tags(ro, prompts, V.END_ANSWER)
     assert list(deferred) == list(eager) and deferred == eager
+
+
+def test_horizon_stop_is_the_step_the_device_loop_reads_all_done():
+    """``text.horizon_stop`` against the rollout loop's own recurrence:
+    done |= (j + 1 >= horizon) | (last + j + 2 >= max_len), break at the
+    last step or the first step with every row done."""
+    from postraining.latent_jepa.text import horizon_stop
+
+    rng = np.random.default_rng(3)
+    for _ in range(500):
+        rows, max_len = int(rng.integers(1, 9)), int(rng.integers(4, 40))
+        last = rng.integers(0, max_len - 1, rows)  # room >= 1
+        steps = min(int(rng.integers(1, 40)), int((max_len - 1 - last).max()))
+        horizon = rng.integers(1, 45, rows)
+        done = np.zeros(rows, dtype=bool)
+        for j in range(steps):
+            done |= (j + 1 >= horizon) | (last + j + 2 >= max_len)
+            if j == steps - 1 or done.all():
+                break
+        assert horizon_stop(horizon.tolist(), last.tolist(), max_len, steps) == j

@@ -89,7 +89,10 @@ def resolve(tags: dict) -> dict:
 def to_device(x: Tensor, device) -> Tensor:
     """``x.to(device)`` without the blocking copy's stream sync (a host
     tensor goes through pinned memory, asynchronously); a tensor already on
-    ``device`` is returned as it is."""
+    ``device`` (or with ``device`` None, as ``Tensor.to(None)``) is returned
+    as it is."""
+    if device is None:
+        return x
     device = torch.device(device)
     if x.device == device:
         return x

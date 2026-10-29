@@ -32,6 +32,7 @@ from torch import Tensor
 
 from . import vocab as V
 from .model import padded_mask
+from .telemetry import to_device
 
 CORPUS_SCHEMAS = {V.SCHEMA: "latent_jepa_byte_corpus/v1", V.BPE_SCHEMA: "latent_jepa_token_corpus/v1"}
 EPISODE_SCHEMA = "bare_problem_think_slots_answer/v2"
@@ -426,17 +427,29 @@ def _left_pad(prompts: list[list[int]], pad: int, device) -> tuple[Tensor, Tenso
     lengths = torch.tensor([len(p) for p in prompts])
     key_valid = torch.arange(width)[None] >= (width - lengths)[:, None]
     positions = (torch.arange(width)[None] - (width - lengths)[:, None]).clamp(min=0)
-    return tokens.to(device), key_valid.to(device), positions.to(device)
+    # Built on the host and moved without a host sync.
+    return tuple(to_device(x, device) for x in (tokens, key_valid, positions))
 
 
-def _answer_steps(positions: Tensor, max_len: int, max_answer: int) -> int:
-    """Generation steps: answer token j sits at position last + 1 + j, so a
-    row has room for max_len - 1 - last tokens and stops at its own window
-    end (rows run until the roomiest one is done)."""
-    room = max_len - positions[:, -1] - 1
-    if int(room.min()) < 1:
+def _answer_steps(lengths: list[int], max_len: int, max_answer: int) -> int:
+    """Generation steps of left-padded prompts of ``lengths`` tokens: answer
+    token j sits at position last + 1 + j (last = length - 1), so a row has
+    room for max_len - 1 - last tokens and stops at its own window end (rows
+    run until the roomiest one is done)."""
+    room = [max_len - n for n in lengths]
+    if min(room) < 1:
         raise ValueError(f"a prompt fills the {max_len}-position window")
-    return min(max_answer, int(room.max()))
+    return min(max_answer, max(room))
+
+
+def horizon_stop(horizon: list[int], last: list[int], max_len: int, steps: int) -> int:
+    """The answer step at which a horizon rollout's loop ends, from host
+    values: row r is done after step j once j + 1 >= horizon[r] or its
+    window ends (last[r] + j + 2 >= max_len), both monotone in j, so every
+    row is done from max_r min(horizon[r] - 1, max_len - 2 - last[r]) on,
+    and the loop stops there or at its last step: the step the device
+    loop's per-step ``done.all()`` read finds."""
+    return min(steps - 1, max(min(h - 1, max_len - 2 - p) for h, p in zip(horizon, last)))
 
 
 @dataclass
@@ -580,9 +593,17 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     tokens, key_valid, positions = _left_pad(base, vocab.pad, device)
     batch, width = tokens.shape
     if think:
+        # The slot columns, checked on the host before the copy.
+        cols = think_columns(width, slots)
+        if any(len(p) < width - cols.start or p[len(p) - width + cols.start:len(p) - width + cols.stop]
+               != [vocab.slot] * slots for p in base):
+            raise ValueError("thinking prompts end in the slots and their two closing tokens")
         tokens, key_valid, positions = (x.repeat_interleave(group, 0) for x in (tokens, key_valid, positions))
     prompt_tokens, prompt_valid = tokens, key_valid
-    steps = _answer_steps(positions, model.cfg.max_len, max_answer)
+    steps = _answer_steps([len(p) for p in base], model.cfg.max_len, max_answer)
+    # A horizon run's last step, from the host (``horizon_stop``): the loop reads no ``done``.
+    stop = None if horizon is None else horizon_stop(
+        horizon.tolist(), [len(p) - 1 for p in base for _ in range(group)], model.cfg.max_len, steps)
     if not 0 <= branch_at < steps:
         raise ValueError("branch point must precede the last answer slot")
     free_at = branch_at
@@ -593,9 +614,6 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         free_at = int(forced.max())
     caches = model.new_caches()
     if think:
-        cols = think_columns(width, slots)
-        if not (tokens[:, cols] == vocab.slot).all():
-            raise ValueError("thinking prompts end in the slots and their two closing tokens")
         plain = model.encode(torch.cat([tokens[:, :cols.start], tokens[:, cols.stop:]], 1))
         e = torch.cat([plain[:, :cols.start], plain.new_zeros(plain.shape[0], slots, plain.shape[-1]),
                        plain[:, cols.start:]], 1)
@@ -673,7 +691,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         valid[:, j] = ~done
         ended = j + 1 >= horizon if horizon is not None else token == vocab.end_answer
         done = done | ended | (last + j + 2 >= model.cfg.max_len)
-        if j == steps - 1 or (j >= free_at and bool(done.all())):
+        if j == steps - 1 or (j >= free_at and (j == stop if stop is not None else bool(done.all()))):
             break
         if bottleneck:
             history = torch.cat([history, token[:, None]], 1)
@@ -682,7 +700,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         mu, h = model.predict(fed[:, None], caches=caches, positions=(last + j + 1).clamp(max=model.cfg.max_len - 1)[:, None],
                               mask=key_valid[:, None, None, :])
         mu, h = mu[:, 0].float(), h[:, 0]
-    width = int(valid.any(0).nonzero().max()) + 1
+    # Free from step 0, the loop stops at the first step after which every row is done (or its last):
+    # every column through j holds a valid slot and none after it, so the trim needs no device read.
+    width = j + 1 if free_at == 0 else int(valid.any(0).nonzero().max()) + 1
     out, valid = out[:, :width], valid[:, :width]
     answers = [parse_answer(vocab, r) for r in out.cpu().tolist()]
     per = rows // batch
@@ -692,7 +712,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
 
     return EpisodeRollout([p for p in base for _ in range(per)], rep_prompts(prompt_tokens), rep_prompts(prompt_valid),
                           rep_prompts(prompt_latents), latents[:, :width], means[:, :width], noise[:, :width], out,
-                          valid, answers, grade(answers, gold).to(device), per,
+                          valid, answers, to_device(grade(answers, gold), device), per,
                           think=slots if think else 0, think_means=think_means, think_noise=think_noise)
 
 
@@ -757,7 +777,7 @@ def token_episode_rollout(lm, episodes: Episodes, *, slots: int, max_answer: int
     prompt_tokens, prompt_valid = tokens, key_valid
     rows = tokens.shape[0]
     max_len = lm.body.pos.shape[0]
-    steps = _answer_steps(positions, max_len, max_answer)
+    steps = _answer_steps([len(p) for p in prompts], max_len, max_answer)
     thoughts = None
 
     def draw(logits: Tensor) -> Tensor:
@@ -812,12 +832,13 @@ def token_episode_rollout(lm, episodes: Episodes, *, slots: int, max_answer: int
         key_valid = torch.cat([key_valid, torch.ones(rows, 1, dtype=torch.bool, device=device)], 1)
         logits = lm(token[:, None], caches=caches, positions=(last + j + 1).clamp(max=max_len - 1)[:, None],
                     mask=key_valid[:, None, None, :])[:, 0].float()
-    width = int(valid.any(0).nonzero().max()) + 1
+    width = j + 1  # as the latent run's: the loop stops at the first all-done step (or its last)
     out, valid = out[:, :width], valid[:, :width]
     answers = [parse_answer(vocab, r) for r in out.cpu().tolist()]
     empty = torch.zeros(rows, width, 0, device=device)
     return EpisodeRollout(prompts, prompt_tokens, prompt_valid, torch.zeros(rows, prompt_tokens.shape[1], 0, device=device),
-                          empty, empty, empty, out, valid, answers, grade(answers, gold).to(device), group, thoughts,
+                          empty, empty, empty, out, valid, answers, to_device(grade(answers, gold), device), group,
+                          thoughts,
                           think=slots if think else 0, text_ids=vocab.text_ids)
 
 

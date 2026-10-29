@@ -38,6 +38,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from . import vocab as V
+from .telemetry import to_device
 
 
 @dataclass
@@ -51,6 +52,7 @@ class AnswerLattice:
     edge: Tensor  # (B, E) real edges
     length: Tensor  # (B,) gold bytes n
     end_answer: int
+    max_length: int  # max(length), held on the host
 
     @property
     def horizon(self) -> Tensor:
@@ -91,9 +93,11 @@ class LatticeBuilder:
             if row:
                 table[r, :len(row)] = torch.tensor(row)
                 edge[r, :len(row)] = True
-        table, edge = table.to(device), edge.to(device)
-        length = torch.tensor([len(g) for g in golds], dtype=torch.long, device=device)
-        return AnswerLattice(table[..., 0], table[..., 1], table[..., 2], edge, length, self.end_answer)
+        # Pinned, non-blocking copies: building a batch's lattices never waits on the device.
+        table, edge = to_device(table, device), to_device(edge, device)
+        length = to_device(torch.tensor([len(g) for g in golds], dtype=torch.long), device)
+        return AnswerLattice(table[..., 0], table[..., 1], table[..., 2], edge, length, self.end_answer,
+                             max(map(len, golds)))
 
 
 def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) -> Tensor:
@@ -106,7 +110,7 @@ def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) ->
         raise ValueError("valid marks the answer slots of logp")
     edge_p = logp.gather(-1, lattice.token[:, None, :].expand(rows, slots, -1)).double().exp() * lattice.edge[:, None, :]
     stop_p = logp[..., lattice.end_answer].double().exp()
-    offsets = int(lattice.length.max()) + 1
+    offsets = lattice.max_length + 1
     # Each edge's destination one-hot (B, E, N): a contraction, not an atomic
     # scatter, so the sum is deterministic (exact resume).
     into = F.one_hot(lattice.dst, offsets).double()

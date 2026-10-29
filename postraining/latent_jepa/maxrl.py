@@ -57,6 +57,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .telemetry import to_device
+
 
 ROUNDING = 1e-6  # float32 log-softmax rounding a probability may carry
 
@@ -96,7 +98,7 @@ def maxrl_coefficients(q: Tensor, group: int) -> MaxRL:
     if not bool(((q >= -ROUNDING) & (q <= 1 + ROUNDING)).all()):
         raise ValueError("q are success probabilities")
     q = q.clamp(0.0, 1.0)
-    x, w = (torch.as_tensor(v, dtype=torch.float64, device=q.device) for v in _nodes((group + 1) // 2))
+    x, w = (to_device(torch.as_tensor(v, dtype=torch.float64), q.device) for v in _nodes((group + 1) // 2))
     # (G, nodes, N): 1 - q_j + q_j t at each node t; I_i the weighted sum of the leave-one-out products.
     factors = 1 - q[:, None, :] + q[:, None, :] * x[None, :, None]
     integral = (leave_one_out_products(factors) * w[None, :, None]).sum(1)
