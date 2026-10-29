@@ -7,27 +7,30 @@ control of the attention keys and of the residual stream.
 
 - ``think_forced`` / ``think_override``: slot s is fed a given latent, as in
   ``episode_rollout``.
-- ``residual_patch``: (layer, slot, fn). Layer indexes the capture's
+- ``patches``: (layer, slot, fn) triples. Layer ``THOUGHT`` (-1) is the
+  thought z_s itself, before it is fed; otherwise it indexes the capture's
   ``LAYER_NAMES``: 0 the predictor input, l the output of block l, and
-  ``len(blocks) + 1`` the final norm h. The state at that layer, at the step
-  that consumes slot s's thought is replaced by fn(x). Everything after it is
-  recomputed from the patched state.
-- ``plan`` (``PathPlan``): the attention keys of slot j, separating the three
-  paths by which slot j's content can act.
+  ``len(blocks) + 1`` the final norm h, at the step that consumes slot s's
+  thought. The state there is replaced by fn(x), with x the state as this
+  run computed it (so a patch at a later slot sees the effect of earlier
+  ones), and everything after it is recomputed from the patched state.
+- ``plan`` (``PathPlan``): the attention keys of the slots in ``plan.slots``,
+  separating the three paths by which slot j's content can act.
   - (i) its K/V, read by the readout queries (``</think>``, ``<answer>``, and
     the answer steps);
   - (ii) its K/V, read by later slot queries;
   - (iii) the recurrence: the next thought is mu of the state that consumed z_j.
 
-  A dual-step mode runs the slot-j step twice, once with the clean z_j and once
-  with the donor z_j, from the same caches. It keeps the chosen K/V copies, each
+  A dual-step mode runs each planned slot's step twice, once with the clean
+  z_j (this run's own) and once with the donor z_j, from the same caches. It keeps the chosen K/V copies, each
   visible to the audience the mode names, and continues from the chosen state.
-  The knockout modes hide slot j's key from an audience. ``latest_only`` lets
+  The knockout modes hide the planned slots' keys from an audience (all
+  slots from the readout: the question-only readout). ``latest_only`` lets
   each slot query see only the slot before it, and the readout only the last
   slot.
 
 ``record``: every layer's state at every slot step, (rows, slots,
-len(blocks) + 2, D), indexed as ``residual_patch``: the donor activations.
+len(blocks) + 2, D), indexed as ``patches``: the donor activations.
 
 ``horizon`` (rows,) runs each row exactly that many answer steps, as
 ``episode_rollout``'s horizon run (for exact candidate log-probabilities from
@@ -48,6 +51,7 @@ from .model import padded_mask
 from .text import _answer_steps, _left_pad, parse_answer, think_columns
 
 ALL, SLOTS, READOUT = 0, 1, 2  # key audiences
+THOUGHT = -1  # the patch layer of the thought z_s itself
 DUAL_MODES = ("kv_all", "recurrence", "kv_readout", "kv_slots")
 KNOCKOUT_MODES = ("knockout_all", "knockout_readout", "knockout_slots")
 MODES = ("none", "full", *DUAL_MODES, *KNOCKOUT_MODES, "latest_only")
@@ -56,16 +60,19 @@ MODES = ("none", "full", *DUAL_MODES, *KNOCKOUT_MODES, "latest_only")
 @dataclass
 class PathPlan:
     mode: str = "none"
-    slot: int = -1
-    donor: Tensor | None = None  # (rows, k) the donor thought at ``slot`` (full and dual modes)
+    slots: tuple[int, ...] = ()
+    donor: Tensor | None = None  # (rows, slots, k) donor thoughts, read at ``slots`` (full and dual modes)
 
     def __post_init__(self):
+        self.slots = tuple(sorted(set(self.slots)))
         if self.mode not in MODES:
             raise ValueError(f"mode is one of {MODES}")
         if (self.mode == "full" or self.mode in DUAL_MODES) != (self.donor is not None):
-            raise ValueError("full and dual modes take a donor thought, the others none")
-        if self.mode not in ("none", "latest_only") and self.slot < 0:
-            raise ValueError("this mode acts on one slot")
+            raise ValueError("full and dual modes take donor thoughts, the others none")
+        if (self.mode in ("none", "latest_only")) != (not self.slots) or any(s < 0 for s in self.slots):
+            raise ValueError("this mode acts on planned slots (none and latest_only on none)")
+        if self.donor is not None and (self.donor.dim() != 3 or self.donor.shape[1] <= max(self.slots)):
+            raise ValueError("donor thoughts are (rows, slots, k)")
 
 
 def dual_choice(mode: str) -> tuple[list[tuple[str, int]], str]:
@@ -86,7 +93,7 @@ def visible(key_valid: Tensor, key_slot: Tensor, key_audience: Tensor, plan: Pat
     hide = torch.zeros_like(key_slot, dtype=torch.bool)
     if plan.mode == "knockout_all" or (plan.mode == "knockout_readout" and query == "readout") or \
             (plan.mode == "knockout_slots" and query == "slot"):
-        hide = key_slot == plan.slot
+        hide = torch.isin(key_slot, key_slot.new_tensor(plan.slots))
     if plan.mode == "latest_only":
         keep = query_slot - 1 if query == "slot" else slots - 1
         hide = (key_slot >= 0) & (key_slot != keep)
@@ -104,15 +111,19 @@ def _step_mask(seen: Tensor, new: int) -> Tensor:
 @torch.no_grad()
 def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, horizon: Tensor | None = None,
                   think_forced: Tensor | None = None, think_override: Tensor | None = None,
-                  residual_patch: tuple[int, int, object] | None = None, plan: PathPlan | None = None,
+                  patches: list[tuple[int, int, object]] = (), plan: PathPlan | None = None,
                   record: bool = False) -> dict:
     plan = plan or PathPlan()
+    patches = list(patches)
     if model.training:
         raise ValueError("an eval-mode model (training BatchNorm would mix rows)")
     if slots < 1:
         raise ValueError("a thinking rollout has slots")
-    if residual_patch is not None and plan.mode in DUAL_MODES:
-        raise ValueError("a residual patch and a dual-step plan would both act on one step")
+    if patches and plan.mode in DUAL_MODES:
+        raise ValueError("a patch and a dual-step plan would both act on one step")
+    if len({(layer, s) for layer, s, _ in patches}) != len(patches) or \
+            any(not 0 <= s < slots or layer < THOUGHT for layer, s, _ in patches):
+        raise ValueError("patches name distinct (layer, slot) sites of this rollout")
     if record and plan.mode in DUAL_MODES:
         raise ValueError("a dual-step plan runs slot j twice: record the clean run instead")
     if (think_forced is None) != (think_override is None):
@@ -126,8 +137,10 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
     rows, width = tokens.shape
     if think_forced is not None and think_forced.shape[:2] != (rows, slots):
         raise ValueError("think_forced holds every row's slots")
-    if plan.donor is not None and plan.donor.shape[0] != rows:
-        raise ValueError("the donor thought holds one row per episode")
+    if plan.donor is not None and plan.donor.shape[:2] != (rows, slots):
+        raise ValueError("the donor thoughts hold every row's slots")
+    if any(s >= slots for s in plan.slots):
+        raise ValueError("the plan names this rollout's slots")
     if horizon is not None and horizon.shape != (rows,):
         raise ValueError("horizon holds one count per row")
     cols = think_columns(width, slots)
@@ -145,6 +158,9 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
     kaud = torch.zeros(head, dtype=torch.long, device=device)
     thoughts, means = torch.zeros(rows, slots, k, device=device), torch.zeros(rows, slots, k, device=device)
     layers = len(pred.blocks) + 2  # the input, each block's output, h: the capture's LAYER_NAMES
+    if any(layer >= layers for layer, _, _ in patches):
+        raise ValueError(f"patch layers are THOUGHT or below {layers}")
+    by_site = {(layer, s): fn for layer, s, fn in patches}
     recorded = torch.zeros(rows, slots, layers, h.shape[-1], device=device) if record else None
     hooks, state = [], {"slot": None}
 
@@ -153,9 +169,9 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
         if s is None:
             return None
         out = None
-        if residual_patch is not None and residual_patch[0] == index and residual_patch[1] == s:
+        if (fn := by_site.get((index, s))) is not None:
             out = x.clone()
-            out[:, -1] = residual_patch[2](x[:, -1].float()).to(x.dtype)
+            out[:, -1] = fn(x[:, -1].float()).to(x.dtype)
         if record:  # the state that flows on (patched, if this is the patched layer)
             recorded[:, s, index] = (x if out is None else out)[:, -1].float()
         return out
@@ -180,14 +196,16 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
             z = mu_s
             if think_override is not None and bool(think_override[s]):
                 z = think_forced[:, s].float()
-            if plan.mode == "full" and s == plan.slot:
-                z = plan.donor.float()
+            if (fn := by_site.get((THOUGHT, s))) is not None:
+                z = fn(z)
+            if plan.mode == "full" and s in plan.slots:
+                z = plan.donor[:, s].float()
             thoughts[:, s], means[:, s] = z, mu_s
             seen = visible(kv, kslot, kaud, plan, "slot", s, slots)
-            if plan.mode in DUAL_MODES and s == plan.slot:
+            if plan.mode in DUAL_MODES and s in plan.slots:
                 start = caches[0]["k"].shape[2]
                 runs = {}
-                for name, zz in (("clean", z), ("donor", plan.donor.float())):
+                for name, zz in (("clean", z), ("donor", plan.donor[:, s].float())):
                     out = step(zz, t, s, _step_mask(seen, 1))
                     runs[name] = (out, [(c["k"][:, :, start:], c["v"][:, :, start:]) for c in caches])
                     for c in caches:
@@ -200,7 +218,7 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
                     kslot = torch.cat([kslot, kslot.new_tensor([s])])
                     kaud = torch.cat([kaud, kaud.new_tensor([audience])])
                 if follow == "donor":
-                    thoughts[:, s] = plan.donor.float()
+                    thoughts[:, s] = plan.donor[:, s].float()
                 mu, h = runs[follow][0]
             else:
                 mu, h = step(z, t, s, _step_mask(seen, 1))

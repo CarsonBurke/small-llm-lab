@@ -335,7 +335,7 @@ def main(argv=None):
                                         think_forced=forced, think_override=override)
                 else:
                     out = think_rollout(actor, decoder, part, slots=slots, max_answer=env.max_answer,
-                                        residual_patch=(layer, spec["slot"], lambda v, delta=delta: v + delta))
+                                        patches=[(layer, spec["slot"], lambda v, delta=delta: v + delta)])
                 cats = preds_same if cond == "same_value" else preds
                 for i, (a, pr) in enumerate(zip(out["answers"], cats)):
                     if cond == "same_value" and not has_same[i]:

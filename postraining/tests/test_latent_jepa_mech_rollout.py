@@ -25,7 +25,7 @@ def keys(dual: str | None = None, at: int = 1):
 
 
 def seen(plan, query, query_slot=-1, dual=None):
-    valid, slot, audience = keys(dual, plan.slot)
+    valid, slot, audience = keys(dual, plan.slots[0] if plan.slots else 1)
     return MR.visible(valid, slot, audience, plan, query, query_slot, SLOTS)[0].tolist()
 
 
@@ -35,13 +35,13 @@ def test_no_plan_sees_every_real_key():
 
 
 def test_kv_readout_separates_the_readout_path():
-    d = torch.zeros(1, 4)
-    plan = MR.PathPlan("kv_readout", 1, d)
+    d = torch.zeros(1, SLOTS, 4)
+    plan = MR.PathPlan("kv_readout", (1,), d)
     # keys: pad, prompt, slot0, slot1 clean (slot queries), slot1 donor (readout), slot2
     assert seen(plan, "slot", 2, "kv_readout") == [False, True, True, True, False, True]
     assert seen(plan, "readout", dual="kv_readout") == [False, True, True, False, True, True]
     assert MR.dual_choice("kv_readout")[1] == "clean"
-    plan = MR.PathPlan("kv_slots", 1, d)
+    plan = MR.PathPlan("kv_slots", (1,), d)
     assert seen(plan, "slot", 2, "kv_slots") == [False, True, True, True, False, True]
     assert seen(plan, "readout", dual="kv_slots") == [False, True, True, False, True, True]
     assert MR.dual_choice("kv_slots")[0] == [("donor", MR.SLOTS), ("clean", MR.READOUT)]
@@ -53,12 +53,18 @@ def test_recurrence_and_kv_all_swap_complementary_paths():
 
 
 def test_knockouts_hide_one_slot_from_their_audience():
-    assert seen(MR.PathPlan("knockout_all", 1), "slot", 2) == [False, True, True, False, True]
-    assert seen(MR.PathPlan("knockout_all", 1), "readout") == [False, True, True, False, True]
-    assert seen(MR.PathPlan("knockout_readout", 1), "slot", 2) == [False, True, True, True, True]
-    assert seen(MR.PathPlan("knockout_readout", 1), "readout") == [False, True, True, False, True]
-    assert seen(MR.PathPlan("knockout_slots", 1), "slot", 2) == [False, True, True, False, True]
-    assert seen(MR.PathPlan("knockout_slots", 1), "readout") == [False, True, True, True, True]
+    assert seen(MR.PathPlan("knockout_all", (1,)), "slot", 2) == [False, True, True, False, True]
+    assert seen(MR.PathPlan("knockout_all", (1,)), "readout") == [False, True, True, False, True]
+    assert seen(MR.PathPlan("knockout_readout", (1,)), "slot", 2) == [False, True, True, True, True]
+    assert seen(MR.PathPlan("knockout_readout", (1,)), "readout") == [False, True, True, False, True]
+    assert seen(MR.PathPlan("knockout_slots", (1,)), "slot", 2) == [False, True, True, False, True]
+    assert seen(MR.PathPlan("knockout_slots", (1,)), "readout") == [False, True, True, True, True]
+
+
+def test_knockout_of_every_slot_leaves_the_readout_the_question():
+    plan = MR.PathPlan("knockout_readout", tuple(range(SLOTS)))
+    assert seen(plan, "readout") == [False, True, False, False, False]
+    assert seen(plan, "slot", 2) == [False, True, True, True, True]
 
 
 def test_latest_only_keeps_the_prompt_and_one_slot():
@@ -76,10 +82,14 @@ def test_step_mask_appends_causal_new_keys():
 
 def test_plans_validate():
     with pytest.raises(ValueError):
-        MR.PathPlan("kv_all", 1)
+        MR.PathPlan("kv_all", (1,))
     with pytest.raises(ValueError):
         MR.PathPlan("knockout_all")
     with pytest.raises(ValueError):
-        MR.PathPlan("knockout_all", 1, torch.zeros(1, 4))
+        MR.PathPlan("knockout_all", (1,), torch.zeros(1, SLOTS, 4))
+    with pytest.raises(ValueError):
+        MR.PathPlan("latest_only", (1,))
+    with pytest.raises(ValueError):
+        MR.PathPlan("kv_all", (3,), torch.zeros(1, SLOTS, 4))  # the donor lacks slot 3
     with pytest.raises(ValueError):
         MR.PathPlan("bogus")
