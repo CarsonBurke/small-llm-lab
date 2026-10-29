@@ -100,15 +100,17 @@ class Run:
         for k, v in values.items():
             self.writer.add_scalar(f"{kind}/{k}", float(v), step)
 
-    def scalars(self, step: int, tags: dict, kind: str):
+    def scalars(self, step: int, tags: dict, kind: str, writer: SummaryWriter | None = None):
         """Main's convention (``postraining/train_latent_vapo.py``): each
         value under its full ``group/metric`` tag, no ``kind`` prefix in
-        TensorBoard; ``kind`` labels the metrics.jsonl row."""
+        TensorBoard; ``kind`` labels the metrics.jsonl row. ``writer``: a
+        TensorBoard run of its own for a phase on its own step axis (the
+        run's by default)."""
         row = {"step": step, "kind": kind, **{k: float(v) for k, v in tags.items()}}
         self.metrics.write(json.dumps(row) + "\n")
         self.metrics.flush()
         for k, v in tags.items():
-            self.writer.add_scalar(k, float(v), step)
+            (writer or self.writer).add_scalar(k, float(v), step)
 
     def log_time(self, kind: str, bpb: float, train_seconds: float):
         """The repository's ``time/`` charts: ``time/<kind>_bpb`` against
@@ -136,18 +138,21 @@ class Run:
         (self.dir / f"{name}.sha256").write_text(digest + "\n")
         return digest
 
-    def purge_after(self, step: int) -> int:
+    def purge_after(self, step: int, kind_steps: dict[str, int] | None = None) -> int:
         """Drop the telemetry newer than a resumed checkpoint at ``step``, as
         main does on resume (``JsonlLogger.purge_after``, ``SummaryWriter``'s
-        ``purge_step``): the continuing run logs those steps again. Returns the
-        number of metrics.jsonl rows removed."""
+        ``purge_step``): the continuing run logs those steps again.
+        ``kind_steps`` gives the metrics.jsonl rows of a kind on a step axis of
+        their own (and TensorBoard run: ``scalars``' ``writer``) their own
+        checkpoint step. Returns the number of metrics.jsonl rows removed."""
+        kind_steps = kind_steps or {}
         self.writer.close()
         self.metrics.close()
         path = self.dir / "metrics.jsonl"
         rows = path.read_text().splitlines(keepends=True)
         if rows and not rows[-1].endswith("\n"):
             rows = rows[:-1]  # a line cut short by the crash being resumed from
-        kept = [r for r in rows if json.loads(r)["step"] <= step]
+        kept = [r for r in rows if (row := json.loads(r))["step"] <= kind_steps.get(row["kind"], step)]
         tmp = path.with_suffix(".tmp")
         tmp.write_text("".join(kept))
         tmp.replace(path)

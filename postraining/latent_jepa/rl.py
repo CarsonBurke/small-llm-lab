@@ -176,6 +176,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.utils.tensorboard import SummaryWriter
 
 import postraining.benchmark_report
 import postraining.rollout_report
@@ -232,6 +233,10 @@ DEFAULT_RECIPE = {"objective": "maxrl", "baseline": "q", "reward": "marginal", "
 ABLATION_CONTRACT = {"objective": "expected", "baseline": "group", "reward": "exact", "train_encoder": False,
                      "train_decoder": False, "optimizer": "adamw", "think_slots": 0}
 MATRIX_MOMENTUM_SCHEMA = "linear_warmup_per_iteration/v1"
+# --q-warmup-seconds: critic-only updates on fresh pools of the frozen initial policy before the first actor
+# step, drawn from the same one-pass cursor the joint iterations continue (``main``).
+Q_WARMUP_SCHEMA = "critic_only_wallclock_same_one_pass_cursor/v1"
+WARMUP_SAVE_EVERY = 100  # warmup updates between latest.pt saves (a resumed warmup keeps its clock)
 # --baseline q's (alpha, beta): least squares on the batch's other groups (``q_weights``).
 Q_WEIGHTS = "leave_one_group_out_least_squares/v1"
 # --q-credit: how the q critic's served values enter the actor's coefficient (``q_value_advantage``).
@@ -295,6 +300,11 @@ def parse_args(argv=None):
                          "(control_variate, the default recipe's), or Q(s_t, a_t) replaces the row's return G in "
                          "the coefficient, w (Q - m) with MaxRL's weight and level (action_value: biased by the "
                          "critic's error, the controlled actor-critic variant)")
+    ap.add_argument("--q-warmup-seconds", type=float, default=0.0,
+                    help="--baseline q: train the critic alone for this much wall-clock time before the first actor "
+                         "step, on fresh pools of the frozen initial policy from the same one-pass cursor (the "
+                         "joint iterations continue after its prompts); its optimizer state carries into the joint "
+                         "phase, and the actor's optimizers start fresh there (0: no warmup)")
     ap.add_argument("--train-encoder", action=argparse.BooleanOptionalAction,
                     help="latent arm: also train the encoder, through the forced latents the policy reads "
                          "(default: on for the latent arm's score estimator)")
@@ -414,6 +424,8 @@ def parse_args(argv=None):
                  "credited (the hindsight critic and the gold support read the answer channel only)")
     if args.q_credit != "control_variate" and args.baseline != "q":
         ap.error("--q-credit qualifies --baseline q")
+    if not 0 <= args.q_warmup_seconds < math.inf or args.q_warmup_seconds and args.baseline != "q":
+        ap.error("--q-warmup-seconds is a finite nonnegative duration and qualifies --baseline q")
     if args.baseline in ("value", "q") and args.mask_score:
         ap.error("--baseline value and q credit every valid action; --mask-score is the group baselines' option")
     if args.ungated_critic and args.critic is None:
@@ -664,6 +676,30 @@ def q_value_advantage(q: torch.Tensor, level: torch.Tensor, row_weight: torch.Te
     the c - m part is zero-mean noise."""
     w = 1.0 if row_weight is None else row_weight.float()[:, None]
     return w * (q.detach().float() - level.float()[:, None])
+
+
+def q_fit_tags(rewards: torch.Tensor, level: torch.Tensor, c: torch.Tensor, q: torch.Tensor, m: torch.Tensor,
+               group: int, think: int) -> dict:
+    """The Q critic's held-out fit on a batch it has not trained on yet: the
+    served values (c, Q) (B, W) against each row's return over the credited
+    actions ``m``, Q's error against c's (``q/action_r2_heldout``: the share
+    of c's error the action term explains), and the prompt-level errors of
+    c_0, the group level (B,) and the leave-one-out mean; under ``think``
+    free thinking slots also the action R^2 over the thoughts and the answer."""
+    g = rewards[:, None].expand_as(c)
+    q_err, c_err = masked_mean((g - q).square(), m), masked_mean((g - c).square(), m)
+    tags = {"q/mse_heldout": float(q_err), "q/baseline_mse_heldout": float(c_err),
+            "q/action_r2_heldout": 1 - float(q_err) / max(float(c_err), 1e-12),
+            "q/prompt_mean": float(c[:, 0].mean()),
+            "q/prompt_sq_err": float((rewards - c[:, 0]).square().mean()),
+            "q/level_prompt_sq_err": float((rewards - level).square().mean()),
+            "q/loo_prompt_sq_err": float((rewards - leave_one_out_mean(rewards, group)).square().mean())}
+    if think:
+        for name, part in (("think", slice(None, think)), ("answer", slice(think, None))):
+            mp = m[:, part]
+            qp, cp = (masked_mean((g - x)[:, part].square(), mp) for x in (q, c))
+            tags[f"q/action_r2_heldout_{name}"] = 1 - float(qp) / max(float(cp), 1e-12)
+    return tags
 
 
 def q_step(critic, opt, matrix_opt, c: torch.Tensor, q: torch.Tensor, rewards: torch.Tensor,
@@ -1460,6 +1496,7 @@ def main(argv=None):
     plan = make_plan(env.train, [env.corpus.splits[s] for s in ("dev", "sealed")], subset=args.plan_size,
                      seed=args.plan_seed, prefix=args.plan_prefix)
     passes = math.ceil(len(plan.indices) / args.prompts)
+    explicit_iters = args.iters is not None
     if args.iters is None:
         args.iters = passes
     elif args.iters > passes:
@@ -1519,6 +1556,12 @@ def main(argv=None):
             "target": "E[R | z]" if args.reward == "marginal" else "R", "credit": Q_CREDIT[args.q_credit]}
         if args.q_credit == "control_variate":
             contract["value"]["weights"] = Q_WEIGHTS
+        if args.q_warmup_seconds:
+            contract["value"]["warmup"] = {
+                "schema": Q_WARMUP_SCHEMA, "seconds": args.q_warmup_seconds, "trained": ["critic backbone", "critic head"],
+                "frozen": ["actor", "thought_std", "decoder", "actor optimizers"],
+                "cursor": "warmup pool u is plan batch u; joint iteration i is plan batch (warmup updates) + i",
+                "critic_matrix_momentum_axis": "critic updates", "save_every": WARMUP_SAVE_EVERY}
     run = Run(args.run_dir, contract, args.tensorboard)
     params, extra_groups = policy_parameters(args.arm, actor, decoder, args.train_encoder, args.train_decoder)
     # Each trained group's relative displacement from the parent, ||theta - theta_0|| / ||theta_0||.
@@ -1550,6 +1593,8 @@ def main(argv=None):
     replay_gen = torch.Generator(device=device).manual_seed(args.seed + 3)
     replay: list[tuple] = []
     it, seconds = 0, 0.0
+    # The critic-only warmup's progress (``--q-warmup-seconds``): its updates are the plan batches it consumed.
+    warm = {"budget": args.q_warmup_seconds, "seconds": 0.0, "updates": 0, "done": not args.q_warmup_seconds}
     state = run.resume()
     if state is not None:
         actor.load_state_dict(state["actor"])
@@ -1573,9 +1618,10 @@ def main(argv=None):
         set_rng_state(state["rng"], data)  # the CPU / CUDA default streams; the noise stream is per iteration
         replay_gen.set_state(state["streams"]["replay"])
         it, seconds, critic_samples = state["iter"], state["seconds"], state["critic_samples"]
+        warm = state["warmup"]
         if state["culled"] is not None:
             raise SystemExit(f"{run.dir}: culled at iteration {state['culled']}; a culled run does not resume")
-        purged = (run.purge_after(it), purge_bench_after(run.dir, it),
+        purged = (run.purge_after(it, {"q_warmup": warm["updates"]}), purge_bench_after(run.dir, it),
                   # The pool at ``it`` is collected again, so its capture goes too.
                   purge_rollout_samples_from(run.dir, it))
         print(f"resumed at {it}: purged {purged[0]} metrics rows, {purged[1]} bench files, "
@@ -1615,7 +1661,7 @@ def main(argv=None):
                                                     if "accuracy" in k}), flush=True)
         return metrics["deterministic_accuracy"]
 
-    initial = bench("dev") if it == 0 else state["initial"]
+    initial = bench("dev") if state is None else state["initial"]
 
     def latest_state():
         return {"actor": actor.state_dict(), "thought_std": std_head.state_dict() if std_head is not None else None,
@@ -1630,16 +1676,21 @@ def main(argv=None):
                 "replay": [tuple(t.cpu() for t in r) for r in replay], "rng": rng_state(data), "iter": it,
                 "streams": {"replay": replay_gen.get_state()}, "initial": initial,
                 "seconds": seconds, "critic_samples": critic_samples, "below": below, "best": best,
-                "culled": culled}
+                "culled": culled, "warmup": dict(warm)}
 
     below, culled = (state["below"], state["culled"]) if state is not None else (0, None)
     # The best dev deterministic accuracy and the iteration that reached it (the plateau rule).
     best = state["best"] if state is not None else (initial, 0)
     clip = (args.clip_low, args.clip_high) if args.surrogate == "clipped" else None
-    while it < args.iters:
-        start = time.perf_counter()
-        prompts = env.train.select(plan.indices[it * args.prompts:(it + 1) * args.prompts])
-        data.manual_seed((args.seed << 32) + it)
+
+    def collect(batch: int):
+        """Plan batch ``batch``'s pool from the current policy, with its noise
+        and decoder draws seeded by the batch: (prompts, rollout, lattice,
+        the pool as its argmax decode reads, the rows' success
+        probabilities, the marginal reward's tags). Under --reward marginal
+        the rollout's rewards become E[R | z]."""
+        prompts = env.train.select(plan.indices[batch * args.prompts:(batch + 1) * args.prompts])
+        data.manual_seed((args.seed << 32) + batch)
         # Every actor forward (rollout, replay, KL) runs in IEEE fp32
         # (``ACTOR_PRECISION``): the KL that matches step sizes across arms is
         # a difference of two forwards, and bf16 or TF32 rounding is the same
@@ -1658,16 +1709,12 @@ def main(argv=None):
         # Under --reward marginal the pool tags and samples read each latent's argmax up to its first
         # </answer>, graded: post hoc projections (``projection``); the training reward is E[R | z].
         shown = ro if lattice is None else projection(ro, env.vocab.end_answer, env.vocab.pad)
-        if args.rollout_sample_every and it % args.rollout_sample_every == 0:
-            credit = action_credit_rows(actor, std_head, value_head, shown, latent_policy) if args.arm == "latent" else None
-            write_rollout_samples(run.dir, rollout_capture(it, it + 1, shown, prompts, decoder, env.corpus.slots,
-                                                          action_credit=credit))
         marginal_tags = {}
         # Each row's success probability in float64 (--objective maxrl): its binary reward, or E[R | z].
         success = ro.rewards.double()
         if lattice is not None:
             # The sampled decoder's reward, marginalized over its token draws exactly.
-            decode_gen = torch.Generator(device=device).manual_seed(DECODE_SEED_DOMAIN + (args.seed << 32) + it)
+            decode_gen = torch.Generator(device=device).manual_seed(DECODE_SEED_DOMAIN + (args.seed << 32) + batch)
             with torch.no_grad():
                 logp = (decoder if behavior is None else behavior)(ro.latents).float().log_softmax(-1)
                 expected = expected_exact_match(logp, ro.valid, lattice)
@@ -1683,8 +1730,86 @@ def main(argv=None):
                              "behavior/answer_horizon_slots": float(ro.valid.sum(1).float().mean()),
                              "entropy/decoder_mean": float(masked_mean(entropy, ro.valid))}
             ro.rewards, success = expected.float(), expected
+        return prompts, ro, lattice, shown, success, marginal_tags
+
+    # -- critic-only warmup: the frozen initial policy's fresh pools ------------
+    # The actor, std head and decoder take no step and their optimizers stay
+    # untouched (the joint phase's first actor step is a fresh optimizer's);
+    # the critic and its optimizers carry into the joint phase, whose
+    # iteration i continues the one-pass cursor at batch (warmup updates) + i.
+    if not warm["done"]:
+        warm_writer = SummaryWriter(str(run.tensorboard / "q_warmup"),
+                                    purge_step=warm["updates"] + 1 if state is not None else None)
+        print(f"q warmup: {args.q_warmup_seconds:g} s of critic-only updates from update {warm['updates']} "
+              f"({warm['seconds']:.1f} s spent)", flush=True)
+    # The warmup leaves the joint phase at least one batch, or the explicit --iters' batches.
+    warm_limit = passes - (args.iters if explicit_iters else 1)
+    if not warm["done"] and warm_limit <= 0:
+        raise SystemExit(f"the {passes}-batch plan leaves no batch for a critic warmup before --iters {args.iters}")
+    while not warm["done"] and warm["seconds"] < warm["budget"] and warm["updates"] < warm_limit:
+        start = time.perf_counter()
+        batch = warm["updates"]
+        prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
         torch.cuda.synchronize()
-        collect = time.perf_counter() - start
+        collect_seconds = time.perf_counter() - start
+        tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
+        _, _, eps, action_valid = ro.actions()
+        with torch.autocast("cuda", torch.bfloat16):
+            c, q = value_head(ro, eps)
+        if value_matrix_opt is not None:
+            tags["optim/q_matrix_momentum"] = set_matrix_momentum(value_matrix_opt, batch, args)
+        c, q = q_step(value_head, value_opt, value_matrix_opt, c, q, ro.rewards, action_valid, tags)
+        level = maxrl_coefficients(success, args.group).level if args.objective == "maxrl" \
+            else leave_one_out_mean(ro.rewards, args.group)
+        tags |= q_fit_tags(ro.rewards, level, c, q, action_valid, args.group, ro.think)
+        moved = torch._foreach_sub([p.detach() for p in value_head.backbone.parameters()], critic_initial)
+        tags["q/backbone_displacement"] = float(
+            torch.linalg.vector_norm(torch.stack(torch._foreach_norm(moved))) / critic_initial_norm.sqrt())
+        torch.cuda.synchronize()
+        warm["updates"] += 1
+        warm["seconds"] += time.perf_counter() - start
+        tags.update({"perf/collect_seconds": collect_seconds, "perf/warmup_seconds": warm["seconds"],
+                     "perf/pool_prompts": len(prompts), "perf/pool_trajectories": len(ro.rewards)})
+        run.scalars(warm["updates"], tags, "q_warmup", writer=warm_writer)
+        if warm["updates"] % 50 == 0:
+            print(f"q warmup {warm['updates']} ({warm['seconds']:.1f} s): " + json.dumps(
+                {k: round(v, 4) for k, v in tags.items() if k.startswith(("q/", "reward/"))}), flush=True)
+        if warm["updates"] % WARMUP_SAVE_EVERY == 0:
+            run.save(latest_state(), "latest.pt")
+    if not warm["done"]:
+        # The transition: the warmup's metadata and the state the joint phase starts from.
+        consumed = plan.indices[:warm["updates"] * args.prompts]
+        if len(set(np.asarray(consumed).tolist())) != len(consumed):
+            raise SystemExit("the warmup's plan batches repeat a prompt")
+        warm |= {"done": True, "batches": warm["updates"], "prompts": len(consumed),
+                 "unique_prompts": len(consumed), "joint_first_plan_position": len(consumed)}
+        warm["plan_limited"] = warm["seconds"] < warm["budget"]
+        # The metadata before latest.pt: a resume from a finished warmup finds it written.
+        digest = run.save(latest_state(), "transition.pt")
+        _atomic_write_text(run.dir / "q_warmup.json", json.dumps(
+            warm | {"schema": Q_WARMUP_SCHEMA, "transition_sha256": digest, "actor_optimizer_steps": 0,
+                    "critic_head_adam_steps": int(next(iter(value_opt.state.values()))["step"])
+                    if value_opt.state else 0}, indent=2, sort_keys=True) + "\n")
+        run.save(latest_state(), "latest.pt")
+        warm_writer.close()
+        print(f"q warmup done: {warm['updates']} critic updates on {warm['prompts']} unique prompts in "
+              f"{warm['seconds']:.1f} s; transition.pt sha256 {digest}", flush=True)
+    # The joint phase continues the plan after the warmup's batches.
+    offset = warm["updates"]
+    iters = args.iters if explicit_iters else passes - offset
+    if offset + iters > passes:
+        raise SystemExit(f"--iters {iters} after {offset} warmup batches exceeds the plan's {passes} batches")
+
+    while it < iters:
+        start = time.perf_counter()
+        batch = offset + it
+        prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
+        if args.rollout_sample_every and it % args.rollout_sample_every == 0:
+            credit = action_credit_rows(actor, std_head, value_head, shown, latent_policy) if args.arm == "latent" else None
+            write_rollout_samples(run.dir, rollout_capture(it, it + 1, shown, prompts, decoder, env.corpus.slots,
+                                                          action_credit=credit))
+        torch.cuda.synchronize()
+        collect_seconds = time.perf_counter() - start
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
         gold = env.gold_sequences(prompts, device) if args.estimator == "sft" else None
         advantage = None
@@ -1777,7 +1902,8 @@ def main(argv=None):
                 with torch.autocast("cuda", torch.bfloat16):
                     c, q = value_head(ro, eps)
                 if value_matrix_opt is not None:
-                    set_matrix_momentum(value_matrix_opt, it, args)
+                    # The critic's own update count: the warmup's updates, then one per iteration.
+                    set_matrix_momentum(value_matrix_opt, batch, args)
                 c, q = q_step(value_head, value_opt, value_matrix_opt, c, q, ro.rewards, action_valid, tags)
                 m = action_valid & region
                 # The group baseline the critic's terms adjust, and MaxRL's weight outside it.
@@ -1785,7 +1911,6 @@ def main(argv=None):
                 features, plain = q_features(ro.rewards, level, c)
                 # The control variate's weights are logged under either credit (the counterfactual's).
                 weights = q_weights(features, plain, m, args.group, decoder_weight)
-                g = ro.rewards[:, None].expand_as(c)
                 # The group baseline's advantages, the variance reduction's reference: N a_i under maxrl.
                 plain = (plain if decoder_weight is None else decoder_weight[:, None] * plain).expand_as(c)
                 if args.q_credit == "action_value":
@@ -1805,28 +1930,18 @@ def main(argv=None):
                         float(masked_mean(plain.square(), m)), 1e-12)
                 shown = advantage
                 # The served values, from before the critic's step on this batch.
-                q_err, c_err = masked_mean((g - q).square(), m), masked_mean((g - c).square(), m)
                 per_group = weights[::args.group]
                 tags.update({"q/alpha": float(per_group[:, 0].mean()), "q/beta": float(per_group[:, 1].mean()),
                              "q/alpha_std": float(per_group[:, 0].std(correction=0)),
                              "q/beta_std": float(per_group[:, 1].std(correction=0)),
-                             "q/mse_heldout": float(q_err), "q/baseline_mse_heldout": float(c_err),
-                             "q/action_r2_heldout": 1 - float(q_err) / max(float(c_err), 1e-12),
-                             "q/prompt_mean": float(c[:, 0].mean()),
-                             "q/prompt_sq_err": float((ro.rewards - c[:, 0]).square().mean()),
-                             "q/level_prompt_sq_err": float((ro.rewards - level).square().mean()),
-                             "q/loo_prompt_sq_err": float(
-                                 (ro.rewards - leave_one_out_mean(ro.rewards, args.group)).square().mean()),
                              "q/change_rms": float(masked_mean(features[..., 0].square(), m).sqrt())})
-                if ro.think:
+                tags |= q_fit_tags(ro.rewards, level, c, q, m, args.group, ro.think)
+                if ro.think and args.q_credit == "control_variate":
                     for name, part in (("think", slice(None, ro.think)), ("answer", slice(ro.think, None))):
                         mp = m[:, part]
-                        if args.q_credit == "control_variate":
-                            tags[f"q/variance_reduction_{name}"] = 1 - float(
-                                masked_mean(advantage[:, part].square(), mp)) / max(
-                                float(masked_mean(plain[:, part].square(), mp)), 1e-12)
-                        qp, cp = (masked_mean((g - x)[:, part].square(), mp) for x in (q, c))
-                        tags[f"q/action_r2_heldout_{name}"] = 1 - float(qp) / max(float(cp), 1e-12)
+                        tags[f"q/variance_reduction_{name}"] = 1 - float(
+                            masked_mean(advantage[:, part].square(), mp)) / max(
+                            float(masked_mean(plain[:, part].square(), mp)), 1e-12)
             elif args.arm == "latent":
                 width = action_valid.shape[1]
                 advantage = score_advantage(ro.rewards, args.group, args.baseline,
@@ -1998,7 +2113,7 @@ def main(argv=None):
         it += 1
         torch.cuda.synchronize()
         seconds += time.perf_counter() - start
-        tags.update({"perf/collect_seconds": collect, "perf/train_seconds": seconds,
+        tags.update({"perf/collect_seconds": collect_seconds, "perf/train_seconds": seconds,
                      "perf/pool_prompts": len(prompts), "perf/pool_trajectories": len(ro.rewards)})
         run.scalars(it, tags, "train")
         if it % 50 == 0:
@@ -2013,13 +2128,13 @@ def main(argv=None):
                 print(f"stopped at {it}: component std {ratio:.3f}x its initialization, outside "
                       f"[1/{STD_BAND:g}, {STD_BAND:g}]", flush=True)
                 break
-        if it % args.bench_every == 0 or it == args.iters:
+        if it % args.bench_every == 0 or it == iters:
             accuracy = bench("dev")
             below = below + 1 if accuracy < initial - args.cull_drop else 0
             if accuracy > best[0] + args.plateau_delta:
                 best = (accuracy, it)
             run.save(latest_state(), "latest.pt")
-            if args.plateau_window and it - best[1] >= args.plateau_window and it < args.iters:
+            if args.plateau_window and it - best[1] >= args.plateau_window and it < iters:
                 culled = it
                 run.save(latest_state(), "latest.pt")
                 run.scalars(it, {"guard/culled": 1.0, "guard/plateau_best_accuracy": best[0],
@@ -2027,7 +2142,7 @@ def main(argv=None):
                 print(f"plateau at {it}: no dev gain above {args.plateau_delta:g} since {best[1]} "
                       f"(best {best[0]:.4f})", flush=True)
                 break
-            if below >= 2 and it < args.iters:
+            if below >= 2 and it < iters:
                 culled = it
                 run.save(latest_state(), "latest.pt")
                 run.scalars(it, {"guard/culled": 1.0, "guard/initial_accuracy": initial,

@@ -278,7 +278,8 @@ def main(argv=None):
     if plan.contract() != contract["prompt_plan"]:
         raise SystemExit("the plan differs from the run's (--plan-size / --plan-prefix)")
     group, prompts_per = contract["rollout"]["group"], contract["rollout"]["prompts"]
-    start = state["iter"] + args.offset
+    # The run's consumed plan batches: a critic warmup's (``rl.py --q-warmup-seconds``), then one per iteration.
+    start = (state["warmup"]["updates"] if "warmup" in state else 0) + state["iter"] + args.offset
     if (start + args.batches) * prompts_per > len(plan.indices):
         raise SystemExit("the plan holds too few unseen batches past the checkpoint")
 
