@@ -200,7 +200,9 @@ class Block(nn.Module):
                 v = torch.cat([cache["v"], v], 2)
             cache["k"], cache["v"] = k, v
         past = k.shape[2] - t
-        if mask is not None:
+        if isinstance(cache, StaticKV) and cache.owner.stepping:
+            out = cache.attend(q, k, v, mask)
+        elif mask is not None:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         elif not causal:
             # Encoder windows: very many tiny sequences (beyond SDPA's launch

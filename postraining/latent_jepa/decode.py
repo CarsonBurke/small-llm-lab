@@ -17,11 +17,12 @@ the model's full window (``cfg.max_len`` keys) and
   (unwritten columns are masked out).
 
 Every kernel of a step is the eager one at the eager shapes, except the
-step's attention, which reads all ``max_len`` keys with the unwritten ones
-masked instead of exactly the written ones. A masked key's softmax weight
-is exactly zero, so the step's output differs from the eager one by the
-attention kernel's summation order over key blocks at most (fp32
-rounding); ``tests/test_latent_jepa_decode.py`` bounds it. The buffers
+step's attention: it reads all ``max_len`` keys with the unwritten ones
+masked, as two batched products and a masked softmax (``StaticKV.attend``)
+instead of SDPA's memory-efficient kernel over exactly the written keys.
+A masked key's softmax weight is exactly zero, so the step's output
+differs from the eager one by fp32 rounding (the products' and softmax's
+summation order); ``tests/test_latent_jepa_decode.py`` bounds it. The buffers
 start zeroed, so a masked column never holds a non-finite value.
 
 A graph reads the model's parameters by address: it is captured per
@@ -68,6 +69,17 @@ class StaticKV:
         kb[:, :, o.filled:end] = k
         vb[:, :, o.filled:end] = v
         return kb[:, :, :end], vb[:, :, :end]
+
+
+    @staticmethod
+    def attend(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor:
+        """A step's attention: one query per row over the whole buffer under
+        ``mask`` (rows, 1, 1, L), as two batched products and a masked
+        softmax. SDPA's memory-efficient kernel tiles 64 queries, so a single
+        query wastes nearly all of each tile; inside the graph the extra
+        launches cost nothing."""
+        att = (q * q.shape[-1] ** -0.5) @ k.transpose(-1, -2)
+        return att.masked_fill(~mask, float("-inf")).softmax(-1) @ v
 
 
 class StaticDecoder:
