@@ -217,8 +217,74 @@ def deltas(x: torch.Tensor, xd: torch.Tensor, xs: torch.Tensor, u: torch.Tensor,
             "same_value": (xs - x) @ u @ u.T}
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def summarize(frame: pd.DataFrame, specs: list[dict], plan: dict, primary: list[str], conditions: tuple[str, ...],
+              seed: int) -> dict:
+    """Per (checkpoint, spec): every condition's category rates; the probe
+    swap's exact-counterfactual rate against each control (exact McNemar,
+    donor-clustered bootstrap CI); Holm over the pre-registered primary
+    family; and the pre-registered power rule."""
+    summary = {"specs": {}, "primary": []}
+    rng = np.random.default_rng(seed)
+    tested = set()
+    for (label, sid), g in frame.groupby(["checkpoint", "spec"], sort=True):
+        spec = next(s for s in specs if s["id"] == sid)
+        target = f"is_cf_{spec['variable']}"
+        by = {c: g[g.condition == c].sort_values("row").reset_index(drop=True) for c in conditions}
+        cats = [c for c in g.columns if c.startswith("is_")]
+        entry = {"rates": {c: {k: float(by[c][k].mean()) for k in cats if by[c][k].notna().all()}
+                           for c in conditions}, "n": len(by["probe"]),
+                 "same_value_n": len(by["same_value"]), "contrasts": {}}
+        for ctl in CONTROLS:
+            if not (by["probe"].row.to_numpy() == by[ctl].row.to_numpy()).all():
+                raise SystemExit(f"{label} {sid}: unpaired outcomes")
+            a, b = by["probe"][target].to_numpy(), by[ctl][target].to_numpy()
+            test = ST.mcnemar(a, b)
+            test["ci95_donor_clustered"] = ST.cluster_bootstrap_difference(a, b, by["probe"].donor_index.to_numpy(),
+                                                                           rng)
+            entry["contrasts"][ctl] = test
+            if spec.get("primary") and label in primary:
+                summary["primary"].append({"checkpoint": label, "spec": sid, "control": ctl, "p": test["p"]})
+                tested.add((label, sid))
+        entry["same_value_unchanged"] = float(by["same_value"]["is_unchanged"].mean()) if len(by["same_value"]) \
+            else None
+        entry["none_unchanged"] = float(by["none"]["is_unchanged"].mean())
+        summary["specs"][f"{label}/{sid}"] = entry
+    # A pre-registered primary contrast with no recipients stays in the family, untested (p = 1).
+    for label in primary:
+        for spec in specs:
+            if spec.get("primary") and (label, spec["id"]) not in tested:
+                summary["specs"][f"{label}/{spec['id']}"] = {
+                    "n": 0, "untested": True, "power": power_label(0, spec["plausible_effect"], plan["mde"])}
+                summary["primary"] += [{"checkpoint": label, "spec": spec["id"], "control": ctl, "p": 1.0,
+                                        "untested": True} for ctl in CONTROLS]
+    if len(summary["primary"]) != plan["holm_family"]:
+        raise SystemExit("the primary family is not the pre-registered size")
+    adjusted, reject = ST.holm([c["p"] for c in summary["primary"]], plan["familywise_alpha"])
+    for c, p, r in zip(summary["primary"], adjusted, reject):
+        c["p_holm"], c["reject"] = p, r
+    for key, entry in summary["specs"].items():
+        label, sid = key.split("/", 1)
+        spec = next(s for s in specs if s["id"] == sid)
+        if not (spec.get("primary") and label in primary):
+            entry["beats_both_controls_under_holm"] = None  # not in the confirmatory family
+            continue
+        if entry.get("untested"):
+            entry["beats_both_controls_under_holm"] = False
+            continue
+        entry["power"] = power_label(entry["n"], spec["plausible_effect"], plan["mde"])
+        # The same MDE at the observed control rates (p0 is a convention; binary variables may sit higher).
+        entry["power"]["mde_at_observed_control"] = {
+            ctl: ST.mde(entry["n"], entry["rates"][ctl].get(f"is_cf_{spec['variable']}", float("nan")),
+                        plan["mde"]["alpha"], plan["mde"]["power"]) for ctl in CONTROLS}
+        entry["beats_both_controls_under_holm"] = all(
+            any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and c["reject"]
+                and entry["contrasts"][ctl]["difference"] > 0 for c in summary["primary"]) for ctl in CONTROLS)
+    return summary
+
+
+def job_parser(doc: str) -> argparse.ArgumentParser:
+    """The causal jobs' shared arguments."""
+    ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--pretrain", type=Path, required=True)
     ap.add_argument("--capture", type=Path, required=True)
@@ -228,28 +294,35 @@ def main(argv=None):
     ap.add_argument("--think-slots", type=int, default=8)
     ap.add_argument("--initial-std", type=float, default=0.1)
     ap.add_argument("--seed", type=int, default=0)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def job_checkpoints(ap: argparse.ArgumentParser, args) -> list[tuple[str, str]]:
     checkpoints = [tuple(c.split("=", 1)) for c in args.checkpoint]
     if any(len(c) != 2 for c in checkpoints) or len({c[0] for c in checkpoints}) != len(checkpoints):
         ap.error("--checkpoint takes distinct label=path pairs")
     if not set(args.primary) <= {c[0] for c in checkpoints}:
         ap.error("--primary names checkpoints")
-    plan = json.loads(args.spec.read_text())
-    specs = validate_spec(plan, args.think_slots, args.primary)
-    capture_manifest = json.loads((args.capture / "manifest.json").read_text())
+    return checkpoints
+
+
+def check_plan_inputs(plan: dict, capture: Path, checkpoints: list[tuple[str, str]]) -> dict:
+    """The capture manifest, after checking the plan was built from this
+    capture's site checkpoint and every label is in the capture."""
+    capture_manifest = json.loads((capture / "manifest.json").read_text())
     for label, _ in checkpoints:
         if label not in capture_manifest["checkpoints"]:
-            raise SystemExit(f"{label}: not in the capture (its subspaces come from there)")
+            raise SystemExit(f"{label}: not in the capture (its subspaces and probes come from there)")
     site_digest = capture_manifest["checkpoints"][plan["site_checkpoint"]]["sha256"]
     if plan["inputs"]["necessity"]["checkpoint_sha256"] != site_digest or \
-            plan["inputs"]["capture_manifest_sha256"] != sha256_file(args.capture / "manifest.json"):
+            plan["inputs"]["capture_manifest_sha256"] != sha256_file(capture / "manifest.json"):
         raise SystemExit("the plan's necessity rates or probe sites are not from this capture's site checkpoint")
-    prompts = pd.read_parquet(args.capture / "prompts.parquet")
-    for spec in specs:  # the target exists for the module (before any GPU work)
-        first = prompts.question[prompts.module == spec["module"]].iloc[0]
-        if spec["target"] not in MP.targets(MV.parse(spec["module"], first)):
-            raise SystemExit(f"{spec['id']}: {spec['target']} is not a probe target of {spec['module']}")
+    return capture_manifest
 
+
+def start_job(args, schema: str, modules: list[str], capture_manifest: dict, prompts: pd.DataFrame) -> dict:
+    """The job's device, pretrained model, environment, recipient pool and
+    manifest, with the output directory, source copy and spec copy written."""
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = False  # rl.py's actor precision
     torch.backends.cudnn.allow_tf32 = False
@@ -261,32 +334,71 @@ def main(argv=None):
     if pre.digest != capture_manifest["pretrain"]["sha256"]:
         raise SystemExit("--pretrain is not the capture's")
     corpus = pre.env.corpus
-    slots = args.think_slots
-    env = TextEnv(corpus, pre.env.max_answer, think=slots)
-    columns = capture_manifest["columns"]
-    modules = sorted({s["module"] for s in specs})
+    env = TextEnv(corpus, pre.env.max_answer, think=args.think_slots)
     pool, problems = recipient_pool(corpus, env.slots, prompts, modules)
     pmods = np.asarray(pool.modules)
-
-    manifest = {"schema": SCHEMA, "argv": sys.argv, "pretrain": {"path": str(args.pretrain), "sha256": pre.digest},
+    manifest = {"schema": schema, "argv": sys.argv, "pretrain": {"path": str(args.pretrain), "sha256": pre.digest},
                 "capture": {"path": str(args.capture), "manifest_sha256": sha256_file(args.capture / "manifest.json")},
                 "spec_sha256": sha256_file(args.spec), "corpus": corpus.contract(), "seed": args.seed,
                 "pool": {m: int((pmods == m).sum()) for m in modules}, "checkpoints": {}}
-    records, summary, subspaces = [], {"specs": {}, "primary": []}, {}
+    return {"device": device, "pre": pre, "env": env, "pool": pool, "problems": problems, "pmods": pmods,
+            "modules": modules, "manifest": manifest}
+
+
+def checkpoint_runs(job: dict, checkpoints: list[tuple[str, str]], capture_manifest: dict, args):
+    """Per checkpoint, a dict of its label, actor, decoder, the checked clean
+    pool run (``clean``), its correct mask and its manifest report, each
+    policy verified as the capture's and its hook-free rollout as
+    ``env.rollout``'s (fail closed). The dict is cleared before the next
+    checkpoint loads, so a caller that passes it to a function (``fn(**ck)``)
+    holds no model or clean run across checkpoints."""
+    pre, env, pool, pmods = job["pre"], job["env"], job["pool"], job["pmods"]
     for label, path in checkpoints:
         if path != "parent":
             load_parent(Path(path))
-        actor, std, decoder, ck_slots, _decode_sample, iteration, digest = policy_at(pre, label, path, args, device)
-        if ck_slots != slots:
-            raise SystemExit(f"{label}: {ck_slots} thinking slots, not {slots}")
+        actor, std, decoder, ck_slots, _decode_sample, iteration, digest = policy_at(pre, label, path, args,
+                                                                                     job["device"])
+        if ck_slots != env.slots:
+            raise SystemExit(f"{label}: {ck_slots} thinking slots, not {env.slots}")
         if digest != capture_manifest["checkpoints"][label]["sha256"]:
             raise SystemExit(f"{label}: not the checkpoint the capture recorded")
-        # Parity, fail closed: the intervention rollout with no intervention is env.rollout's det run.
-        clean = checked_clean_run(actor, decoder, env, pool, slots)
+        clean = checked_clean_run(actor, decoder, env, pool, env.slots)
         correct = np.array([a == g for a, g in zip(clean["answers"], pool.answers)])
-        report = {"path": path, "sha256": digest, "iteration": iteration,
-                  "parity": clean["parity"],
-                  "clean_correct": {m: int(correct[pmods == m].sum()) for m in modules}, "specs": {}}
+        report = {"path": path, "sha256": digest, "iteration": iteration, "parity": clean["parity"],
+                  "clean_correct": {m: int(correct[pmods == m].sum()) for m in job["modules"]}, "specs": {}}
+        ck = {"label": label, "actor": actor, "decoder": decoder, "clean": clean, "correct": correct,
+              "report": report}
+        del actor, std, decoder, clean
+        yield ck
+        job["manifest"]["checkpoints"][label] = report
+        ck.clear()
+        torch.cuda.empty_cache()
+
+
+def finish_job(args, manifest: dict) -> None:
+    manifest["sha256"] = {str(p.relative_to(args.out_dir)): sha256_file(p)
+                          for p in sorted(args.out_dir.rglob("*")) if p.is_file()}
+    (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+def main(argv=None):
+    ap = job_parser(__doc__)
+    args = ap.parse_args(argv)
+    checkpoints = job_checkpoints(ap, args)
+    plan = json.loads(args.spec.read_text())
+    specs = validate_spec(plan, args.think_slots, args.primary)
+    capture_manifest = check_plan_inputs(plan, args.capture, checkpoints)
+    prompts = pd.read_parquet(args.capture / "prompts.parquet")
+    for spec in specs:  # the target exists for the module (before any GPU work)
+        first = prompts.question[prompts.module == spec["module"]].iloc[0]
+        if spec["target"] not in MP.targets(MV.parse(spec["module"], first)):
+            raise SystemExit(f"{spec['id']}: {spec['target']} is not a probe target of {spec['module']}")
+
+    job = start_job(args, SCHEMA, sorted({s["module"] for s in specs}), capture_manifest, prompts)
+    device, env, pool, problems, pmods = job["device"], job["env"], job["pool"], job["problems"], job["pmods"]
+    slots, columns = env.slots, capture_manifest["columns"]
+    records, subspaces = [], {}
+    def run_checkpoint(label, actor, decoder, clean, correct, report):
         for spec in specs:
             sid = spec["id"]
             gen = torch.Generator().manual_seed(spec_seed(args.seed, label, sid, "deltas"))
@@ -348,72 +460,15 @@ def main(argv=None):
                                                     CF.classify(a, pr, lambda p, q: p == q).items()},
                                     **{f"pred_{k}": v for k, v in pr.items()}})
             print(f"{label} {sid}: {len(rec)} recipients ({len(cand)} correct)", flush=True)
-        manifest["checkpoints"][label] = report
-        del actor, std, decoder, clean
-        torch.cuda.empty_cache()
 
+    for ck in checkpoint_runs(job, checkpoints, capture_manifest, args):
+        run_checkpoint(**ck)
     frame = pd.DataFrame(records)
     frame.to_parquet(args.out_dir / "outcomes.parquet")
     np.savez(args.out_dir / "subspaces.npz", **subspaces)
-    rng = np.random.default_rng(args.seed)
-    tested = set()
-    for (label, sid), g in frame.groupby(["checkpoint", "spec"], sort=True):
-        spec = next(s for s in specs if s["id"] == sid)
-        target = f"is_cf_{spec['variable']}"
-        by = {c: g[g.condition == c].sort_values("row").reset_index(drop=True) for c in CONDITIONS}
-        cats = [c for c in g.columns if c.startswith("is_")]
-        entry = {"rates": {c: {k: float(by[c][k].mean()) for k in cats if by[c][k].notna().all()}
-                           for c in CONDITIONS}, "n": len(by["probe"]),
-                 "same_value_n": len(by["same_value"]), "contrasts": {}}
-        for ctl in CONTROLS:
-            if not (by["probe"].row.to_numpy() == by[ctl].row.to_numpy()).all():
-                raise SystemExit(f"{label} {sid}: unpaired outcomes")
-            a, b = by["probe"][target].to_numpy(), by[ctl][target].to_numpy()
-            test = ST.mcnemar(a, b)
-            test["ci95_donor_clustered"] = ST.cluster_bootstrap_difference(a, b, by["probe"].donor_index.to_numpy(),
-                                                                           rng)
-            entry["contrasts"][ctl] = test
-            if spec.get("primary") and label in args.primary:
-                summary["primary"].append({"checkpoint": label, "spec": sid, "control": ctl, "p": test["p"]})
-                tested.add((label, sid))
-        entry["same_value_unchanged"] = float(by["same_value"]["is_unchanged"].mean()) if len(by["same_value"]) \
-            else None
-        entry["none_unchanged"] = float(by["none"]["is_unchanged"].mean())
-        summary["specs"][f"{label}/{sid}"] = entry
-    # A pre-registered primary contrast with no recipients stays in the family, untested (p = 1).
-    for label in args.primary:
-        for spec in specs:
-            if spec.get("primary") and (label, spec["id"]) not in tested:
-                summary["specs"][f"{label}/{spec['id']}"] = {
-                    "n": 0, "untested": True, "power": power_label(0, spec["plausible_effect"], plan["mde"])}
-                summary["primary"] += [{"checkpoint": label, "spec": spec["id"], "control": ctl, "p": 1.0,
-                                        "untested": True} for ctl in CONTROLS]
-    if len(summary["primary"]) != plan["holm_family"]:
-        raise SystemExit("the primary family is not the pre-registered size")
-    adjusted, reject = ST.holm([c["p"] for c in summary["primary"]], plan["familywise_alpha"])
-    for c, p, r in zip(summary["primary"], adjusted, reject):
-        c["p_holm"], c["reject"] = p, r
-    for key, entry in summary["specs"].items():
-        label, sid = key.split("/", 1)
-        spec = next(s for s in specs if s["id"] == sid)
-        if not (spec.get("primary") and label in args.primary):
-            entry["beats_both_controls_under_holm"] = None  # not in the confirmatory family
-            continue
-        if entry.get("untested"):
-            entry["beats_both_controls_under_holm"] = False
-            continue
-        entry["power"] = power_label(entry["n"], spec["plausible_effect"], plan["mde"])
-        # The same MDE at the observed control rates (p0 is a convention; binary variables may sit higher).
-        entry["power"]["mde_at_observed_control"] = {
-            ctl: ST.mde(entry["n"], entry["rates"][ctl].get(f"is_cf_{spec['variable']}", float("nan")),
-                        plan["mde"]["alpha"], plan["mde"]["power"]) for ctl in CONTROLS}
-        entry["beats_both_controls_under_holm"] = all(
-            any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and c["reject"]
-                and entry["contrasts"][ctl]["difference"] > 0 for c in summary["primary"]) for ctl in CONTROLS)
+    summary = summarize(frame, specs, plan, args.primary, CONDITIONS, args.seed)
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-    manifest["sha256"] = {str(p.relative_to(args.out_dir)): sha256_file(p)
-                          for p in sorted(args.out_dir.rglob("*")) if p.is_file()}
-    (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    finish_job(args, job["manifest"])
 
 
 if __name__ == "__main__":

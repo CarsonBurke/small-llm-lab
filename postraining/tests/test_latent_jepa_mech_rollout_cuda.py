@@ -143,3 +143,20 @@ def test_many_slot_nulls_and_online_thought_patches(setup):
     # the readout without any slot key: the slots are untouched
     out = run(setup, plan=PathPlan("knockout_readout", every))
     assert torch.equal(out["thought_means"], base["thought_means"])
+
+
+def test_kv_only_at_every_slot_is_the_full_swap(setup):
+    """K/V-only at every slot writes the donor thought's K/V in the context of
+    the donor K/V before it: the readout's cache is the full swap's, so the
+    answer is too (``mech_paths`` runs ``full_all`` and not ``kv_all_all``).
+    The same holds at the last slot alone, where no later slot reads the
+    recurrence."""
+    base = run(setup)
+    donor = base["thoughts"].roll(1, 0).clone()  # another row's thoughts
+    for at in (tuple(range(SLOTS)), (SLOTS - 1,)):
+        full = run(setup, plan=PathPlan("full", at, donor))
+        kv = run(setup, plan=PathPlan("kv_all", at, donor))
+        assert torch.equal(full["tokens"], kv["tokens"]), at
+        assert torch.equal(full["answer_means"], kv["answer_means"]), at
+    assert not torch.equal(run(setup, plan=PathPlan("full", tuple(range(SLOTS)), donor))["answer_means"],
+                           base["answer_means"])

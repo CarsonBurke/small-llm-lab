@@ -18,6 +18,14 @@ ties broken by the earlier slot, then the earlier layer.
 The rank is the smallest r whose rank-r accuracy is within ``RANK_TOLERANCE``
 of the full probe on that split, else the full probe's centred rank
 min(classes - 1, 8); the L2 is the one that probe chose.
+
+``slot_sites`` is the multi-slot rule (C1 multi-slot): on the same split, per
+slot, the slot's most selective live cell with the same rank rule, marked
+``decodable`` when its accuracy's CI lower bound exceeds both the majority
+baseline and that cell's control-task accuracy by ``DECODABLE_MARGIN``. The
+cell is selected on the same test rows its CI is computed from, so the bound
+is optimistic (the winner's curse over the slot's layers); the margin, fixed
+before any multi-slot outcome, absorbs that selection.
 """
 
 from __future__ import annotations
@@ -37,6 +45,10 @@ from .mech_probes import RANKS
 # few, or the held-out templates carry classes the train rows lack).
 SITE_SPLITS = ("template", "range", "iid")
 RANK_TOLERANCE = 0.02
+# The multi-slot rule's margin over the baselines. A slot's cell is the best of
+# its layers on the same test rows its CI comes from, so its lower bound is
+# optimistic (the winner's curse); the margin absorbs that selection.
+DECODABLE_MARGIN = 0.05
 PROMPT_COLUMNS = ("q_last", "think")
 LAYER_ORDER = {name: i for i, name in enumerate(("z", *LAYER_NAMES))}
 
@@ -66,28 +78,52 @@ def best(cells: pd.DataFrame, key: str = "selectivity") -> pd.Series | None:
     return order.iloc[0]
 
 
-def site(cells: pd.DataFrame, slots: int) -> dict | None:
-    """C1's pre-registered site for one (checkpoint, module, target), among the
-    slot cells that can reach the answer (``RECURRENCE_ONLY`` layers at the
-    last slot act on nothing)."""
+def rank_rule(row: pd.Series) -> int:
+    """The smallest r within ``RANK_TOLERANCE`` of the full probe, else its centred rank."""
+    for r in RANKS:
+        if r <= row["classes"] - 1 and np.isfinite(row[f"rank{r}"]) and \
+                row[f"rank{r}"] >= row["accuracy"] - RANK_TOLERANCE:
+            return r
+    return min(int(row["classes"]) - 1, max(RANKS))
+
+
+def site_view(row: pd.Series, split: str) -> dict:
+    return {"split": split, "slot": int(row["column"][4:]), "layer": row["layer"], "rank": rank_rule(row),
+            "l2": float(row["l2"]), "selectivity": float(row["selectivity"]), "accuracy": float(row["accuracy"]),
+            "lo": float(row["lo"]), "control_accuracy": float(row["control_accuracy"]),
+            "majority": float(row["majority_accuracy"]), "n_train": int(row["n_train"])}
+
+
+def live_slot_cells(cells: pd.DataFrame, slots: int) -> tuple[pd.DataFrame, str | None]:
+    """The slot cells that can reach the answer (``RECURRENCE_ONLY`` layers at
+    the last slot act on nothing), on the site split."""
     dead = (cells.column == f"slot{slots - 1}") & cells.layer.isin(RECURRENCE_ONLY)
     live = cells[cells.column.map(is_slot) & ~dead]
     split = next((sp for sp in SITE_SPLITS if (live.split == sp).any()), None)
-    if split is None:
-        return None
-    row = best(live[live.split == split])
-    full = row["accuracy"]
-    rank = None
-    for r in RANKS:
-        if r <= row["classes"] - 1 and np.isfinite(row[f"rank{r}"]) and row[f"rank{r}"] >= full - RANK_TOLERANCE:
-            rank = r
-            break
-    if rank is None:  # the full probe's own centred rank
-        rank = min(int(row["classes"]) - 1, max(RANKS))
-    return {"split": split, "slot": int(row["column"][4:]), "layer": row["layer"], "rank": int(rank),
-            "l2": float(row["l2"]),
-            "selectivity": float(row["selectivity"]), "accuracy": float(full), "lo": float(row["lo"]),
-            "control_accuracy": float(row["control_accuracy"]), "n_train": int(row["n_train"])}
+    return (live[live.split == split] if split else live.iloc[:0]), split
+
+
+def slot_sites(cells: pd.DataFrame, slots: int) -> list[dict]:
+    """The multi-slot rule, per slot: the slot's most selective live cell on the
+    site split, marked ``decodable`` when its accuracy's CI lower bound exceeds
+    both the majority baseline and that cell's control-task accuracy by
+    ``DECODABLE_MARGIN``."""
+    live, split = live_slot_cells(cells, slots)
+    out = []
+    for s in range(slots):
+        row = best(live[live.column == f"slot{s}"])
+        if row is not None:
+            view = site_view(row, split)
+            view["decodable"] = bool(view["lo"] >= max(view["majority"], view["control_accuracy"]) + DECODABLE_MARGIN)
+            out.append(view)
+    return out
+
+
+def site(cells: pd.DataFrame, slots: int) -> dict | None:
+    """C1's pre-registered site for one (checkpoint, module, target)."""
+    live, split = live_slot_cells(cells, slots)
+    row = best(live)
+    return None if row is None else site_view(row, split)
 
 
 def capture_slots(probes: Path) -> int:
@@ -119,12 +155,13 @@ def report(frame: pd.DataFrame, slots: int) -> dict:
             # per slot: the best layer's accuracy (the per-slot profile)
             "slot_profile": {c: float(h.accuracy.max()) for c, h in g[g.column.map(is_slot)].groupby("column")},
         }
-    sites = {}
+    sites, multi = {}, {}
     for (ck, module, target), g in live.groupby(["checkpoint", "module", "target"], sort=True):
         if (s := site(g, slots)) is not None:
             sites.setdefault(ck, {}).setdefault(module, {})[target] = s
+            multi.setdefault(ck, {}).setdefault(module, {})[target] = slot_sites(g, slots)
     skipped = frame[frame.skipped][["module", "target", "split", "n_train", "n_test", "classes"]].drop_duplicates()
-    return {"cells": out, "sites": sites, "skipped": skipped.to_dict("records")}
+    return {"cells": out, "sites": sites, "slot_sites": multi, "skipped": skipped.to_dict("records")}
 
 
 def main(argv=None):

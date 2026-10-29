@@ -53,3 +53,16 @@ def test_site_falls_back_to_range_then_iid_where_template_did_not_run():
     assert (s["split"], s["slot"]) == ("range", 4)
     s = R.report(f[f.split == "iid"], 8)["sites"]["ck"]["m"]["t"]
     assert (s["split"], s["slot"]) == ("iid", 2)
+
+
+def test_slot_sites_mark_slots_decodable_by_a_margin_over_majority_and_control():
+    m = R.DECODABLE_MARGIN
+    f = pd.DataFrame([row("slot1", "h", "template", 0.9, 0.3, (0.9,) * 4),
+                      row("slot1", "block2", "template", 0.8, 0.5, (0.8,) * 4),
+                      row("slot2", "z", "template", 0.36 + m, 0.3, (0.4,) * 4),  # lo .31 + margin: kept
+                      row("slot3", "h", "template", 0.34 + m, 0.3, (0.4,) * 4),  # lo .29 + margin: not
+                      row("slot4", "h", "template", 0.36, 0.3, (0.36,) * 4),  # above both, within the margin: not
+                      row("slot7", "h", "template", 0.99, 0.3, (0.99,) * 4)])  # reaches nothing
+    out = R.report(f, 8)["slot_sites"]["ck"]["m"]["t"]
+    assert [(s["slot"], s["layer"], s["decodable"]) for s in out] == [
+        (1, "h", True), (2, "z", True), (3, "h", False), (4, "h", False)]
