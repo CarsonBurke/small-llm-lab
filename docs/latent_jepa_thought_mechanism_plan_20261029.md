@@ -873,6 +873,100 @@ clear the baselines through slot 7. The rule is applied as written.
     carried effect. It does not refute it: within-module donors share
     module-level content.
 
+**Results (snapshot `mech_multi_v1_20261029`, commit 77416b0).**
+- The CUDA rollout tests passed (mlq 15533, 6 tests). They include the
+  kv_all ≡ full identity at all slots and at slot 7.
+- Multi-slot is mlq 15534 (`postraining/runs/ljepa_mech_multislot_v1_20261029`).
+  Paths is mlq 15535 (`postraining/runs/ljepa_mech_paths_v1_20261029`).
+- Parity with `env.rollout` was bit-exact at both checkpoints. Every
+  recipient batch reproduced its pool answers. N at r15438 matched the
+  expected N, and no cell came out underpowered.
+
+*C1 multi-slot, r15438.*
+- **No primary contrast rejects. All 20 have Holm p = 1.**
+- The probe swap's exact-counterfactual rate at every kept slot is
+  .000-.004, the same as random (.000-.003) and matched (.000-.005).
+- **The redundancy bound, whole_all_z** (every thought is the donor's):
+
+  | spec | answers changed | exact counterfactual (k/N) | 95% upper bound |
+  |---|---|---|---|
+  | pv_digit | 3.7% | 2/1262 | .006 |
+  | pv_place | 4.0% | 9/1228 | .014 |
+  | pv_left_index | 3.6% | 26/1238 | .031 |
+  | pv_length | 3.2% | 18/1065 | .027 |
+  | sort_descending | 23% | 0/437 | .008 |
+  | sort_first_index | 21% | 0/437 | .008 |
+  | div_negative | 14.5% | 2/462 | .016 |
+  | addsub_negative | 15% | 0/189 | .019 |
+  | round_round_up | 12.7% | 17/581 | .046 |
+  | round_exponent | 12.9% | 3/581 | .015 |
+
+- So even the donor's whole thought chain almost never brings the donor's
+  value of the variable into the answer. Same-value swaps leave 97-100% of
+  answers unchanged.
+- The large changes under whole at residual sites are non-specific. Sort
+  descending changes 83% under whole, against 23% under whole_z, with no
+  counterfactual. Matched-magnitude changes pv_digit 14%. Both are
+  off-manifold.
+- The parent shows the same pattern: whole_all_z counterfactual ≤ .033.
+
+*C3 paths, r15438.* 23 of 25 primary contrasts reject under Holm (all
+differences positive). The dual-mode nulls changed 0 answers in every module.
+
+| module (N) | full_all | kv_readout_all | kv_slots_all | knockout_readout_all | latest_only |
+|---|---|---|---|---|---|
+| place_value (1384) | .021 | .020 | .001 (n.s.) | .250 | .237 |
+| sort (437) | .256 | .220 | .057 | .519 | .437 |
+| div (500) | .124 | .128 | .020 | .208 | .152 |
+| add_or_sub (189) | .127 | .116 | .016 (n.s.) | .254 | .180 |
+| round (585) | .142 | .123 | .032 | .431 | .371 |
+
+- **The readout reads the slot K/V directly, and needs more than the latest
+  slot.**
+  - Removing every slot key from the readout changes 21-52% of answers.
+    Latest-only changes 15-44%. Every changed answer is wrong; accuracy
+    under each condition is 1 minus the change rate.
+  - So the answer is **not** re-derived from the question alone. This
+    agrees with necessity v2's no-think cost.
+- **A within-module swap of the thoughts mostly breaks answers rather than
+  transferring them.**
+  - full_all changes 2-26% of answers. The donor's answer appears in
+    ≤ 1.5% of rows (0 in four of the five primary modules).
+  - kv_readout_all reproduces full_all within 0-4 pp in every module, and
+    in the secondary modules. kv_slots_all is 0.1-5.7%.
+  - Within the approximations above, the swap effect goes through the
+    readout's direct read of the slot keys (path i). Later slots re-reading
+    earlier ones (path ii) adds little.
+- **The recurrence matters slot by slot (descriptive).**
+  - Recurrence-only at a single slot j ≥ 2 changes as much as the full
+    single-slot swap. Examples: sort 11-22% against full 12-24%;
+    kth_biggest 11-19%.
+  - So a perturbed thought propagates through the later thoughts it
+    generates and reaches the readout through their keys.
+  - Slots 0-1 are nearly inert in every module (≤ 5%). This is consistent
+    with SLOT01-CONST.
+- **Secondary modules agree:** knockout 16-46%, full_all 4-24%, donor
+  answer ≤ 1.5%.
+- **The parent agrees qualitatively:** kv_readout ≈ full, kv_slots smaller,
+  and removal costs as large as or larger than swaps.
+
+*Reading.*
+- The answer depends on the slot keys being present. It uses several slots
+  through a direct readout of their K/V, and the thought chain is built by
+  the recurrence.
+- What the thoughts carry is not a portable, within-module variable code.
+  - Swapping a whole chain of thoughts between two problems of the same
+    module makes the answer wrong more often than it makes it the donor's.
+  - The pre-registered probe variables are not transferred at any kept slot,
+    singly (C1 job 1) or jointly (multi-slot).
+  - The thoughts behave like question-bound context that the readout
+    combines with the question tokens. A mismatched chain corrupts the
+    answer rather than redirecting it.
+- What this does not rule out:
+  - a code that is meaningful only jointly with the question (the readout
+    computing f(question, thoughts));
+  - a variable that the probes do not name.
+
 ### 5.4 Constraint: no BPTT across thinking steps
 
 - Nothing in this study trains, and nothing propagates gradients backward
@@ -906,27 +1000,27 @@ Status ∈ {untested, supported, refuted, inconclusive, underpowered}.
 
 | id | family | prediction | intervention | observation | alternatives | status |
 |---|---|---|---|---|---|---|
-| PV-ptr | place_value | slot code for position k; swapping it → recipient digit at k′ | C1 on z_s / h[l, s], with donors k′ ≠ k and N′ ≠ N | C1 job 1: place (slot 1 block4) underpowered and null; left_index (slot 4 block3) cf .0008 (upper .0045), whole-state swap .0008 | readout re-derives k from the question tokens; the swap moves attention nonspecifically | inconclusive (single-site null; multi-slot untested) |
-| PV-val | place_value | slot code for digit d; swapping it → donor digit | C1 | C1 job 1 (slot 3 input): cf .0024 (upper .0069), whole swap .000; probe and matched swaps change 15% and 11% of answers to other positions' digits (non-specific) | digit copied by the answer readout, thoughts only gate | inconclusive (single-site null; multi-slot untested) |
-| PV-len | place_value | slot code for length L; swapping it → N[L′−1−k] | C1 | C1 job 1 (slot 0 z): null, underpowered by the necessity ceiling | length read from the question at the answer | underpowered |
+| PV-ptr | place_value | slot code for position k; swapping it → recipient digit at k′ | C1 on z_s / h[l, s], with donors k′ ≠ k and N′ ≠ N | C1 job 1: place (slot 1 block4) underpowered and null; left_index (slot 4 block3) cf .0008 (upper .0045), whole-state swap .0008. Multi-slot (all slots): probe cf ≤ .002; whole_all_z cf place 9/1228, left_index 26/1238 (upper .031) | readout reads k from the question tokens; the swap moves attention nonspecifically | inconclusive (multi-slot null, powered: weighs against a portable code) |
+| PV-val | place_value | slot code for digit d; swapping it → donor digit | C1 | C1 job 1 (slot 3 input): cf .0024 (upper .0069), whole swap .000; probe and matched swaps change 15% and 11% of answers to other positions' digits (non-specific). Multi-slot (slots 1-7): probe cf .000; whole_all_z cf 2/1262 (upper .006) while changing 3.7% | digit copied by the answer readout, thoughts only gate | inconclusive (multi-slot null, powered: weighs against a portable code) |
+| PV-len | place_value | slot code for length L; swapping it → N[L′−1−k] | C1 | C1 job 1 (slot 0 z): null, underpowered by the necessity ceiling. Multi-slot (slots 0, 2): probe cf .000; whole_all_z cf 18/1065 (upper .027) | length read from the question at the answer | inconclusive (multi-slot null, powered: weighs against) |
 | PV-none | place_value | swaps leave the answer unchanged | C1, C5 | foreign −25 pp says the thoughts matter for *something* | thoughts as a constant bias needed in-distribution | untested |
 | SORT-rank | sort | rank/π code; donor π′ → recipient elements in π′ order | C1 | — | partial ranks only (first element) | untested |
 | SORT-elim | sort | answer-time elimination; v(remaining) > v(emitted) per step; duplicates from failed elimination | C2 values per answer step, C5 | behavioural duplicates dominate (motivation only) | decoder copy noise | untested |
-| SORT-dir | sort | direction code; swap → exact reversal | C1 with opposite-direction donors | C1 job 1 (slot 5 h): cf .000 (upper .0084); whole swap changes 25% of answers, all to broken lists, none reversed | direction read from the question at the answer | inconclusive (single-site null; multi-slot untested) |
+| SORT-dir | sort | direction code; swap → exact reversal | C1 with opposite-direction donors | C1 job 1 (slot 5 h): cf .000 (upper .0084); whole swap changes 25% of answers, all to broken lists, none reversed. Multi-slot (all slots): whole_all_z changes 23%, cf 0/437 (upper .008) | direction read from the question at the answer | inconclusive (multi-slot null, powered: weighs against a portable code) |
 | KTH-sort / KTH-elim / KTH-extreme | kth_biggest | k-code swap → (k′)-th element; slot-wise shrinking frontier; extreme regardless of k | C1, C2, behavioural | — | letter priors | untested |
 | PAIR-bit / PAIR-ans | pair | the swap answer follows f(rel_r, bit_d) or f(rel_d, bit_d) | C1 with mismatched-relation donors | — | thoughts unused (no_think +0.8 pp) | untested |
-| RND-bit / RND-place / RND-copy | round_number | swap → truncated ±ulp; rounded at p′; truncation errors | C1, behavioural | behavioural wrong direction .36 against .00; C1 job 1 round_up (slot 3 block1) and exponent (slot 6 h): cf .000 (upper .0063), whole swap cf ≤ .0155 | — | inconclusive (single-site null; multi-slot untested) |
-| DIV-reduce / DIV-copy | div | sign swap → negation; divisibility code | C1, behavioural | behavioural unreduced a/b .48 against .00; C1 job 1 sign (slot 4 block4): cf .000 (upper .008), whole swap 3.9% changed | — | inconclusive (single-site null; multi-slot untested) |
+| RND-bit / RND-place / RND-copy | round_number | swap → truncated ±ulp; rounded at p′; truncation errors | C1, behavioural | behavioural wrong direction .36 against .00; C1 job 1 round_up (slot 3 block1) and exponent (slot 6 h): cf .000 (upper .0063), whole swap cf ≤ .0155. Multi-slot: whole_all_z changes 13%, cf round_up 17/581 (upper .046), exponent 3/581 (upper .015) | — | inconclusive (multi-slot null, powered: weighs against a portable code) |
+| DIV-reduce / DIV-copy | div | sign swap → negation; divisibility code | C1, behavioural | behavioural unreduced a/b .48 against .00; C1 job 1 sign (slot 4 block4): cf .000 (upper .008), whole swap 3.9% changed. Multi-slot: whole_all_z changes 14.5%, cf 2/462 (upper .016) | — | inconclusive (multi-slot null, powered: weighs against a portable code) |
 | ADD-col / ADD-copy / ADD-nocarry | add_or_sub | carry code; operand echo; errors at carry columns | probes, behavioural, C1 on sign | — | — | untested |
 | ADD-prefix / ADD-tree | add_sub_multiple | prefix subtotals or sub-expression values decodable beyond the prompt state | probes, behavioural | accuracy 7.4%, thoughts null | intermediates absent in a model that cannot do the task | underpowered (causal) |
 | LIN-collect / LIN-elim / LIN-prior | linear_1d/2d | collected A, B (det) decodable; wrong answers = prior or echo | probes, behavioural | accuracy 12–14%, thoughts null | — | underpowered (causal) |
 | REM-quot / REM-longdiv | div_remainder | q or partial remainders decodable | probes | accuracy 3.5% | — | underpowered (causal) |
 | GCD-euclid / GCD-small | gcd | Euclid chain against the smaller operand or a factor | probes, behavioural, C1 | — | — | untested |
 | SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | I(s; c) 0.001-0.037 nats against a 0.6-1.6 shuffle null; per-draw entropy up to 1.37; sampled reward = per-draw target probability; temperature split: thought content is 0.1-7% of within-prompt reward variance (sort 19%), argmax answers under sampled thoughts equal the det answer in 75-100% of draws (sort 68%) | decoder temperature, rather than thought content, spreads mass (now the leading reading) | separate trajectories refuted; one-state superposition inconclusive (descriptive evidence favours decoder temperature) |
-| KV-SCRATCH | all | KV-only patch carries the effect; latest-only hurts | C3 | — | — | untested |
-| KV-RECUR | all | recurrence-only patch carries the effect; latest-only is harmless | C3 | — | — | untested |
+| KV-SCRATCH | all | KV-only patch carries the effect; latest-only hurts | C3 | r15438: kv_readout_all reproduces full_all within 0-4 pp in all 5 primary modules (Holm-rejected, nulls 0); kv_slots_all .001-.057; latest-only changes 15-44%, readout knockout 21-52% | the donor copies attend to the clean earlier slots (approximation); the swap effect is corruption, not transfer (donor answer ≤ 1.5%) | supported for the read path (the readout reads several slots' K/V directly); what is read is not a portable code |
+| KV-RECUR | all | recurrence-only patch carries the effect; latest-only is harmless | C3 | latest-only changes 15-44% of answers at r15438 (Holm-rejected in all 5 primary modules); per-slot recurrence-only at j ≥ 2 changes as much as the full single-slot swap (descriptive) | the recurrence builds the chain, but the readout needs more than the last thought | refuted as the sole path (latest-only is harmful); the recurrence matters as the chain builder |
 | BASIN | all | answer invariant out to α·σ along random directions, then jumps to a frontier candidate | C4 | — | the std head simply keeps σ below the basin radius | untested |
-| SLOT01-CONST | all | slots 0/1 are constant "start" tokens with no content: swaps null, knockout costs only the in-distribution bias | C1, C3 | slots 0/1 decode to one constant token | position tags used by later attention | untested |
+| SLOT01-CONST | all | slots 0/1 are constant "start" tokens with no content: swaps null, knockout costs only the in-distribution bias | C1, C3 | slots 0/1 decode to one constant token; C3 per-slot swaps at slots 0-1 change ≤ 5% in every module, against up to 24% at later slots | position tags used by later attention | inconclusive (consistent; descriptive only) |
 
 ## 8. Threats to validity
 
