@@ -12,8 +12,9 @@ Per (checkpoint, module, target, split) it reports:
 
 ``site`` is C1's rule, fixed before any C1 result: among slot cells (slot
 columns at every layer, and z_s; not block4 or h at the last slot, which
-reach nothing), the highest selectivity on the held-out
-``template`` split, ties broken by the earlier slot, then the earlier layer.
+reach nothing), the highest selectivity on the held-out ``template`` split
+(else ``range``, else ``iid``, where the stricter split could not be run),
+ties broken by the earlier slot, then the earlier layer.
 The rank is the smallest r whose rank-r accuracy is within ``RANK_TOLERANCE``
 of the full probe on that split, else the full probe's centred rank
 min(classes - 1, 8); the L2 is the one that probe chose.
@@ -31,7 +32,10 @@ import pandas as pd
 from .mech_capture import LAYER_NAMES, RECURRENCE_ONLY
 from .mech_probes import RANKS
 
-SITE_SPLIT = "template"
+# The site split: the most stringent held-out split the probe ran on (a
+# template split is skipped where the module has one held-out template too
+# few, or the held-out templates carry classes the train rows lack).
+SITE_SPLITS = ("template", "range", "iid")
 RANK_TOLERANCE = 0.02
 PROMPT_COLUMNS = ("q_last", "think")
 LAYER_ORDER = {name: i for i, name in enumerate(("z", *LAYER_NAMES))}
@@ -67,10 +71,11 @@ def site(cells: pd.DataFrame, slots: int) -> dict | None:
     slot cells that can reach the answer (``RECURRENCE_ONLY`` layers at the
     last slot act on nothing)."""
     dead = (cells.column == f"slot{slots - 1}") & cells.layer.isin(RECURRENCE_ONLY)
-    slot = cells[(cells.split == SITE_SPLIT) & cells.column.map(is_slot) & ~dead]
-    row = best(slot)
-    if row is None:
+    live = cells[cells.column.map(is_slot) & ~dead]
+    split = next((sp for sp in SITE_SPLITS if (live.split == sp).any()), None)
+    if split is None:
         return None
+    row = best(live[live.split == split])
     full = row["accuracy"]
     rank = None
     for r in RANKS:
@@ -79,7 +84,8 @@ def site(cells: pd.DataFrame, slots: int) -> dict | None:
             break
     if rank is None:  # the full probe's own centred rank
         rank = min(int(row["classes"]) - 1, max(RANKS))
-    return {"slot": int(row["column"][4:]), "layer": row["layer"], "rank": int(rank), "l2": float(row["l2"]),
+    return {"split": split, "slot": int(row["column"][4:]), "layer": row["layer"], "rank": int(rank),
+            "l2": float(row["l2"]),
             "selectivity": float(row["selectivity"]), "accuracy": float(full), "lo": float(row["lo"]),
             "control_accuracy": float(row["control_accuracy"]), "n_train": int(row["n_train"])}
 

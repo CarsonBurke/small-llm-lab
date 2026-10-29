@@ -45,3 +45,11 @@ def test_site_skips_last_slot_cells_that_reach_nothing():
                       row("slot0", "h", "template", 0.5, 0.3, (0.5,) * 4)])
     s = R.report(f, 8)["sites"]["ck"]["m"]["t"]
     assert (s["slot"], s["layer"]) == (7, "block3")
+
+
+def test_site_falls_back_to_range_then_iid_where_template_did_not_run():
+    f = pd.DataFrame([row("slot2", "h", "iid", 0.9, 0.3, (0.9,) * 4), row("slot4", "h", "range", 0.6, 0.3, (0.6,) * 4)])
+    s = R.report(f, 8)["sites"]["ck"]["m"]["t"]
+    assert (s["split"], s["slot"]) == ("range", 4)
+    s = R.report(f[f.split == "iid"], 8)["sites"]["ck"]["m"]["t"]
+    assert (s["split"], s["slot"]) == ("iid", 2)
