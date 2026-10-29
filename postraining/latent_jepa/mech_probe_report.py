@@ -84,7 +84,17 @@ def site(cells: pd.DataFrame, slots: int) -> dict | None:
             "control_accuracy": float(row["control_accuracy"]), "n_train": int(row["n_train"])}
 
 
-def report(frame: pd.DataFrame) -> dict:
+def capture_slots(probes: Path) -> int:
+    """The thinking slots of the capture the probes read (its manifest's columns)."""
+    manifests = sorted(probes.glob("shard*/manifest.json")) or [probes / "manifest.json"]
+    captures = {json.loads(m.read_text())["capture"] for m in manifests}
+    if len(captures) != 1:
+        raise SystemExit(f"the probe shards read {len(captures)} captures")
+    columns = json.loads((Path(captures.pop()) / "manifest.json").read_text())["columns"]
+    return sum(is_slot(c) for c in columns)
+
+
+def report(frame: pd.DataFrame, slots: int) -> dict:
     live = frame[~frame.skipped]
     out = {}
     for (ck, module, target, split), g in live.groupby(["checkpoint", "module", "target", "split"], sort=True):
@@ -103,7 +113,6 @@ def report(frame: pd.DataFrame) -> dict:
             # per slot: the best layer's accuracy (the per-slot profile)
             "slot_profile": {c: float(h.accuracy.max()) for c, h in g[g.column.map(is_slot)].groupby("column")},
         }
-    slots = 1 + max(int(c[4:]) for c in frame.column.unique() if is_slot(c))
     sites = {}
     for (ck, module, target), g in live.groupby(["checkpoint", "module", "target"], sort=True):
         if (s := site(g, slots)) is not None:
@@ -119,7 +128,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.out.exists():
         raise SystemExit(f"{args.out} exists")
-    args.out.write_text(json.dumps(report(load(args.probes)), indent=1, default=float))
+    args.out.write_text(json.dumps(report(load(args.probes), capture_slots(args.probes)), indent=1, default=float))
 
 
 if __name__ == "__main__":

@@ -36,8 +36,9 @@ size, the MDE convention and the specs), on each checkpoint:
   ``matched``. Exact McNemar, Holm over the job's whole primary family.
 
 Fail closed: the hook-free ``think_rollout`` must reproduce ``env.rollout``'s
-deterministic answers, thought means and tokens bit for bit, in the pool
-batch and again in each spec's recipient batch. The capture's
+deterministic answers, thought means and tokens bit for bit in the pool
+batch, and each spec's recipient batch, run alone, must give the same
+answers. The capture's
 first 512 prompts per module must be the capture's own prompts, so recipients
 never overlap the probe-fitting rows. No model runs on CPU here, and nothing
 is trained: the only fitted object is the probe, on frozen captured states.
@@ -74,6 +75,7 @@ SCHEMA = "latent_jepa_mech_causal_c1/v1"
 CAPTURE_PER_MODULE = 512
 CONDITIONS = ("none", "probe", "random", "matched", "complement", "whole", "same_value")
 CONTROLS = ("random", "matched")
+SPEC_SCHEMA = "latent_jepa_mech_c1_spec/v1"
 MIN_CLASS = 5
 
 
@@ -102,6 +104,12 @@ def validate_spec(plan: dict, slots: int, primary_labels: list[str]) -> list[dic
     m = plan.get("mde", {})
     if not (0 <= m.get("p0", -1) < 1 and 0 < m.get("alpha", 0) < 1 and 0 < m.get("power", 0) < 1):
         raise SystemExit("the plan pre-registers the MDE convention (p0, alpha, power)")
+    if plan.get("schema") != SPEC_SCHEMA:
+        raise SystemExit(f"the plan is not a {SPEC_SCHEMA} spec")
+    if sorted(plan["primary_labels"]) != sorted(primary_labels) or plan["site_checkpoint"] not in primary_labels:
+        raise SystemExit("the plan's primary checkpoints (and its site checkpoint among them) are not --primary")
+    if not np.isclose(plan["familywise_alpha"] / max(plan["holm_family"], 1), m["alpha"]):
+        raise SystemExit("the MDE level is not the familywise alpha over the Holm family (Holm's first step)")
     family = sum(bool(s.get("primary")) for s in specs) * len(CONTROLS) * len(primary_labels)
     if family != plan["holm_family"]:
         raise SystemExit(f"the specs make a Holm family of {family}, not the pre-registered {plan['holm_family']}")
@@ -139,6 +147,16 @@ def fit_subspace(capture: Path, label: str, prompts: pd.DataFrame, spec: dict, c
     train_acc = float((MP.predict(w, (x - mu) / sd)[0] == y).float().mean())
     return {"U": u[:, :r].contiguous(), "singular_values": sv.numpy(), "n_fit": int(keep.sum()),
             "classes": len(ok), "grad_norm": float(gnorm[0]), "fit_accuracy": train_acc}
+
+
+def power_label(n: int, plausible_effect: float, convention: dict) -> dict:
+    """The pre-registered power rule, from N alone: the MDE (a rate difference
+    over the control rate p0) at N, and "underpowered" when the largest
+    difference the plausible effect allows, plausible_effect - p0, is below it
+    (also at N = 0, where nothing is detectable)."""
+    mde = ST.mde(n, convention["p0"], convention["alpha"], convention["power"]) if n else float("nan")
+    return {"n": n, "mde": mde, "plausible_effect": plausible_effect,
+            "underpowered": not mde <= plausible_effect - convention["p0"]}
 
 
 def recipient_pool(corpus, slots: int, prompts: pd.DataFrame, modules: list[str]):
@@ -222,6 +240,10 @@ def main(argv=None):
     for label, _ in checkpoints:
         if label not in capture_manifest["checkpoints"]:
             raise SystemExit(f"{label}: not in the capture (its subspaces come from there)")
+    site_digest = capture_manifest["checkpoints"][plan["site_checkpoint"]]["sha256"]
+    if plan["inputs"]["necessity"]["checkpoint_sha256"] != site_digest or \
+            plan["inputs"]["capture_manifest_sha256"] != sha256_file(args.capture / "manifest.json"):
+        raise SystemExit("the plan's necessity rates or probe sites are not from this capture's site checkpoint")
     prompts = pd.read_parquet(args.capture / "prompts.parquet")
     for spec in specs:  # the target exists for the module (before any GPU work)
         first = prompts.question[prompts.module == spec["module"]].iloc[0]
@@ -362,11 +384,13 @@ def main(argv=None):
     for label in args.primary:
         for spec in specs:
             if spec.get("primary") and (label, spec["id"]) not in tested:
+                summary["specs"][f"{label}/{spec['id']}"] = {
+                    "n": 0, "untested": True, "power": power_label(0, spec["plausible_effect"], plan["mde"])}
                 summary["primary"] += [{"checkpoint": label, "spec": spec["id"], "control": ctl, "p": 1.0,
                                         "untested": True} for ctl in CONTROLS]
     if len(summary["primary"]) != plan["holm_family"]:
         raise SystemExit("the primary family is not the pre-registered size")
-    adjusted, reject = ST.holm([c["p"] for c in summary["primary"]])
+    adjusted, reject = ST.holm([c["p"] for c in summary["primary"]], plan["familywise_alpha"])
     for c, p, r in zip(summary["primary"], adjusted, reject):
         c["p_holm"], c["reject"] = p, r
     for key, entry in summary["specs"].items():
@@ -375,11 +399,14 @@ def main(argv=None):
         if not (spec.get("primary") and label in args.primary):
             entry["beats_both_controls_under_holm"] = None  # not in the confirmatory family
             continue
-        # The pre-registered power rule, from N alone: underpowered when the MDE exceeds the plausible effect.
-        m = plan["mde"]
-        entry["mde"] = ST.mde(entry["n"], m["p0"], m["alpha"], m["power"])
-        entry["plausible_effect"] = spec["plausible_effect"]
-        entry["underpowered"] = not entry["mde"] <= spec["plausible_effect"]
+        if entry.get("untested"):
+            entry["beats_both_controls_under_holm"] = False
+            continue
+        entry["power"] = power_label(entry["n"], spec["plausible_effect"], plan["mde"])
+        # The same MDE at the observed control rates (p0 is a convention; binary variables may sit higher).
+        entry["power"]["mde_at_observed_control"] = {
+            ctl: ST.mde(entry["n"], entry["rates"][ctl].get(f"is_cf_{spec['variable']}", float("nan")),
+                        plan["mde"]["alpha"], plan["mde"]["power"]) for ctl in CONTROLS}
         entry["beats_both_controls_under_holm"] = all(
             any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and c["reject"]
                 and entry["contrasts"][ctl]["difference"] > 0 for c in summary["primary"]) for ctl in CONTROLS)

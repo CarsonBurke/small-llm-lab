@@ -58,19 +58,37 @@ def test_validate_spec_rejects_unknown_sites():
     good = {"id": "a", "module": "numbers__place_value", "variable": "place", "target": "place", "slot": 3,
             "layer": "z", "rank": 2, "l2": 0.01}
     primary = {**good, "primary": True, "plausible_effect": 0.2}
-    mde = {"p0": 0.02, "alpha": 0.0125, "power": 0.8}
-    assert MC.validate_spec({"holm_family": 4, "mde": mde, "specs": [primary]}, 8, ["a", "b"]) == [primary]
-    with pytest.raises(SystemExit):  # the family size is pre-registered
-        MC.validate_spec({"holm_family": 2, "mde": mde, "specs": [primary]}, 8, ["a", "b"])
-    with pytest.raises(SystemExit):  # so is the power rule
-        MC.validate_spec({"holm_family": 4, "specs": [primary]}, 8, ["a", "b"])
-    with pytest.raises(SystemExit):
-        MC.validate_spec({"holm_family": 2, "mde": mde, "specs": [{**good, "primary": True}]}, 8, ["a"])
+
+    def plan(specs, family, labels=("a", "b"), **over):
+        return {"schema": MC.SPEC_SCHEMA, "primary_labels": list(labels), "site_checkpoint": labels[0],
+                "holm_family": family, "familywise_alpha": 0.05,
+                "mde": {"p0": 0.02, "alpha": 0.05 / max(family, 1), "power": 0.8}, "specs": specs, **over}
+
+    assert MC.validate_spec(plan([primary], 4), 8, ["a", "b"]) == [primary]
+    for bad_plan in (plan([primary], 2),  # the family size is pre-registered
+                     {**plan([primary], 4), "mde": {}},  # so is the power rule
+                     {**plan([primary], 4), "schema": "other"},
+                     plan([primary], 4, labels=("a", "c")),  # the primary checkpoints are --primary
+                     {**plan([primary], 4), "site_checkpoint": "z"},
+                     {**plan([primary], 4), "familywise_alpha": 0.1},  # the MDE level is alpha / family
+                     plan([{**good, "primary": True}], 4)):  # a primary spec pre-registers its effect
+        with pytest.raises(SystemExit):
+            MC.validate_spec(bad_plan, 8, ["a", "b"])
     for bad in ({**good, "layer": "block9"}, {**good, "slot": 8}, {**good, "variable": "carry"},
                 {**good, "slot": 7, "layer": "h"}, {**good, "slot": 7, "layer": "block4"}):
         with pytest.raises(SystemExit):
-            MC.validate_spec({"holm_family": 0, "mde": mde, "specs": [bad]}, 8, ["a"])
-    MC.validate_spec({"holm_family": 0, "mde": mde, "specs": [{**good, "slot": 6, "layer": "h"}]}, 8, ["a"])
+            MC.validate_spec(plan([bad], 0, labels=("a",)), 8, ["a"])
+    MC.validate_spec(plan([{**good, "slot": 6, "layer": "h"}], 0, labels=("a",)), 8, ["a"])
     with pytest.raises(SystemExit):
-        MC.validate_spec({"holm_family": 0, "mde": mde, "specs": [good, good]}, 8, ["a"])
+        MC.validate_spec(plan([good, good], 0, labels=("a",)), 8, ["a"])
     json.dumps(good)
+
+
+def test_power_label_compares_the_mde_with_the_ceiling_over_p0():
+    conv = {"p0": 0.02, "alpha": 0.0025, "power": 0.8}
+    mde = MC.ST.mde(400, 0.02, 0.0025)
+    assert not MC.power_label(400, 0.02 + mde + 1e-9, conv)["underpowered"]
+    assert MC.power_label(400, 0.02 + mde - 0.005, conv)["underpowered"]  # the ceiling minus p0 is short
+    assert MC.power_label(400, mde, conv)["underpowered"]  # a rate, not a difference: p0 counts
+    zero = MC.power_label(0, 0.5, conv)
+    assert zero["underpowered"] and zero["mde"] != zero["mde"]  # nan: nothing is detectable at N = 0

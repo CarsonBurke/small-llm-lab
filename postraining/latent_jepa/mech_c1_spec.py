@@ -8,10 +8,14 @@ For each primary interchange (``PRIMARY``) on the site checkpoint:
 - the plausible effect is necessity v2's single-slot foreign-swap change
   rate at that site's slot: among the prompts the checkpoint answers correctly
   in the control run, the share whose deterministic answer changes when slot
-  s's thought is a foreign prompt's. A subspace swap at one slot changes the
-  answer at most about as often as a whole foreign thought there, so a family
-  whose MDE exceeds this rate is underpowered in advance (``mech_causal``
-  applies the rule at the job's actual N).
+  s's thought is a foreign prompt's. It is a **lenient ceiling**, not a
+  forecast: the foreign donors are mostly other modules' prompts (a larger
+  perturbation than a within-module rank-r swap), any change counts (the
+  exact counterfactual is a subset), and it is a point estimate on 42-255
+  prompts. ``mech_causal`` labels a spec underpowered, at the job's actual N,
+  when even this ceiling minus the control rate p0 is below the MDE. So
+  "underpowered" is a firm label, and its absence does not mean adequately
+  powered.
 
 The Holm family is every primary spec times both controls (random subspace,
 matched magnitude) times the primary checkpoints; the MDE convention is the
@@ -23,13 +27,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
-from .mech_causal import CONTROLS
+from .mech_causal import CONTROLS, SPEC_SCHEMA
 from .runs import sha256_file
 
-SCHEMA = "latent_jepa_mech_c1_spec/v1"
+SCHEMA = SPEC_SCHEMA
 P0, ALPHA, POWER = 0.02, 0.05, 0.8
 PRIMARY = (
     ("numbers__place_value", "place"), ("numbers__place_value", "left_index"),
@@ -63,6 +68,8 @@ def build(report: dict, rates: dict, checkpoint: str, primary_labels: list[str])
         site = report["sites"].get(checkpoint, {}).get(module, {}).get(variable)
         if site is None:
             raise SystemExit(f"{checkpoint} {module} {variable}: no probe site (skipped probe?)")
+        if site["slot"] not in rates.get(module, {}):
+            raise SystemExit(f"{module}: necessity v2 has no control-correct prompt to rate slot {site['slot']}")
         effect, n = rates[module][site["slot"]]
         specs.append({"id": f"{SHORT[module]}_{variable}", "module": module, "variable": variable,
                       "target": variable, "slot": site["slot"], "layer": site["layer"], "rank": site["rank"],
@@ -71,23 +78,37 @@ def build(report: dict, rates: dict, checkpoint: str, primary_labels: list[str])
                                                      "n_train")}})
     family = len(specs) * len(CONTROLS) * len(primary_labels)
     return {"schema": SCHEMA, "site_checkpoint": checkpoint, "primary_labels": primary_labels,
-            "holm_family": family, "mde": {"p0": P0, "alpha": ALPHA / family, "power": POWER}, "specs": specs}
+            "holm_family": family, "familywise_alpha": ALPHA,
+            "mde": {"p0": P0, "alpha": ALPHA / family, "power": POWER}, "specs": specs}
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--probe-report", type=Path, required=True)
-    ap.add_argument("--necessity", type=Path, required=True, help="the site checkpoint's necessity v2 outcomes")
+    ap.add_argument("--necessity", type=Path, required=True, help="the necessity v2 run directory")
+    ap.add_argument("--capture", type=Path, required=True, help="the capture whose checkpoints the probes read")
     ap.add_argument("--checkpoint", required=True, help="the label whose probe sites and necessity rates are used")
     ap.add_argument("--primary", nargs="+", required=True)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     if args.out.exists():
         raise SystemExit(f"{args.out} exists")
-    plan = build(json.loads(args.probe_report.read_text()), foreign_slot_rates(args.necessity), args.checkpoint,
+    if not re.fullmatch(r"[\w.-]+", args.checkpoint):
+        raise SystemExit(f"{args.checkpoint}: not a run label")
+    # The necessity outcomes must be the site checkpoint's, by the checkpoint digest both runs recorded.
+    necessity = json.loads((args.necessity / "summary.json").read_text())["checkpoints"]
+    capture = json.loads((args.capture / "manifest.json").read_text())["checkpoints"]
+    if args.checkpoint not in necessity or necessity[args.checkpoint]["sha256"] != capture[args.checkpoint]["sha256"]:
+        raise SystemExit(f"{args.checkpoint}: necessity v2 did not run the capture's checkpoint")
+    outcomes = args.necessity / f"outcomes_{args.checkpoint}.jsonl"
+    plan = build(json.loads(args.probe_report.read_text()), foreign_slot_rates(outcomes), args.checkpoint,
                  args.primary)
-    plan["inputs"] = {"probe_report": {"path": str(args.probe_report), "sha256": sha256_file(args.probe_report)},
-                      "necessity": {"path": str(args.necessity), "sha256": sha256_file(args.necessity)}}
+    plan["inputs"] = {
+        "probe_report": {"path": str(args.probe_report), "sha256": sha256_file(args.probe_report)},
+        "necessity": {"path": str(outcomes), "sha256": sha256_file(outcomes),
+                      "summary_sha256": sha256_file(args.necessity / "summary.json"),
+                      "checkpoint_sha256": necessity[args.checkpoint]["sha256"]},
+        "capture_manifest_sha256": sha256_file(args.capture / "manifest.json")}
     args.out.write_text(json.dumps(plan, indent=2))
 
 
