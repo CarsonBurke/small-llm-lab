@@ -1,0 +1,547 @@
+# Latent-JEPA thought mechanism study: plan and hypothesis ledger (2026-10-29)
+
+Branch `ljepa-mech-20261029` (from `c717d39`, the sigma-pathwise branch).
+Scope: what, mechanistically, the K = 8 free Gaussian thought latents of the
+latent-JEPA RL policy compute, per task family, with exact-counterfactual
+causal tests. No training runs. All GPU work goes through `mlq` from frozen
+snapshots at priority 9.
+
+## 1. System under study (verified in code)
+
+- `LatentModel` (`postraining/latent_jepa/model.py`): 2.47M parameters, dim
+  128, 4 heads. Windowed encoder (w = 3, 2 layers), 4-layer causal predictor
+  over latents, latent dim 64, BPE vocab 2048 with single-digit tokens, max_len
+  128. The encoder sees only 3 tokens, so **the predictor is the only place
+  where the question is combined**. Any prompt-level computation lives in the
+  predictor's states over question positions.
+- Episode (`text.prompt_ids`): `<eot> question <think> <slot>*8 </think>
+  <answer>`, then the answer latents. The forced latents (question tokens and
+  closers) are encodings of the slot-free prompt. The slots' columns hold the
+  policy's thoughts.
+- Thought s (`text.episode_rollout`, think path) is z_s = mu(h) + sigma(h)·eps.
+  - h is the final-norm predictor state at the column before slot s. For s = 0
+    that column is `<think>`; for s ≥ 1 it is slot s−1.
+  - z_s is fed at slot s's column and never decoded.
+  - sigma is `policy.ThoughtStd`, with an initial value of 0.1 per coordinate.
+- **Answer pathway.** The state at the last slot column feeds nothing directly:
+  the next input is the forced `</think>` encoding. So thoughts can reach the
+  answer **only through attention** to the slots' K/V entries, at the closers
+  and answer positions. The thought→thought recurrence (z_{s+1} drawn from the
+  state that just consumed z_s) shapes only the later thoughts. This makes the
+  recurrence-versus-scratchpad question (H-KV below) well posed.
+- Answer latents are mu_j (+ noise when sampled), fed back as latents, not as
+  tokens. Decoding is by prototypes, logits_v = z·c_v − ½‖c_v‖².
+  - RL checkpoints draw the token categorically; the deterministic run uses
+    argmax.
+  - Fed-back latents never depend on the decoded token, so under mean answer
+    latents **the answer chain is a deterministic function of the thoughts**.
+  - The log-probability of any candidate answer string is therefore
+    Σ_j log softmax(decoder(mu_j))[c_j], read exactly off one horizon run. This
+    is the COCONUT "value" readout (§4.3 / Fig. 5), here exact rather than a
+    product over sampled tokens.
+- Teacher-forced policy: `rl.latent_policy(actor, std_head, ro, states=True)`.
+  The incremental cached rollout and a full forward over `[prompt, completion]`
+  with `padded_layout` agree, so states can be captured in one traced forward
+  pass. Parity is asserted at run time (§6).
+
+### Checkpoints
+
+| label | path | iter | notes |
+|---|---|---|---|
+| `parent` | `ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt` (sha c831299b…) | 0 | ThoughtStd zero-init at 0.1, think 8 |
+| `r15412_i7500` | `…maxrl_backboneq_normuon_mwarm_v1_20261028/latest.pt` (sha 78253d62…) | 7500 | culled; final.pt also exists |
+| `r15438_i12000` | `…maxrl_group_nocritic_normuon_mwarm_v1_20261029/latest.pt` (sha 089da5a5…) | 12000 | |
+| `r15482_iN` | `…group_nocritic_stdpathwise_normuon_mwarm_v1_20261029/latest.pt` | 1500 at planning time | still running; a byte copy is snapshotted with its sha before queueing |
+
+**No early or mid checkpoints exist for these runs.**
+- `rl.py` overwrites `latest.pt` at every bench (every 500 iterations) and
+  writes `final.pt` once. Weight-space trajectories therefore cannot be
+  measured for 15412 or 15438, and no such trajectory will be fabricated.
+- **What does exist:** `outcomes_dev_iter{0,500,…}.jsonl`, the per-prompt
+  deterministic and 8-sample answers on the fixed 4608-prompt bench panel every
+  500 iterations (25 time points for 15438, 16 for 15412). These support a
+  *behavioural* trajectory (§4.0). It is answer-level only, not mechanistic.
+- **Proposal for future runs:** `rl.py --milestone-iters 250,500,1000,2000,4000,8000,16000,…`
+  (log-spaced).
+  - At those benches it would additionally write an immutable
+    `milestone_iter{N}.pt` (actor, thought_std and decoder state, no optimizer
+    state: about 20 MB each, about 0.2 GB per run) with its `.sha256`, recorded
+    in `metrics.jsonl`.
+  - It is a 15-line change at the `run.save(latest_state(), "latest.pt")` bench
+    site. I have not implemented it, because `rl.py` is under active edit on the
+    perf branch and the lead should decide.
+- 15482 (std-pathwise) contributes a young checkpoint of a *different* run.
+  It is not an early point of 15438, and it is treated as its own lineage.
+
+## 2. Known facts and what they constrain
+
+These come from the think-necessity v2 eval on the dev panel
+(`postraining/runs/think_necessity_v2_parent_15412_15438_20261029`).
+- RL raised deterministic accuracy from 11.9% to 26.0%. The parent *without*
+  slots scores 21.0%.
+- With RL, foreign thoughts cost about 3.6 pp and a constant panel-mean thought
+  about 1.6 pp.
+- Slots 0 and 1 decode to one constant token. Slots 3–6 carry most of the
+  per-slot effect. The within-prototype residual carries about 1.4 pp beyond
+  token identity.
+
+Recomputed per module from that summary (r15438, deterministic, the difference
+from control):
+
+| module | ctl acc (bench iter 12000) | foreign | no_think | residual_swap |
+|---|---|---|---|---|
+| numbers__place_value | 0.996 | −0.250 | −0.441 | −0.328 |
+| comparison__sort | 0.344 | −0.168 | −0.137 | −0.184 |
+| numbers__round_number | 0.406 | 0.000 | −0.051 | −0.098 |
+| arithmetic__div | 0.363 | −0.070 | −0.023 | −0.086 |
+| arithmetic__add_or_sub | 0.164 | −0.039 | −0.016 | −0.070 |
+| comparison__closest | 0.465 | −0.012 | −0.102 | −0.051 |
+| comparison__kth_biggest | 0.387 | −0.023 | −0.051 | −0.059 |
+| comparison__pair | 0.547 | −0.012 | +0.008 | −0.059 |
+| numbers__gcd | 0.309 | −0.016 | −0.070 | −0.023 |
+| arithmetic__add_sub_multiple | 0.074 | −0.020 | −0.012 | 0.000 |
+| algebra__linear_1d | 0.137 | −0.012 | 0.000 | +0.004 |
+| algebra__linear_2d | 0.117 | 0.000 | −0.043 | −0.020 |
+| numbers__div_remainder | 0.035 | −0.004 | −0.012 | −0.008 |
+
+**Consequence for the design.**
+- The thought dependence is concentrated in place_value and sort, with smaller
+  effects in round_number, div, add_or_sub, closest, kth_biggest, pair and gcd.
+- For the families the brief names first (add_sub_multiple, linear_1d/2d,
+  div_remainder), accuracy is 3.5–14% and thought ablations are null within CI.
+- An exact-counterfactual causal test needs a recipient that the clean policy
+  answers correctly, and a variable whose swap changes the answer. Those four
+  families have little power for it: roughly 9–35 correct recipients per 256
+  prompts, and no measured thought dependence.
+- They stay in the study as **representation-only** questions: is the
+  intermediate encoded even though it is unused? Behavioural partial-
+  computation checks run on them too. Their causal rows in the ledger are
+  pre-registered as "underpowered unless the probe shows a used code". The
+  primary causal families are place_value, sort, pair, round_number, kth_biggest
+  and closest, plus div and add_or_sub for sign and carry.
+
+Quick behavioural evidence (CPU, bench outcomes of 15438; a motivation, not a
+result):
+- place_value wrong answers are almost all the digit **one position off** from
+  the asked place: off-by-±1 in 54 of 90 errors at iter 0, and 1 error at iter
+  12000. That is the signature of positional pointer arithmetic, not a guess.
+- sort errors are dominated by duplicated elements and wrong lengths
+  (duplicates in 83 of 168 wrong answers at iter 12000). That is the signature
+  of failed elimination of an already-emitted candidate.
+- add_or_sub wrong answers frequently copy an operand: 90 of 214 wrong answers
+  at iter 12000.
+
+## 3. Methodology from the papers: what was measured and what is analogy
+
+- **COCONUT §4 (2412.06769v4).** The *measured* quantities are:
+  - the forced-language-mode outcome categories against the number of thoughts
+    k (Fig. 3, trend only);
+  - "value": the teacher-forced probability of each candidate node's tokens
+    after k thoughts (Fig. 5 is one example);
+  - the cumulative top-1/2/3 value curves (Fig. 6);
+  - value against node height (Fig. 7, no statistics).
+
+  The BFS, "implicit value function" and parallelism readings are
+  interpretation; there is no causal test. Their own Table 1 shows "w/o
+  thought" at 95.5 against COCONUT's 97.0 on ProsQA, so the curriculum did most
+  of the work. Our no_think control (parent 21.0% against RL 26.0%) plays the
+  same role. **Transferred:** the candidate set is defined by the task objective
+  (frontier = the intermediate values an algorithm must pass through; distractor
+  = an operand echo or a wrong-procedure value), and value is the exact
+  teacher-forced candidate log-probability. Forcing an answer before 8 thoughts
+  is off-distribution for a K = 8 policy, so it is reported as an intervention,
+  not as "the model's state at step k".
+- **Reasoning by Superposition (2505.12514v2).**
+  - Proved: a 2-layer construction in which thought c is the normalised sum of
+    every node reachable in c hops.
+  - Measured: layer-2 attention mass by node group, and the inner product of
+    thought i with node embeddings by group (Not-reachable < Reachable <
+    Frontier < Optimal, 3 seeds), plus a BFS-supervised control.
+  - Not done: no probes, no patching, no causal tests. **Transferred:** the
+    group-mean ordering test of candidate scores per thought index. Here the
+    "embedding inner product" has an exact analogue: thoughts live in prototype
+    space, so z·c_v − ½‖c_v‖² is the decoder's own logit for token v.
+- **Emergence of Superposition (2509.23365v1).** Gradient-flow theory, with
+  measured training-time frontier-logit dynamics. No probing, interventions or
+  perturbation tests. **Transferred:** tracking a frontier statistic across
+  training. We can do this only behaviourally (§1, no mid checkpoints).
+- **Not in these papers, added here:**
+  - interchange interventions with exact counterfactual predictions, plus
+    random-subspace and magnitude controls (the causal-abstraction and DAS
+    line);
+  - control tasks with selectivity (Hewitt & Liang 2019);
+  - path-specific attention-key knockouts.
+
+## 4. Competing algorithms per family
+
+Each hypothesis is stated as the intermediate variables it predicts and the
+exact answer it predicts under a donor intervention. All ground truths are
+computed exactly from the question text (`mech_variables.py`), using exact
+`Fraction` arithmetic.
+
+### 4.0 Behavioural layer (CPU, all 25 + 16 bench iterations, both runs)
+
+For every answer, deterministic and sampled, at every saved bench iteration,
+classify the answer by which algorithm's output it equals exactly:
+- the target;
+- a frontier intermediate (a prefix subtotal, a sub-expression value, a
+  collected coefficient, the quotient, an order statistic);
+- an operand echo;
+- an off-by-one position;
+- a duplicate element;
+- other.
+
+This is the only training-time trajectory available.
+
+### 4.1 numbers__place_value ("What is the P digit of N?")
+
+Variables: place index k (units = 0), length L, index from the left L−1−k,
+digit d = N[L−1−k].
+- **PV-ptr.** The thoughts encode the *position* to read (k, or L−1−k). The
+  answer readout copies the digit at that position by attention.
+  - Counterfactual: swap the k-code from a donor with place k′ → answer =
+    **recipient's digit at k′**.
+  - Predicts off-by-one errors when the code drifts (observed behaviourally).
+- **PV-val.** The thoughts encode the digit value d itself.
+  - Counterfactual: swap the d-code → answer = **donor's digit d′**.
+- **PV-len.** The thoughts encode L, and the readout computes L−1−k at the
+  answer. Swapping the L-code from a donor of length L′ → answer =
+  recipient's N[L′−1−k] (a different exact prediction).
+- **PV-none.** Thoughts are a position-agnostic bias. The answer is set by the
+  question tokens through attention at the answer step, and a swap leaves the
+  recipient's answer unchanged.
+
+The donors are chosen so that every hypothesis predicts a different digit.
+Pairs where any two predictions coincide are excluded and counted.
+
+### 4.2 comparison__sort ("Sort/Put x1..xn in ascending/descending order")
+
+Variables: the direction bit, each element's rank, the permutation π, the j-th
+order statistic, and at answer step j the remaining set R_j.
+- **SORT-rank.** The thoughts precompute ranks or π. The answer emits by rank.
+  - Donor π′ (same n) → answer = **recipient elements in π′ order**.
+  - Errors are transpositions.
+- **SORT-elim.** Candidate elimination at answer time: each answer step selects
+  the extreme of R_j. The thoughts hold at most the direction or the first
+  extreme.
+  - Errors are duplicates or omissions (the dominant error behaviourally).
+  - A swap of the "first element" code changes only the first element, after
+    which elimination continues from R_1.
+- **SORT-dir.** The thoughts encode only the direction (or are unused for
+  order). Swapping the direction code from an opposite-direction donor →
+  **recipient's list sorted in the donor's direction** (an exact reversal).
+- Frontier test (COCONUT value, at each answer step j): log-probability of
+  every element as the next element. Prediction for SORT-elim: elements still
+  in R_j beat elements already emitted.
+
+### 4.3 comparison__kth_biggest ("k-th biggest/smallest value in …", list or lettered options)
+
+Variables: k, direction, ranks, the answer index, and the answer token (a value
+or a letter).
+- **KTH-sort.** Full ranking, then index. Swap the k-code → recipient's
+  (k′)-th element.
+- **KTH-elim.** k rounds of removing the extreme. The thoughts hold the
+  candidate set after each round, and the frontier at slot s is the remaining
+  set. Prediction: the per-slot candidate value shifts monotonically.
+- **KTH-extreme.** Heuristic: return the extreme and ignore k. The errors equal
+  the 1st order statistic, which can be checked behaviourally.
+
+### 4.4 comparison__pair ("Is a > b?" / "Which is bigger: a or b?")
+
+Variables: the comparison bit sign(a − b), the relation type (>, <, ≥, ≤, =, ≠,
+which-bigger, which-smaller), and the answer, which is a function of both.
+- **PAIR-bit.** The thoughts hold sign(a − b). The answer maps the relation at
+  read time.
+  - Donor with the opposite sign and a *different relation* → answer =
+    f(relation_recipient, bit_donor).
+- **PAIR-ans.** The thoughts hold the final answer bit. The same swap → answer
+  = f(relation_donor, bit_donor) re-expressed: True/False for the recipient's
+  form, or the operand selected by position.
+- The donor pairs are chosen so that the two predictions differ.
+
+### 4.5 numbers__round_number ("Round x to the nearest 10^p / to p decimal places")
+
+Variables: the rounding place p, the deciding digit (the first dropped digit),
+the round-up bit (deciding digit ≥ 5, sign-aware: the model is graded on the
+DeepMind convention, half away from zero), the truncated value, and the result.
+- **RND-bit.** The thoughts hold the round-up bit. Swap → **truncated ±1 ulp at
+  p** (exact).
+- **RND-place.** The thoughts hold p. Swap → recipient rounded at the donor's p′.
+- **RND-copy.** Heuristic: truncation or digit copy. Its errors equal the
+  truncated value, which can be checked behaviourally.
+
+### 4.6 arithmetic__div ("a divided by b"), arithmetic__add_or_sub ("a ± b", decimals)
+
+- **div variables:** the sign bit, the divisibility bit, g = gcd(|a|, |b|), and
+  the reduced numerator and denominator. Competing algorithms:
+  - DIV-reduce: compute g and divide.
+  - DIV-copy: emit "a/b" unreduced, which is the dominant error (observed
+    "2946/4").
+  - Swapping the sign code → the recipient's answer negated (exact).
+- **add_or_sub variables:** the operation, the result sign, the operand with the
+  larger magnitude, column-aligned digits, and the per-column carry or borrow
+  bits. Competing algorithms:
+  - **ADD-col:** column arithmetic with carries in the thoughts.
+  - **ADD-copy-patch:** copy the dominant operand and patch some digits (an
+    operand echo is the dominant error).
+  - **ADD-nocarry:** digit-wise without carry, so errors occur exactly at carry
+    columns.
+
+  Counterfactuals:
+  - swapping the sign code → the recipient's magnitude with the donor's sign;
+  - swapping the carry code at column c → the recipient's result ±10^c.
+
+### 4.7 Representation-only families (causal power is pre-registered as low)
+
+- **add_sub_multiple:**
+  - left-to-right prefix subtotals (ADD-prefix) against expression-tree
+    sub-expression values (ADD-tree), computed from Python's `ast`;
+  - behaviourally, whether wrong answers equal a prefix subtotal or a
+    sub-expression value more often than chance.
+- **linear_1d** (a·x + b = c·x + d):
+  - collected coefficients A = a − c and B = d − b (LIN-collect);
+  - the elimination-order intermediates (move the constant first: c·x − a·x,
+    then divide);
+  - prior heuristics: the answer is a small integer from the training prior,
+    or an echo of a coefficient.
+- **linear_2d:** the collected 2×2 system, the determinant, the coefficient
+  after eliminating the other variable, and the other variable's value
+  (LIN2-elim against LIN2-cramer).
+- **numbers__div_remainder:** the quotient q, q·b, the remainder r, and the
+  long-division partial remainders over a's digits. The frontier is the closed
+  residue set {0 … b−1}.
+- **numbers__gcd:** the Euclid remainder chain (GCD-euclid) against "the smaller
+  operand, or its factor" (GCD-small; the observed error type). This family is
+  causal-capable, at 31% accuracy.
+
+## 5. Experiments
+
+### 5.1 Capture (step 3, one job, ≤ 30 min)
+
+`postraining/latent_jepa/mech_capture.py`. For each checkpoint, on one prompt
+set:
+- **Prompt set.** The 4608-prompt bench panel: 18 gradable dev modules × 256,
+  built exactly as the bench. Then a further 256 per module for the 12 focus
+  modules (3072), drawn from the same per-module permutation, so the bench panel
+  is its prefix. Total 7680, all dev.
+- **Deterministic run.**
+  - The bench panel runs in one batch and is checked draw-for-draw against the
+    run's `outcomes_dev_iter{N}.jsonl` (fail closed).
+  - A horizon run with mean answer latents then gives mu_j for every answer
+    step (candidate values) and the same parsed answer (asserted).
+- **Traced teacher-forced forward** over the recorded sequence, at 20 columns:
+  the last question token, `<think>` (the prompt-only control), slots 0–7,
+  `</think>`, `<answer>`, and answer steps 0–7.
+  - It records the residual stream at the predictor input and after each of the
+    4 blocks, plus the final-norm h.
+  - It records the thoughts z, the means mu and sigma.
+  - It records attention probabilities per layer and head, aggregated over 14
+    key regions (`<eot>`, question, `<think>`, each slot, `</think>`,
+    `<answer>`, answer-so-far), and the full key rows for the first 128 prompts
+    per module.
+  - Parity, fail closed: the traced final h and mu must match
+    `actor.predict`, and the traced thought means must match the rollout's
+    `think_means`.
+- **Group run (superposition against sampling).** 128 bench prompts per focus
+  module, 16 policy draws each (the RL group size):
+  - the sampled thoughts, means, answers and rewards under the full policy
+    (answer noise, categorical decode);
+  - a second run per draw with the draw's thoughts forced and the answer at the
+    mean (horizon, argmax), giving that draw's thought-conditional answer and
+    its mu_j chain;
+  - the final-norm h at the slot columns and `<answer>`.
+- **Storage.** fp16 `.npy` per checkpoint under
+  `postraining/runs/ljepa_mech_capture_v1_20261029/<label>/`, with a shared
+  `prompts.parquet` and a manifest. The manifest records:
+  - the hashes of every input checkpoint, the corpus manifest and the source;
+  - the seeds, and every output file's sha256.
+
+  About 0.8 GB per checkpoint.
+
+### 5.2 Probes (step 4, CPU on captured arrays; probe code tested on CPU)
+
+- **Targets:** the §4 variables, mostly categorical (digit, index, bit, rank,
+  sign; numeric values as sign plus mod-10 digits).
+- **Inputs:** every (checkpoint, layer ∈ {in, 1, 2, 3, 4, h}, column ∈ {q_last,
+  `<think>`, slot 0–7, `</think>`, `<answer>`, ans 0–7}), and the thought latent
+  z_s (64-d).
+- **Probe classes:** multinomial logistic with L2 tuned by inner CV, and a
+  reduced-rank version (rank r ∈ {1, 2, 4, 8}: a low-rank factorised linear
+  map). No MLP probes, so a probe cannot itself become an arithmetic solver.
+- **Generalisation splits:** held out by numeric range and by template.
+  - place_value: train on L ≤ 5, test on L ≥ 6, and held-out place names.
+  - sort: held-out list length, and the held-out phrase "Put" against "Sort".
+  - pair: held-out relation templates.
+  - round: held-out rounding places.
+  - add/sub: held-out magnitude decades.
+- **Controls:**
+  1. *Prompt-state-only*: the same probe at `<think>` and at q_last, which have
+     seen no thought. "Thought-specific information" is the excess of slot over
+     prompt-state accuracy.
+  2. *Control task*: labels reassigned by a fixed random map of a nuisance key
+     (template id × first-digit bucket), at the same label cardinality.
+     Selectivity = task accuracy − control accuracy.
+  3. *Shuffled labels* (the permutation null).
+  4. *Surface baseline*: the same-capacity probe on a bag of question tokens.
+     A variable readable from the tokens, such as k from the place name, is
+     marked "input-explicit". Its decodability alone then means nothing, and
+     only causal tests speak to it.
+  5. *Parent against RL*: the same variable and column.
+- **Report:** test accuracy with bootstrap CIs over prompts, selectivity, and
+  rank-r curves. Per-variable subspaces (the row spaces of the probe weights,
+  orthonormalised) are exported for step 5.
+
+### 5.3 Causal tests (step 5, the core)
+
+Common design:
+- CRN: every Gaussian draw is still taken under an intervention, as in
+  `think_necessity`.
+- Paired outcomes per prompt; module- and pair-stratified bootstrap;
+  Holm-Bonferroni over the pre-registered primary contrasts.
+- Recipients are clean-correct prompts. Donor pairs are matched so that the
+  competing hypotheses predict *different exact answers*.
+- The intervention tool is a rollout with hooks that mirrors the think path of
+  `episode_rollout`. It is verified to reproduce `env.rollout` bit for bit with
+  no hooks set, fail closed.
+
+**C1. Subspace interchange (exact counterfactuals).**
+- At a (layer, slot) or on z_s: x_r ← x_r + U Uᵀ(x_d − x_r). U is either a
+  probe-derived r-dim subspace (no fitting against the counterfactual), or a
+  DAS rotation fit on a training split of pairs and evaluated on held-out pairs
+  and templates.
+- All later thoughts are re-drawn from the patched state (consistent
+  recomputation).
+- Outcome categories: the exact answer under each hypothesis (§4), recipient
+  unchanged, donor's answer, other.
+- Controls:
+  - (a) a random r-dim subspace;
+  - (b) a matched-magnitude random direction (the same ‖Δ‖);
+  - (c) an orthogonal-complement swap;
+  - (d) a *same-value donor* (the variable is equal, the other content
+    differs), which must leave the answer unchanged (specificity);
+  - (e) the whole-state swap, which bounds the effect.
+- Primary statistic: the counterfactual-exact rate minus the random-subspace
+  rate (paired).
+
+**C2. Superposition against separate trajectories.**
+- For each prompt: the candidate set C (target, frontier intermediates,
+  distractors), and the exact value v_c = log p(c | thoughts).
+- In the deterministic run: the group-mean ordering (target > frontier >
+  distractor) per slot count. Slot count is varied by an intervention (forced
+  `</think>`), labelled off-distribution.
+- In the 16-draw group, decompose the candidate entropy of the group-mixed
+  distribution: H(mean_s p_s) = mean_s H(p_s) + I(s; c).
+  - High mean_s H(p_s), with each draw spread over valid candidates → several
+    candidates coexist in **one** state.
+  - Low per-draw entropy with high I(s; c) → separate sampled trajectories.
+  - Report this per family, against the matched-entropy shuffle null.
+- Representation check: do the codes of two candidates appear at once in one
+  state? Use two multi-label "candidate present" probes: their joint positives
+  against independence, and the prototype logits of z for each candidate's
+  first token.
+
+**C3. KV / causal-path patches (latest-z recurrence against a persistent scratchpad).**
+- Thoughts reach the answer only through attention (§1). Three paths are
+  separable:
+  - (i) slot j's own K/V, read by the answer and closers;
+  - (ii) slot j's K/V read by later *slots*;
+  - (iii) the recurrence: z_{j+1} drawn from the state that consumed z_j.
+- Conditions, at each j, with foreign or donor z_j:
+  - **KV-only**: the cache keeps the donor's K/V at j, but z_{j+1}… are drawn
+    from the state computed with the *clean* z_j. This uses dual caches: the
+    clean step produces the next thought, and the donor step writes the cache.
+  - **Recurrence-only**: the clean K/V at j, with later thoughts drawn from the
+    donor-consumed state.
+  - **Knockout**: the attention mask removes key j for all later queries, with
+    the rest recomputed.
+  - **Latest-only**: each query sees only the most recent slot key, and the
+    answer sees only slot 7.
+- Prediction: if the answer reads a persistent scratchpad, the KV-only patch
+  carries the counterfactual. If only the latest-z chain matters, the
+  recurrence-only patch carries it and latest-only is harmless.
+- C1's exact-counterfactual categories are used where a variable is localised;
+  otherwise accuracy, with CRN.
+
+**C4. Noise-direction response (basins against diffuse uncertainty).**
+- At the deterministic thoughts, perturb z_s by α·σ_s⊙v.
+  - v is either a random unit vector or a top right-singular vector of the
+    Jacobian of the answer-candidate margins (JVPs via `torch.func`).
+  - α ∈ {0.5, 1, 2, 4, 8}.
+- Measure:
+  - P(answer unchanged) against α along random and top-J directions;
+  - where the answer goes when it changes: another frontier candidate (a
+    discrete basin) or off-candidate (diffuse);
+  - the margin's linearity range.
+- Compare with the policy's own draws from §5.1's group run: the fraction of
+  draws that change the answer, and to which candidate.
+
+**C5. Answer readout, tracked separately.**
+- Attention from the answer columns to the question tokens and to the slots,
+  per layer and head.
+- The same variable probes at the answer columns.
+- How much the answer reads the thoughts against the question, from a key
+  knockout of all slots against the question-only keys.
+- **Cross-checkpoint weight mixes** (parent readout with RL thoughts, or RL
+  thoughts fed to the parent) are *confounded by interface co-adaptation*:
+  RL trained the encoder, the decoder and the predictor jointly. They are
+  reported only as a descriptive bound, never as evidence of where a
+  computation lives.
+
+## 6. Engineering and provenance
+
+- Source: commits on `ljepa-mech-20261029`. Each GPU job runs from
+  `.worktrees/latent-jepa-frozen/mech_<what>_v<k>_20261029` (made with
+  `git archive <commit>`, with SOURCE, SHA256SUMS, and chmod a-w).
+- Outputs go to new `postraining/runs/ljepa_mech_*` directories. The tools
+  refuse an existing directory.
+- `mlq submit --name pg-ljepa-mech-<what> --max-parallel-runs 1 --priority 9
+  --time-limit ≤30m`.
+- Fail-closed checks: the deterministic reference reproduction; traced-forward
+  parity; parity of the hook-free intervention rollout; checkpoint sha256
+  against the `.sha256` file; corpus contract against the checkpoint.
+- CPU tests cover only the parsers, exact intermediates, the candidate-set
+  builders, the statistics and the probe code. No model runs on CPU.
+
+## 7. Algorithm hypothesis ledger (skeleton; filled in step 6)
+
+Status ∈ {untested, supported, refuted, inconclusive, underpowered}.
+
+| id | family | prediction | intervention | observation | alternatives | status |
+|---|---|---|---|---|---|---|
+| PV-ptr | place_value | slot code for position k; swapping it → recipient digit at k′ | C1 on z_s / h[l, s], with donors k′ ≠ k and N′ ≠ N | — | readout re-derives k from the question tokens; the swap moves attention nonspecifically | untested |
+| PV-val | place_value | slot code for digit d; swapping it → donor digit | C1 | — | digit copied by the answer readout, thoughts only gate | untested |
+| PV-len | place_value | slot code for length L; swapping it → N[L′−1−k] | C1 | — | length read from the question at the answer | untested |
+| PV-none | place_value | swaps leave the answer unchanged | C1, C5 | foreign −25 pp says the thoughts matter for *something* | thoughts as a constant bias needed in-distribution | untested |
+| SORT-rank | sort | rank/π code; donor π′ → recipient elements in π′ order | C1 | — | partial ranks only (first element) | untested |
+| SORT-elim | sort | answer-time elimination; v(remaining) > v(emitted) per step; duplicates from failed elimination | C2 values per answer step, C5 | behavioural duplicates dominate (motivation only) | decoder copy noise | untested |
+| SORT-dir | sort | direction code; swap → exact reversal | C1 with opposite-direction donors | — | direction read from the question at the answer | untested |
+| KTH-sort / KTH-elim / KTH-extreme | kth_biggest | k-code swap → (k′)-th element; slot-wise shrinking frontier; extreme regardless of k | C1, C2, behavioural | — | letter priors | untested |
+| PAIR-bit / PAIR-ans | pair | the swap answer follows f(rel_r, bit_d) or f(rel_d, bit_d) | C1 with mismatched-relation donors | — | thoughts unused (no_think +0.8 pp) | untested |
+| RND-bit / RND-place / RND-copy | round_number | swap → truncated ±ulp; rounded at p′; truncation errors | C1, behavioural | — | — | untested |
+| DIV-reduce / DIV-copy | div | sign swap → negation; divisibility code | C1, behavioural | behavioural "a/b" copies (motivation) | — | untested |
+| ADD-col / ADD-copy / ADD-nocarry | add_or_sub | carry code; operand echo; errors at carry columns | probes, behavioural, C1 on sign | — | — | untested |
+| ADD-prefix / ADD-tree | add_sub_multiple | prefix subtotals or sub-expression values decodable beyond the prompt state | probes, behavioural | accuracy 7.4%, thoughts null | intermediates absent in a model that cannot do the task | underpowered (causal) |
+| LIN-collect / LIN-elim / LIN-prior | linear_1d/2d | collected A, B (det) decodable; wrong answers = prior or echo | probes, behavioural | accuracy 12–14%, thoughts null | — | underpowered (causal) |
+| REM-quot / REM-longdiv | div_remainder | q or partial remainders decodable | probes | accuracy 3.5% | — | underpowered (causal) |
+| GCD-euclid / GCD-small | gcd | Euclid chain against the smaller operand or a factor | probes, behavioural, C1 | — | — | untested |
+| SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | — | decoder temperature, rather than thought content, spreads mass | untested |
+| KV-SCRATCH | all | KV-only patch carries the effect; latest-only hurts | C3 | — | — | untested |
+| KV-RECUR | all | recurrence-only patch carries the effect; latest-only is harmless | C3 | — | — | untested |
+| BASIN | all | answer invariant out to α·σ along random directions, then jumps to a frontier candidate | C4 | — | the std head simply keeps σ below the basin radius | untested |
+| SLOT01-CONST | all | slots 0/1 are constant "start" tokens with no content: swaps null, knockout costs only the in-distribution bias | C1, C3 | slots 0/1 decode to one constant token | position tags used by later attention | untested |
+
+## 8. Threats to validity
+
+- **Low task accuracy.** A mechanism for a computation the model fails at
+  cannot be measured causally. Causal claims are restricted to recipients the
+  policy gets right, and the power is reported.
+- **Input-explicit variables.** k, the direction and the relation are literally
+  in the question. Decoding them proves nothing; only the C1/C3 causal
+  contrasts count.
+- **Off-distribution interventions.** Subspace swaps can leave the state
+  manifold. The matched-magnitude and random-subspace controls, and
+  same-value donors, bound this. The on-manifold whole-thought foreign swap is
+  the reference.
+- **No mid-training checkpoints** (§1). Statements about "what RL learned" are
+  restricted to parent against end checkpoints plus the behavioural trajectory.
+- **Interface co-adaptation** confounds cross-checkpoint transplants (§5.3 C5).
