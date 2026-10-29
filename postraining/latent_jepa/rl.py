@@ -147,6 +147,15 @@ endpoint, with per-prompt outcomes written for prompt-clustered
 comparisons) and ``--bench-samples`` times from the policy (main's sampled
 avg@k, maj@k and pass@k; the token arm at its training ``--temperature``).
 
+``--milestone-iters N1,N2,...`` keeps the policy at chosen iterations:
+once iteration N is done (its update applied, its train row logged at
+metrics.jsonl step N, its bench run if due; a cull at N writes it from the
+culled weights), ``milestone_iter{N}.pt`` and
+its ``.sha256`` are published write-once, after a latest.pt at N. They hold
+latest.pt's weights and lineage without its optimizer, replay and RNG state,
+so the RL checkpoint loaders read them as they read latest.pt. Milestones
+change no computation and are not in the contract.
+
 Telemetry uses main's TensorBoard tags (``reward/``, ``source/<module>/``,
 ``behavior/``, ``kl/``, ``loss/``, ``advantage/``, ``grad/``, ``perf/``,
 ``bench/``) on the actor-step axis, every iteration. One pool feeds one
@@ -268,6 +277,26 @@ DECODER_POLICY = "categorical_prototype_softmax_t1_exact_marginal/v2"
 STD_BAND = 4.0
 BENCH_CHUNK = 256  # prompts per bench forward
 REPORT_SAMPLES = 4  # policy draws per problem in main's benchmark report
+MILESTONE_SCHEMA = "rl_milestone_policy/v1"  # milestone_iter{N}.pt (``main``'s ``policy_state``)
+# The device ``main`` runs on: CUDA for every run; the CPU contract tests
+# (``test_latent_jepa_rl_milestones``) substitute the CPU.
+DEVICE = "cuda"
+
+
+def milestone_iters(text: str) -> tuple[int, ...]:
+    """``--milestone-iters``: a comma-separated, strictly increasing list of
+    positive iteration counts."""
+    try:
+        iters = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma-separated list of integers") from None
+    if iters[0] <= 0 or any(b <= a for a, b in zip(iters, iters[1:])):
+        raise argparse.ArgumentTypeError(f"{text!r} is not strictly increasing and positive")
+    return iters
+
+
+def milestone_name(it: int) -> str:
+    return f"milestone_iter{it}.pt"
 
 
 def parse_args(argv=None):
@@ -385,6 +414,14 @@ def parse_args(argv=None):
     ap.add_argument("--bench-every", type=int, default=250)
     ap.add_argument("--bench-samples", type=int, default=8, help="policy samples per bench prompt (main's)")
     ap.add_argument("--rollout-sample-every", type=int, default=25, help="iterations between rollout captures")
+    ap.add_argument("--milestone-iters", type=milestone_iters, default=(), metavar="N1,N2,...",
+                    help="write-once policy checkpoints milestone_iter{N}.pt (and .sha256) once iteration N is done. "
+                         "Iteration N is the N-th actor update (latest.pt's 'iter' N); its train row is metrics.jsonl "
+                         "step N and its dev bench, if due, outcomes_dev_iter{N}. The file holds latest.pt's weights and "
+                         "lineage (no optimizer, replay or RNG state) and 'step' N; at a cull, the culled weights "
+                         "(final.pt's) with 'culled' N, and no bench if the std band stopped the run first. Output "
+                         "only, so outside the contract: a resume may change the list, but a milestone it has passed "
+                         "must exist")
     ap.add_argument("--plan-size", type=int,
                     help="one-pass prompt plan size (default: every eligible unique held-out-disjoint question)")
     ap.add_argument("--plan-prefix", type=int,
@@ -458,6 +495,8 @@ def parse_args(argv=None):
         ap.error("--plan-size must hold --iters batches of --prompts (the last may be partial)")
     if args.bench_every <= 0:
         ap.error("--bench-every counts iterations")
+    if args.iters is not None and args.milestone_iters and args.milestone_iters[-1] > args.iters:
+        ap.error("--milestone-iters lie within --iters")
     if args.plateau_window < 0 or args.plateau_window % args.bench_every:
         ap.error("--plateau-window must be a nonnegative multiple of --bench-every")
     if (args.train_encoder or args.train_decoder) and (args.arm != "latent" or args.estimator != "score"):
@@ -1610,9 +1649,9 @@ def load_critic(path: Path, model, env, parents: dict, scale: float | None,
 
 def main(argv=None):
     args = parse_args(argv)
-    if not torch.cuda.is_available():
+    device = torch.device(DEVICE)
+    if device.type == "cuda" and not torch.cuda.is_available():
         raise SystemExit("RL runs on CUDA")
-    device = torch.device("cuda")
     # IEEE fp32 matmuls for every actor forward: TF32's rounding alone moves
     # the mean latent by ~1.6% of sigma per dimension, and any step, however
     # small, reshuffles it, so a TF32 KL has a floor near the 0.02 target
@@ -1658,6 +1697,8 @@ def main(argv=None):
     elif args.iters > passes:
         raise SystemExit(f"the {len(plan.indices)}-prompt plan holds {passes} batches of {args.prompts}, "
                          f"not {args.iters}")
+    if args.milestone_iters and args.milestone_iters[-1] > args.iters:
+        raise SystemExit(f"--milestone-iters {args.milestone_iters[-1]} exceeds the run's {args.iters} iterations")
     torch.manual_seed(args.seed)
     actor = copy.deepcopy(base).eval().requires_grad_(False)
     std_head = None
@@ -1784,8 +1825,7 @@ def main(argv=None):
         replay_gen.set_state(state["streams"]["replay"])
         it, seconds, critic_samples = state["iter"], state["seconds"], state["critic_samples"]
         warm = state["warmup"]
-        if state["culled"] is not None:
-            raise SystemExit(f"{run.dir}: culled at iteration {state['culled']}; a culled run does not resume")
+    if state is not None and state["culled"] is None:
         purged = (run.purge_after(it, {"q_warmup": warm["updates"]}), purge_bench_after(run.dir, it),
                   # The pool at ``it`` is collected again, so its capture goes too.
                   purge_rollout_samples_from(run.dir, it))
@@ -1828,24 +1868,80 @@ def main(argv=None):
 
     initial = bench("dev") if state is None else state["initial"]
 
-    def latest_state():
+    def policy_state():
+        """The trained modules after ``it`` iterations and their lineage:
+        latest.pt's keys without the optimizer, replay and RNG state that
+        only a resume reads (a milestone's contents). ``decoder`` is the
+        trained decoder; the behavior copy that draws each pool is synced
+        from it before every rollout, so it holds no state of its own."""
         return {"actor": actor.state_dict(), "thought_std": std_head.state_dict() if std_head is not None else None,
-                "decoder": decoder.state_dict() if args.train_decoder else None, "actor_opt": actor_opt.state_dict(),
-                "matrix_opt": matrix_opt.state_dict() if matrix_opt is not None else None,
+                "decoder": decoder.state_dict() if args.train_decoder else None,
                 "critic": critic.state_dict() if critic else None,
-                "critic_opt": critic_opt.state_dict() if critic else None,
                 "value": value_head.state_dict() if value_head is not None else None,
-                "value_opt": value_opt.state_dict() if value_head is not None else None,
-                "value_matrix_opt": value_matrix_opt.state_dict() if value_matrix_opt is not None else None,
-                "cv_moments": cv_moments,
-                "replay": [tuple(t.cpu() for t in r) for r in replay], "rng": rng_state(data), "iter": it,
-                "streams": {"replay": replay_gen.get_state()}, "initial": initial,
-                "seconds": seconds, "critic_samples": critic_samples, "below": below, "best": best,
+                "iter": it, "initial": initial, "seconds": seconds, "critic_samples": critic_samples,
                 "culled": culled, "warmup": dict(warm)}
+
+    def latest_state():
+        return policy_state() | {
+            "actor_opt": actor_opt.state_dict(), "matrix_opt": matrix_opt.state_dict() if matrix_opt is not None else None,
+            "critic_opt": critic_opt.state_dict() if critic else None,
+            "value_opt": value_opt.state_dict() if value_head is not None else None,
+            "value_matrix_opt": value_matrix_opt.state_dict() if value_matrix_opt is not None else None,
+            "cv_moments": cv_moments, "replay": [tuple(t.cpu() for t in r) for r in replay], "rng": rng_state(data),
+            "streams": {"replay": replay_gen.get_state()}, "below": below, "best": best}
 
     below, culled = (state["below"], state["culled"]) if state is not None else (0, None)
     # The best dev deterministic accuracy and the iteration that reached it (the plateau rule).
     best = state["best"] if state is not None else (initial, 0)
+
+    # -- milestones: write-once policy checkpoints (--milestone-iters) ---------
+    # A milestone is published only after a durable latest.pt at or past its
+    # iteration (``publish_milestone``'s callers), and latest.pt never moves
+    # back. So a milestone past the resume point was never written by this
+    # run, and one at or before it was, except one at the resume point itself
+    # whose writer stopped between the two: written here from the resumed
+    # state, which is that iteration's. A resume therefore never meets its
+    # own milestones again; any file it would overwrite is foreign and fails.
+    pending = [n for n in args.milestone_iters if n > it]
+
+    def publish_milestone():
+        digest = run.publish(policy_state() | {"schema": MILESTONE_SCHEMA, "step": it}, milestone_name(it))
+        print(f"{milestone_name(it)} sha256 {digest}", flush=True)
+
+    def check_milestone(path: Path, n: int, sidecar: Path):
+        """An existing milestone at or before the resume point is this run's
+        at iteration ``n``, and its digest, if published, is its own."""
+        try:
+            saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        except Exception as error:
+            raise SystemExit(f"{path}: not a readable checkpoint ({error})") from None
+        if not isinstance(saved, dict) or saved.get("schema") != MILESTONE_SCHEMA or saved.get("iter") != n \
+                or saved.get("contract") != run.contract:
+            raise SystemExit(f"{path}: not this run's milestone at iteration {n}")
+        if sidecar.exists() and sidecar.read_text().strip() != sha256_file(path):
+            raise SystemExit(f"{path}: SHA-256 does not match its recorded digest")
+
+    for n in args.milestone_iters:
+        path = run.dir / milestone_name(n)
+        sidecar = path.with_name(path.name + ".sha256")
+        sealed = sidecar.exists()
+        if n > it:
+            if path.exists() or sealed:
+                raise SystemExit(f"{path}: a milestone past the resume point {it} exists; this run never wrote it")
+        elif path.exists():
+            check_milestone(path, n, sidecar)
+            if not sealed:
+                run.seal(path.name)  # its writer stopped between the checkpoint and its digest
+        elif sealed:
+            raise SystemExit(f"{path}: its digest exists without it (a checkpoint is published first)")
+        elif n == it:
+            publish_milestone()
+        else:
+            raise SystemExit(f"{path}: milestone {n} precedes the resume point {it} and was never written "
+                             "(it cannot be reconstructed); drop it from --milestone-iters")
+    # After the milestones: a cull that landed on one may have stopped before publishing it.
+    if culled is not None:
+        raise SystemExit(f"{run.dir}: culled at iteration {culled}; a culled run does not resume")
     clip = (args.clip_low, args.clip_high) if args.surrogate == "clipped" else None
 
     def collect(batch: int):
@@ -1926,6 +2022,10 @@ def main(argv=None):
     warm_limit = passes - (args.iters if explicit_iters else 1)
     if not warm["done"] and warm_limit <= 0:
         raise SystemExit(f"the {passes}-batch plan leaves no batch for a critic warmup before --iters {args.iters}")
+    # The warmup may leave as few as passes - warm_limit joint iterations (one without --iters).
+    if not warm["done"] and pending and pending[-1] > passes - warm_limit:
+        raise SystemExit(f"--milestone-iters {pending[-1]}: the warmup may leave only {passes - warm_limit} joint "
+                         "iterations; name --iters to fix their count")
     while not warm["done"] and warm["seconds"] < warm["budget"] and warm["updates"] < warm_limit:
         start = time.perf_counter()
         batch = warm["updates"]
@@ -1935,7 +2035,7 @@ def main(argv=None):
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
         _, _, eps, action_valid = ro.actions()
         d = derivatives(ro, lattice, batch, tags)
-        with torch.autocast("cuda", torch.bfloat16):
+        with torch.autocast(device.type, torch.bfloat16):
             c, u, _ = value_head.values(ro, eps)
         if d is not None:
             tags |= stein_tags(u.detach(), d, action_valid, args.group, ro.think)
@@ -1994,6 +2094,8 @@ def main(argv=None):
     iters = args.iters if explicit_iters else passes - offset
     if offset + iters > passes:
         raise SystemExit(f"--iters {iters} after {offset} warmup batches exceeds the plan's {passes} batches")
+    if pending and pending[-1] > iters:
+        raise SystemExit(f"--milestone-iters {pending[-1]} exceeds the {iters} iterations after {offset} warmup batches")
 
     while it < iters:
         start = time.perf_counter()
@@ -2049,7 +2151,7 @@ def main(argv=None):
             seq = ro.sequence()
             reached = env.reached(ro)
             plen = ro.prompt_latents.shape[1]
-            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            with torch.no_grad(), torch.autocast(device.type, torch.bfloat16):
                 fresh_nll = float(critic_loss(critic, *seq, reached))
                 # From the prompt's last position on (the value before any action, then each latent's).
                 h = critic(*seq[:2])[:, plen - 1 :]
@@ -2098,7 +2200,7 @@ def main(argv=None):
                 # The standardized noise each action was drawn with: E_pi Q = c exactly.
                 eps = ro.actions()[2]
                 d = derivatives(ro, lattice, batch, tags)
-                with torch.autocast("cuda", torch.bfloat16):
+                with torch.autocast(device.type, torch.bfloat16):
                     c, u, _ = value_head.values(ro, eps)
                 if d is not None:
                     tags |= stein_tags(u.detach(), d, action_valid, args.group, ro.think)
@@ -2296,14 +2398,14 @@ def main(argv=None):
             critic_opt.param_groups[0]["lr"] = args.critic_lr * min(1.0, (it + 1) / max(1, args.critic_warmup))
             for _ in range(args.critic_steps):
                 pick = int(torch.randint(0, len(replay), (1,), device=device, generator=replay_gen))
-                with torch.autocast("cuda", torch.bfloat16):
+                with torch.autocast(device.type, torch.bfloat16):
                     closs = critic_loss(critic, *replay[pick])
                 critic_opt.zero_grad(set_to_none=True)
                 closs.backward()
                 critic_opt.step()
             critic.eval()
             critic_samples += len(ro.rewards)
-            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            with torch.no_grad(), torch.autocast(device.type, torch.bfloat16):
                 after_nll = float(critic_loss(critic, *seq, reached))
             group_mean = ro.rewards.view(-1, args.group).mean(1)
             p_prompt = p_astar[::args.group, 0]
@@ -2335,7 +2437,8 @@ def main(argv=None):
                 print(f"stopped at {it}: component std {ratio:.3f}x its initialization, outside "
                       f"[1/{STD_BAND:g}, {STD_BAND:g}]", flush=True)
                 break
-        if it % args.bench_every == 0 or it == iters:
+        bench_due = it % args.bench_every == 0 or it == iters
+        if bench_due:
             accuracy = bench("dev")
             below = below + 1 if accuracy < initial - args.cull_drop else 0
             if accuracy > best[0] + args.plateau_delta:
@@ -2356,6 +2459,20 @@ def main(argv=None):
                                  "guard/accuracy": accuracy}, "cull")
                 print(f"culled at {it}: dev accuracy {accuracy:.4f} vs initial {initial:.4f}", flush=True)
                 break
+        # The iteration is done (update applied, train row and any bench logged). latest.pt
+        # goes first, durably (``Run.save`` fsyncs), so a milestone never lies past the resume
+        # point (the resume check above); a bench has saved it at this iteration already.
+        if pending and it == pending[0]:
+            if not bench_due:
+                run.save(latest_state(), "latest.pt")
+            publish_milestone()
+            pending.pop(0)
+    # A cull's break skips the loop's milestone; the cull saved latest.pt, and a culled run never resumes.
+    if pending and it == pending[0]:
+        publish_milestone()
+        pending.pop(0)
+    if pending:
+        print(f"stopped at {it}: milestones {', '.join(map(str, pending))} not reached", flush=True)
     bench("sealed")
     digest = run.save({"model": actor.state_dict(), "thought_std": std_head.state_dict() if std_head else None,
                        "decoder": decoder.state_dict() if args.train_decoder else None,

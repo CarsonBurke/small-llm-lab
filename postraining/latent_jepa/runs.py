@@ -7,9 +7,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 import torch
 from torch.utils.tensorboard import SummaryWriter
@@ -42,6 +45,35 @@ def git_head() -> str:
                               check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
+
+
+def publish_once(path: Path, write: Callable[[BinaryIO], object]):
+    """Write ``path`` once: ``write`` fills a temporary sibling, which is
+    fsynced and then hard-linked into place. The link is the publication and
+    fails if ``path`` exists (``FileExistsError``), so an existing file is
+    never replaced and a reader never sees a partial one. The temporary name
+    is fixed, so a crashed attempt's leftover is reclaimed by the next."""
+    if path.exists():
+        raise FileExistsError(f"{path}: a write-once file exists")
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    fsync_directory(path.parent)
+
+
+def fsync_directory(path: Path):
+    """Make the directory's entries (a rename's or link's) durable."""
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def warmup_cosine(step: int, total: int, warmup: int, floor: float = 0.1) -> float:
@@ -129,13 +161,32 @@ class Run:
         return self.dir / "latest.pt"
 
     def save(self, state: dict, name: str = "latest.pt") -> str:
-        """Atomic write; returns and records the file's SHA-256."""
+        """Atomic, durable write (fsynced before and after the rename);
+        returns and records the file's SHA-256."""
         path = self.dir / name
         tmp = path.with_suffix(".tmp")
-        torch.save({**state, "contract": self.contract}, tmp)
+        with open(tmp, "wb") as f:
+            torch.save({**state, "contract": self.contract}, f)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)
+        fsync_directory(path.parent)
         digest = sha256_file(path)
         (self.dir / f"{name}.sha256").write_text(digest + "\n")
+        return digest
+
+    def publish(self, state: dict, name: str) -> str:
+        """``save``'s file and SHA-256 sidecar, write-once (``publish_once``):
+        an existing ``name`` raises ``FileExistsError`` and is left as it
+        was. The checkpoint is published before its sidecar; ``seal``
+        completes one whose writer stopped in between. Returns the SHA-256."""
+        publish_once(self.dir / name, lambda f: torch.save({**state, "contract": self.contract}, f))
+        return self.seal(name)
+
+    def seal(self, name: str) -> str:
+        """Publish the SHA-256 sidecar of the published file ``name``, write-once."""
+        digest = sha256_file(self.dir / name)
+        publish_once(self.dir / f"{name}.sha256", lambda f: f.write((digest + "\n").encode()))
         return digest
 
     def purge_after(self, step: int, kind_steps: dict[str, int] | None = None) -> int:
