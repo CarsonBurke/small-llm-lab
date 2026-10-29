@@ -1022,28 +1022,46 @@ def candidate_values(critic, ro: Rollout, candidates: torch.Tensor, prototypes: 
 
 
 # -- telemetry ----------------------------------------------------------------
+SUMMARY_KEYS = ("reward_mean", "exact_accuracy", "within_group_reward_std", "mixed_group_fraction", "ended_fraction",
+                "actions_per_trajectory", "length_reward_covariance")
+
+
 def rollout_tags(ro, prompts: Episodes, end_answer: int) -> dict:
     """main's pool tags (``rollout_tensorboard_metrics``): reward, its
     within-group spread, termination and length, overall and per source
     (DeepMind module), plus the mixed-group fraction main leaves to the
-    within-group spread. Deferred (``telemetry.resolve``)."""
+    within-group spread. Deferred (``telemetry.resolve``).
+
+    Every summary (the pool's, then each source's in name order) is one
+    segment of the same reductions: each prompt group's sums, then one
+    product with the segments' (S, P) membership weights, in float64. The
+    group means and spreads are the float32 ones, so the mixed-group test
+    reads the same numbers; the length-reward covariance is
+    E[n r] - E[n] E[r] within each segment."""
     group = ro.group
     rewards = ro.rewards.float()
     lengths = ro.valid.sum(1).float()
     ended = (ro.tokens == end_answer).any(1).float()
     parsed = to_device(torch.tensor([a is not None for a in ro.answers], dtype=torch.float32), rewards.device)
-
-    def summary(rows: torch.Tensor) -> dict:
-        r, n = rewards[rows].view(-1, group), lengths[rows]
-        mean = r.mean(1)
-        return {"reward_mean": r.mean(), "exact_accuracy": r.mean(),
-                "within_group_reward_std": r.std(1, unbiased=False).mean(),
-                "mixed_group_fraction": ((mean > 0) & (mean < 1)).float().mean(),
-                "ended_fraction": ended[rows].mean(), "actions_per_trajectory": n.mean(),
-                "length_reward_covariance": ((n - n.mean()) * (rewards[rows] - rewards[rows].mean())).mean()}
-
-    every = torch.arange(len(rewards), device=rewards.device)
-    whole = summary(every)
+    names = sorted(set(prompts.modules))
+    # Membership weights (2, S, P): 1 / rows of the segment for a row mean, 1 / prompts for a group mean.
+    column = {module: 1 + i for i, module in enumerate(names)}
+    member = np.zeros((1 + len(names), len(prompts)))
+    member[0] = 1.0
+    member[[column[m] for m in prompts.modules], np.arange(len(prompts))] = 1.0
+    per_prompt = member.sum(1, keepdims=True)
+    weights = to_device(torch.from_numpy(np.stack([member / (per_prompt * group), member / per_prompt])),
+                        rewards.device)
+    r = rewards.view(-1, group)
+    mean = r.mean(1)
+    x = torch.stack([r, ended.view(-1, group), lengths.view(-1, group)], 2).double()
+    row_sums = torch.cat([x, x[..., 2:] * x[..., :1]], 2).sum(1)  # (P, 4): r, ended, n, n r
+    group_stats = torch.stack([r.std(1, unbiased=False), ((mean > 0) & (mean < 1)).float()], 1).double()  # (P, 2)
+    row_means, group_means = weights[0] @ row_sums, weights[1] @ group_stats
+    reward, ended_mean, length = row_means[:, 0], row_means[:, 1], row_means[:, 2]
+    covariance = row_means[:, 3] - length * reward
+    table = torch.stack([reward, reward, group_means[:, 0], group_means[:, 1], ended_mean, length, covariance], 1)
+    whole = dict(zip(SUMMARY_KEYS, table[0]))
     tags = {"reward/mean": whole["reward_mean"], "reward/exact_accuracy": whole["exact_accuracy"],
             "reward/within_group_std": whole["within_group_reward_std"],
             "reward/exact_within_group_std": whole["within_group_reward_std"],
@@ -1052,13 +1070,8 @@ def rollout_tags(ro, prompts: Episodes, end_answer: int) -> dict:
             "reward/answer_format_fraction": parsed.mean(),
             "behavior/actions_per_trajectory": whole["actions_per_trajectory"],
             "behavior/length_reward_covariance": whole["length_reward_covariance"]}
-    modules = np.repeat(np.array(prompts.modules), group)
-    names = sorted(set(prompts.modules))
-    # Every source's rows in one host-to-device copy, each source's a slice of it.
-    picks = [np.flatnonzero(modules == module) for module in names]
-    index = to_device(torch.from_numpy(np.concatenate(picks)), rewards.device).split([len(p) for p in picks])
-    for module, rows in zip(names, index):
-        tags |= {f"source/{module}/{key}": value for key, value in summary(rows).items()}
+    for module in names:
+        tags |= {f"source/{module}/{key}": value for key, value in zip(SUMMARY_KEYS, table[column[module]])}
     return tags
 
 

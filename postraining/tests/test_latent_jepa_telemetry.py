@@ -118,15 +118,36 @@ def eager_rollout_tags(ro, prompts, end_answer):
     return tags
 
 
-def test_rollout_tags_equal_the_eager_reads_bitwise():
+def assert_close_tags(new, eager, rel=1e-6, near_zero=1e-7):
+    """Same keys in the same order; each value within ``rel`` of the eager
+    read, or within ``near_zero`` absolute (a quantity near zero)."""
+    assert list(new) == list(eager)
+    for key, value in eager.items():
+        assert type(new[key]) is float, key
+        err = abs(new[key] - value)
+        assert err <= rel * abs(value) or err <= near_zero, (key, new[key], value)
+
+
+@pytest.mark.parametrize("prompts, group, scale", [
+    (["c", "a", "b", "a", "c", "c"], 4, None),
+    # The RL batch: 64 prompts x 16 over a dozen sources, slots to the 33-slot horizon, rewards E[R | z] with
+    # exact 0 and 1 rows and whole groups of each (no-spread and solved groups).
+    ([f"module_{i % 12:02d}" for i in (np.arange(64) * 7) % 64], 16, 33)])
+def test_rollout_tags_match_the_eager_reads(prompts, group, scale):
+    """The batched segment reductions (float64) against the eager per-source
+    reads (float32): within relative 1e-6, or 1e-7 absolute near zero."""
     g = torch.Generator().manual_seed(2)
-    group, prompts = 4, FakePrompts(["c", "a", "b", "a", "c", "c"])
+    prompts = FakePrompts(prompts)
     rows = group * len(prompts)
-    ro = fake_rollout([int(x) for x in torch.randint(0, 2, (rows,), generator=g)],
-                      [int(x) for x in torch.randint(1, 6, (rows,), generator=g)], group=group)
-    ro.rewards = torch.rand(rows, generator=g)  # E[R | z]-like rewards
-    deferred, eager = resolve(rollout_tags(ro, prompts, V.END_ANSWER)), eager_rollout_tags(ro, prompts, V.END_ANSWER)
-    assert list(deferred) == list(eager) and deferred == eager
+    hits = [int(x) for x in torch.randint(0, 2, (rows,), generator=g)]
+    ro = fake_rollout(hits, [int(x) for x in torch.randint(1, scale or 6, (rows,), generator=g)], group=group)
+    rewards = torch.rand(rows, generator=g)  # E[R | z]-like rewards
+    if scale:
+        rewards = torch.where(torch.rand(rows, generator=g) < 0.2, torch.randint(0, 2, (rows,), generator=g).float(),
+                              rewards)
+        rewards[:group], rewards[group:2 * group] = 0.0, 1.0
+    ro.rewards = rewards
+    assert_close_tags(resolve(rollout_tags(ro, prompts, V.END_ANSWER)), eager_rollout_tags(ro, prompts, V.END_ANSWER))
 
 
 def test_horizon_stop_is_the_step_the_device_loop_reads_all_done():
