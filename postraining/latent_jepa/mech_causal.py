@@ -140,6 +140,41 @@ def fit_subspace(capture: Path, label: str, prompts: pd.DataFrame, spec: dict, c
             "classes": len(ok), "grad_norm": float(gnorm[0]), "fit_accuracy": train_acc}
 
 
+def recipient_pool(corpus, slots: int, prompts: pd.DataFrame, modules: list[str]):
+    """(episodes, parsed problems) of every dev prompt of ``modules`` after the
+    capture's first ``CAPTURE_PER_MODULE`` (checked to be the capture's own,
+    so recipients never overlap the probe-fitting rows)."""
+    dev = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, slots)
+    full = dev.panel(len(dev), 0)  # every dev prompt, in each module's capture permutation
+    fmods = np.asarray(full.modules)
+    pool_idx = []
+    for m in modules:
+        rows = np.flatnonzero(fmods == m)
+        captured = prompts[prompts.module == m].sort_values("module_rank").question.tolist()
+        if len(captured) != CAPTURE_PER_MODULE or [full.questions[i] for i in rows[:CAPTURE_PER_MODULE]] != captured:
+            raise SystemExit(f"{m}: the dev permutation's first {CAPTURE_PER_MODULE} are not the capture's prompts")
+        pool_idx += rows[CAPTURE_PER_MODULE:].tolist()
+    pool = full.select(pool_idx)
+    problems = [MV.parse(m, q) for m, q in zip(pool.modules, pool.questions)]
+    if any(p.answer != a for p, a in zip(problems, pool.answers)):
+        raise SystemExit("a recipient parse disagrees with its gold answer")
+    return pool, problems
+
+
+def checked_clean_run(actor, decoder, env, pool, slots: int) -> dict:
+    """The hook-free ``think_rollout`` of the pool, recorded, after checking it
+    is ``env.rollout``'s deterministic run exactly (fail closed)."""
+    det = env.rollout(actor, decoder, pool)
+    clean = think_rollout(actor, decoder, pool, slots=slots, max_answer=env.max_answer, record=True)
+    mismatch = sum(a != b for a, b in zip(det.answers, clean["answers"]))
+    mean_err = float((det.think_means - clean["thought_means"]).abs().max())
+    if mismatch or not torch.equal(det.think_means, clean["thought_means"]) or \
+            not torch.equal(det.tokens, clean["tokens"]):
+        raise SystemExit(f"think_rollout differs from env.rollout ({mismatch} answers, thought means {mean_err:.3g})")
+    clean["parity"] = {"answer_mismatches": mismatch, "thought_mean_max_abs": mean_err, "bit_exact": True}
+    return clean
+
+
 def site_state(run: dict, slot: int, layer: int | None) -> torch.Tensor:
     """(rows, D) the site's state in a recorded ``think_rollout``: the thought z
     fed at ``slot`` (layer None), or that layer at the step consuming it."""
@@ -204,22 +239,9 @@ def main(argv=None):
     corpus = pre.env.corpus
     slots = args.think_slots
     env = TextEnv(corpus, pre.env.max_answer, think=slots)
-    dev = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, env.slots)
-    full = dev.panel(len(dev), 0)  # every dev prompt, in each module's capture permutation
     columns = capture_manifest["columns"]
     modules = sorted({s["module"] for s in specs})
-    pool_idx, problems = [], {}
-    fmods = np.asarray(full.modules)
-    for m in modules:
-        rows = np.flatnonzero(fmods == m)
-        captured = prompts[prompts.module == m].sort_values("module_rank").question.tolist()
-        if len(captured) != CAPTURE_PER_MODULE or [full.questions[i] for i in rows[:CAPTURE_PER_MODULE]] != captured:
-            raise SystemExit(f"{m}: the dev permutation's first {CAPTURE_PER_MODULE} are not the capture's prompts")
-        pool_idx += rows[CAPTURE_PER_MODULE:].tolist()
-    pool = full.select(pool_idx)
-    problems = [MV.parse(m, q) for m, q in zip(pool.modules, pool.questions)]
-    if any(p.answer != a for p, a in zip(problems, pool.answers)):
-        raise SystemExit("a recipient parse disagrees with its gold answer")
+    pool, problems = recipient_pool(corpus, env.slots, prompts, modules)
     pmods = np.asarray(pool.modules)
 
     manifest = {"schema": SCHEMA, "argv": sys.argv, "pretrain": {"path": str(args.pretrain), "sha256": pre.digest},
@@ -236,17 +258,10 @@ def main(argv=None):
         if digest != capture_manifest["checkpoints"][label]["sha256"]:
             raise SystemExit(f"{label}: not the checkpoint the capture recorded")
         # Parity, fail closed: the intervention rollout with no intervention is env.rollout's det run.
-        det = env.rollout(actor, decoder, pool)
-        clean = think_rollout(actor, decoder, pool, slots=slots, max_answer=env.max_answer, record=True)
-        mismatch = sum(a != b for a, b in zip(det.answers, clean["answers"]))
-        mean_err = float((det.think_means - clean["thought_means"]).abs().max())
-        if mismatch or not torch.equal(det.think_means, clean["thought_means"]) or \
-                not torch.equal(det.tokens, clean["tokens"]):
-            raise SystemExit(f"{label}: think_rollout differs from env.rollout ({mismatch} answers, "
-                             f"thought means {mean_err:.3g})")
+        clean = checked_clean_run(actor, decoder, env, pool, slots)
         correct = np.array([a == g for a, g in zip(clean["answers"], pool.answers)])
         report = {"path": path, "sha256": digest, "iteration": iteration,
-                  "parity": {"answer_mismatches": mismatch, "thought_mean_max_abs": mean_err},
+                  "parity": clean["parity"],
                   "clean_correct": {m: int(correct[pmods == m].sum()) for m in modules}, "specs": {}}
         for spec in specs:
             sid = spec["id"]
@@ -310,7 +325,7 @@ def main(argv=None):
                                     **{f"pred_{k}": v for k, v in pr.items()}})
             print(f"{label} {sid}: {len(rec)} recipients ({len(cand)} correct)", flush=True)
         manifest["checkpoints"][label] = report
-        del actor, std, decoder, det, clean
+        del actor, std, decoder, clean
         torch.cuda.empty_cache()
 
     frame = pd.DataFrame(records)
