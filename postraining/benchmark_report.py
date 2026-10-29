@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -34,6 +35,15 @@ STREAM_CSS = """
     .txt.prefix { color:var(--muted); font-style:italic; }
     .tok.prefix { font-style:italic; opacity:.7; }
     .nl { color:#5b688044; user-select:none; }
+    .latent-thoughts { display:inline-flex; flex-wrap:wrap; gap:.2rem; margin:0 .12rem; vertical-align:-.12em; }
+    .tok-latent { color:var(--think); border:1px dashed #c4a7ff99; background:transparent; font-style:italic; }
+    .tok-latent-thought { display:inline-block; width:.95em; height:.95em; border:1px dashed #c4a7ff99; border-radius:3px; background:var(--think-bg); vertical-align:-.12em; }
+    .critic-credit { border-bottom:3px solid var(--credit-color); padding-bottom:2px; }
+    .critic-key { font-size:12px; color:var(--muted); margin:.5rem 0; }
+    .projection { margin:.6rem 0 0; padding:.55rem .8rem; border:1px dashed var(--line); border-radius:9px; color:var(--muted); font-size:.85em; }
+    .projection > summary { color:var(--muted); font-weight:600; }
+    .projection ol { margin:.5rem 0 0; padding-left:1.6rem; font:12.5px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    .projection li code { color:var(--muted); white-space:pre-wrap; }
 """
 
 
@@ -62,6 +72,13 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 def _percent(value: Any) -> str:
     return f"{100.0 * float(value):.2f}%"
+
+
+def _optional_metric(metrics: Mapping[str, Any], key: str, *, percent: bool = True) -> str:
+    value = metrics.get(key)
+    if value is None:
+        return "unavailable"
+    return _percent(value) if percent else f"{float(value):.4f}"
 
 
 def _validate_attempts(
@@ -112,7 +129,7 @@ _SEGMENT_SPAN_ROLES = {
 # Stored artifacts are data, not code: any role outside the set the
 # segmenter can produce renders as a generic chip, so a crafted JSON
 # cannot smuggle extra CSS class tokens through the role field.
-_KNOWN_ROLES = frozenset(_SEGMENT_SPAN_ROLES) | {"eos", "bos"}
+_KNOWN_ROLES = frozenset(_SEGMENT_SPAN_ROLES) | {"eos", "bos", "latent"}
 _FENCE_PAIRS = (("think_open", "think_close"), ("answer_open", "answer_close"))
 
 
@@ -146,6 +163,26 @@ def _render_text_segment(text: str, classes: Sequence[str]) -> str:
     return f'<span class="{" ".join(classes)}">{escaped}</span>'
 
 
+def _credit_attributes(credit: Any, label: str = "") -> str:
+    if not isinstance(credit, Mapping):
+        return ""
+    try:
+        q, c = float(credit["q"]), float(credit["baseline"])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if not (math.isfinite(q) and math.isfinite(c)):
+        return ""
+    scale = min(1.0, max(0.0, q))  # Color only; never change the stored prediction.
+    red, green = round(220 * (1 - scale) + 45 * scale), round(65 * (1 - scale) + 195 * scale)
+    title = html.escape(f"{label}Critic Q={q:.9g}; state baseline c={c:.9g}; signed Q-c={q-c:+.9g}. Model prediction, not causal credit.", quote=True)
+    return f' style="--credit-color:rgb({red},{green},80)" title="{title}" aria-label="{title}"'
+
+
+def _credit_wrap(rendered: str, credit: Any) -> str:
+    attributes = _credit_attributes(credit)
+    return f'<span class="critic-credit"{attributes}>{rendered}</span>' if attributes else rendered
+
+
 def _render_stream(attempt: Mapping[str, Any], tint: bool = True) -> str:
     """Render the emitted stream with every special token kept visible.
 
@@ -161,6 +198,7 @@ def _render_stream(attempt: Mapping[str, Any], tint: bool = True) -> str:
         return _render_text_segment(attempt["emitted_text"], ["txt"])
     parts: list[str] = []
     open_tints: set[str] = set()
+    projection = _latent_projection(attempt)
     for segment in segments:
         if not isinstance(segment, Mapping):
             continue
@@ -168,16 +206,18 @@ def _render_stream(attempt: Mapping[str, Any], tint: bool = True) -> str:
             role = str(segment.get("role", "special"))
             if role not in _KNOWN_ROLES:
                 role = "special"
+            if role == "latent" and projection:
+                parts.append(_render_latent_thoughts(len(projection), segment.get("action_credit")))
+                continue
             span = _SEGMENT_SPAN_ROLES.get(role)
             if span is not None and span[1]:
                 open_tints.add(span[0])
             chip_classes = f"tok tok-{role}"
             if segment.get("source") == "prefix":
                 chip_classes += " prefix"
-            parts.append(
+            parts.append(_credit_wrap(
                 f'<span class="{chip_classes}">'
-                f'{html.escape(str(segment.get("text", "")), quote=True)}</span>'
-            )
+                f'{html.escape(str(segment.get("text", "")), quote=True)}</span>', segment.get("action_credit")))
             if span is not None and not span[1]:
                 open_tints.discard(span[0])
         else:
@@ -187,9 +227,60 @@ def _render_stream(attempt: Mapping[str, Any], tint: bool = True) -> str:
             if tint:
                 classes.extend(sorted(open_tints))
             parts.append(
-                _render_text_segment(str(segment.get("text", "")), classes)
+                _credit_wrap(_render_text_segment(str(segment.get("text", "")), classes), segment.get("action_credit"))
             )
     return "".join(parts)
+
+
+def _latent_projection(attempt: Mapping[str, Any]) -> list[Any]:
+    """The attempt's per-thought projections; empty unless a list, so a
+    malformed artifact neither splits a string into thoughts nor raises."""
+    projection = attempt.get("latent_projection")
+    return projection if isinstance(projection, list) else []
+
+
+def _render_latent_thoughts(count: int, credits: Any = None) -> str:
+    """One square per latent thought, in order, where its tokens would be.
+
+    The caller passes ``len(latent_projection)``, one entry per thought, so
+    the count is exact; the segment's own text is only a label. A square
+    carries its index alone: the argmax readings stay in the numbered list
+    under the stream, apart from what the run emitted.
+    """
+    credits = credits if isinstance(credits, list) and len(credits) == count else [None] * count
+    squares = "".join(
+        '<span class="tok-latent-thought' + (' critic-credit' if _credit_attributes(credit) else '') + '" '
+        + (_credit_attributes(credit, f"latent thought {index} of {count}; ")
+           or f'title="latent thought {index} of {count}"') + '></span>'
+        for index, credit in enumerate(credits, 1)
+    )
+    return (
+        f'<span class="latent-thoughts" role="group" aria-label="{count} '
+        f'latent thoughts">{squares}</span>'
+    )
+
+
+def _render_projection(attempt: Mapping[str, Any]) -> str:
+    """The attempt's latent thoughts as text, kept out of the stream.
+
+    A latent thought is a vector the policy fed back to itself; the run
+    never decodes it. ``latent_projection`` holds, per thought, what a
+    decoder's argmax would read it as, computed for the report only, so
+    it is shown apart from the emitted stream and labelled as such.
+    """
+    projection = _latent_projection(attempt)
+    if not projection:
+        return ""
+    items = "".join(
+        f"<li><code>{html.escape(str(text), quote=True)}</code></li>"
+        for text in projection
+    )
+    return (
+        f'<details class="projection"><summary>{len(projection)} latent '
+        "thoughts, in square order: argmax projections, not generated "
+        "text</summary>"
+        f"<ol>{items}</ol></details>"
+    )
 
 
 def _render_attempt(attempt: Mapping[str, Any]) -> str:
@@ -214,7 +305,7 @@ def _render_attempt(attempt: Mapping[str, Any]) -> str:
             <span class="badge">{esc(terminated)}</span>{broken_badge}
           </div>
         </header>
-        <div class="stream">{_render_stream(attempt, tint=not fence_broken)}</div>
+        <div class="stream">{_render_stream(attempt, tint=not fence_broken)}</div>{_render_projection(attempt)}
         <dl class="stats">
           <div><dt>Parsed answer</dt><dd>{esc(attempt['parsed_answer'])}</dd></div>
           <div><dt>Grader</dt><dd>{esc(attempt['answer_style'])}</dd></div>
@@ -231,6 +322,22 @@ _LEGEND = """
       <span class="legend-item"><span class="txt prefix">teacher-forced prefix</span></span>
       <span class="legend-item"><span class="nl">&#9166;</span> emitted line break</span>
     </div>"""
+
+
+def _legend(latent: bool = False, credit: bool = False) -> str:
+    """The token-stream legend; ``latent`` adds the latent-thought square."""
+    item = (
+        '\n      <span class="legend-item"><span class="tok-latent-thought"></span>'
+        " one latent thought: a vector fed back undecoded, not text</span>"
+        if latent
+        else ""
+    )
+    if credit:
+        item += ('<span class="critic-key">Underlines: critic Q, red=0 → green=1. '
+                 'Color saturates outside [0,1]; raw Q, state baseline c and signed Q−c '
+                 'are in each token’s tooltip and accessible label. Q is an unconstrained prediction, '
+                 'not a probability or causal attribution.</span>')
+    return _LEGEND.replace("\n    </div>", item + "\n    </div>")
 
 
 def render_benchmark_report(payload: Mapping[str, Any]) -> str:
@@ -251,6 +358,7 @@ def render_benchmark_report(payload: Mapping[str, Any]) -> str:
         by_problem.setdefault(int(attempt["problem_index"]), []).append(attempt)
 
     any_segments = any(attempt.get("emitted_segments") for attempt in attempts)
+    any_latent = any(_latent_projection(attempt) for attempt in attempts)
     sections = []
     for problem_index in range(problem_count):
         problem_attempts = sorted(
@@ -341,12 +449,12 @@ def render_benchmark_report(payload: Mapping[str, Any]) -> str:
   <section class="summary" aria-label="Benchmark summary">
     <div><span>All-rollout accuracy</span><strong>{_percent(metrics['accuracy'])}</strong></div>
     <div><span>Policy accuracy</span><strong>{_percent(metrics['policy_accuracy'])}</strong></div>
-    <div><span>Prompts solved at least once</span><strong>{_percent(metrics.get('prompt_any_correct_fraction', 0.0))}</strong></div>
-    <div><span>Mixed-reward prompt groups</span><strong>{_percent(metrics.get('prompt_mixed_reward_fraction', 0.0))}</strong></div>
-    <div><span>Mean within-group reward std</span><strong>{float(metrics.get('within_group_reward_std', 0.0)):.4f}</strong></div>
-    <div><span>Best constant-answer baseline</span><strong>{_percent(metrics.get('dataset_modal_answer_accuracy', 0.0))}</strong></div>
+    <div><span>Prompts solved at least once</span><strong>{_optional_metric(metrics, 'prompt_any_correct_fraction')}</strong></div>
+    <div><span>Mixed-reward prompt groups</span><strong>{_optional_metric(metrics, 'prompt_mixed_reward_fraction')}</strong></div>
+    <div><span>Mean within-group reward std</span><strong>{_optional_metric(metrics, 'within_group_reward_std', percent=False)}</strong></div>
+    <div><span>Best constant-answer baseline</span><strong>{_optional_metric(metrics, 'dataset_modal_answer_accuracy')}</strong></div>
   </section>
-  {_LEGEND if any_segments else ''}
+  {_legend(any_latent, any(a.get("critic_prediction_schema") for a in attempts)) if any_segments else ''}
   {''.join(sections)}
   <footer>Correctness requires explicit BOS/EOS termination · full-dataset modal answer: {html.escape(str(metrics.get('dataset_modal_answer', 'unavailable')))} · reward schema: {html.escape(str(payload.get('reward_schema', 'unspecified')))} · sampling: {html.escape(str(metrics.get('sampling_schema', 'legacy')))} · finished-row compaction: {html.escape(str(metrics.get('finished_compaction', 'legacy')))}</footer>
 </main>
@@ -362,8 +470,14 @@ def write_benchmark_report(
     attempts: Sequence[Mapping[str, Any]],
     reward_schema: str = "unspecified",
     schema: str | None = None,
+    problem_count: int = CAPTURE_PROBLEMS,
+    samples_per_problem: int = CAPTURE_SAMPLES_PER_PROBLEM,
 ) -> dict[str, Path]:
     """Atomically persist JSON history/latest and the latest HTML report.
+
+    ``attempts`` must be the complete leading ``problem_count`` by
+    ``samples_per_problem`` grid; the periodic benchmark keeps the 4x4
+    default, standalone inspection may capture more.
 
     ``schema`` defaults to the current answers schema; a rewrite of an
     older stored payload (the resume purge path) passes the source's own
@@ -374,13 +488,16 @@ def write_benchmark_report(
         (dict(attempt) for attempt in attempts),
         key=lambda item: (int(item["problem_index"]), int(item["sample_index"])),
     )
-    _validate_attempts(ordered)
+    _validate_attempts(
+        ordered, problem_count=problem_count,
+        samples_per_problem=samples_per_problem,
+    )
     payload = {
         "schema": schema or BENCHMARK_ANSWER_SCHEMA,
         "step": int(step),
         "reward_schema": reward_schema,
-        "problem_count": CAPTURE_PROBLEMS,
-        "samples_per_problem": CAPTURE_SAMPLES_PER_PROBLEM,
+        "problem_count": int(problem_count),
+        "samples_per_problem": int(samples_per_problem),
         "metrics": dict(metrics),
         "attempts": ordered,
     }

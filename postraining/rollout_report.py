@@ -30,10 +30,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from postraining.benchmark_report import (
-    _LEGEND,
     STREAM_CSS,
     _atomic_write_text,
     _fence_pairs_broken,
+    _latent_projection,
+    _legend,
+    _render_projection,
     _render_stream,
 )
 from postraining.core import emitted_display_segments
@@ -477,7 +479,7 @@ def _render_sample(sample: Mapping[str, Any]) -> str:
           <header><h3>{label.capitalize()}</h3><div class="badges">{''.join(badges)}</div></header>
           <dl class="answers"><div><dt>Expected answer</dt><dd><code>{_esc(sample['ground_truth'])}</code></dd></div>{parsed_answer}</dl>
           <details class="prompt" open><summary>Prompt</summary><pre>{_esc(sample['prompt'])}</pre></details>
-          <div class="response"><h4>Model response</h4><div class="stream">{_render_stream(sample, tint=not fence_broken)}</div></div>
+          <div class="response"><h4>Model response</h4><div class="stream">{_render_stream(sample, tint=not fence_broken)}</div>{_render_projection(sample)}</div>
           <dl class="stats">{''.join(stats)}</dl>{note}
         </article>"""
 
@@ -537,6 +539,11 @@ def render_rollout_report(
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     any_segments = any(
         sample.get("emitted_segments")
+        for capture in captures
+        for sample in capture["samples"]
+    )
+    any_latent = any(
+        _latent_projection(sample)
         for capture in captures
         for sample in capture["samples"]
     )
@@ -611,7 +618,7 @@ def render_rollout_report(
   <nav aria-label="Captured steps">{nav}</nav>
   <details class="guide"><summary>How samples are selected and graded</summary>
     <p class="note">Each sample is selected uniformly by a hash of (step, prompt, row), so reruns choose the same one. Correct means exact verifier reward 1; bounded numeric proximity counts as incorrect. The parsed answer is the verifier's prediction for the graded field.</p>
-    {_LEGEND if any_segments else ''}
+    {_legend(any_latent, any(s.get("critic_prediction_schema") for c in captures for s in c.get("samples", []))) if any_segments else ''}
   </details>
   {sections}
   <footer>Static snapshot of {_esc(run)}. Refresh with <code>python -m postraining.rollout_report --run {_esc(run)}</code>.</footer>
