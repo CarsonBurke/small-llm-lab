@@ -61,6 +61,9 @@ def _sign(x) -> int:
     return (v > 0) - (v < 0) + 1
 
 
+EXPONENT_OFFSET = 16  # rounding exponents (10^-places .. 10^4) as non-negative class ids
+
+
 def targets(p: MV.Problem) -> dict[str, int | None]:
     """The probed variables of a problem, as class ids (None: undefined here)."""
     v = p.variables
@@ -68,7 +71,7 @@ def targets(p: MV.Problem) -> dict[str, int | None]:
     if m == "numbers__place_value":
         return {"place": v["place"], "length": v["length"], "left_index": v["left_index"], "digit": v["digit"]}
     if m == "numbers__round_number":
-        return {"exponent": v["exponent"], "round_up": int(v["round_up"]), "deciding_digit": v["deciding_digit"],
+        return {"exponent": v["exponent"] + EXPONENT_OFFSET, "round_up": int(v["round_up"]), "deciding_digit": v["deciding_digit"],
                 "sign": v["sign"] + 1}
     if m == "numbers__div_remainder":
         return {"remainder_mod10": v["remainder"] % 10, "quotient_mod10": v["quotient"] % 10,

@@ -19,6 +19,13 @@ def test_targets_are_class_ids():
     assert MP.targets(r)["solution_mod10"] == -1  # 3/2 is not an integer: dropped
 
 
+def test_round_exponents_are_classes():
+    # A negative class id means "undefined, dropped": decimal places must not be.
+    for q in ("Round 3.14159 to two decimal places.", "Round 1234 to the nearest 100.", "Round -0.5 to 1 dp."):
+        t = MP.targets(MV.parse("numbers__round_number", q))
+        assert all(v >= 0 for v in t.values())
+
+
 def test_splits_are_deterministic_and_grouped():
     qs = [f"What is the {p} digit of {n}?" for p in ("units", "tens", "hundreds") for n in (123, 4567, 89012, 345678)]
     ps = [MV.parse("numbers__place_value", q) for q in qs]
