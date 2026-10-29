@@ -217,11 +217,16 @@ class BackboneQ(nn.Module):
 
     def forward(self, ro, eps: Tensor) -> tuple[Tensor, Tensor]:
         """(c, Q), both (B, K + A), on ``ro``'s actions with standardized noise eps (B, K + A, k)."""
+        c, _, q = self.values(ro, eps)
+        return c, q
+
+    def values(self, ro, eps: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """(c, u, Q): c and Q (B, K + A), u (B, K + A, k), Q = c + u . eps."""
         h = self.states(ro)
         with torch.autocast(device_type=h.device.type, enabled=False):
             out = self.head(h.float())
-            c = out[..., 0]
-            return c, c + (out[..., 1:] * eps.detach().float()).sum(-1)
+            c, u = out[..., 0], out[..., 1:]
+            return c, u, c + (u * eps.detach().float()).sum(-1)
 
     def contract(self) -> dict:
         return {"schema": BACKBONE_Q_SCHEMA, "modules": list(BACKBONE_MODULES), "state_dim": self.head.in_features,

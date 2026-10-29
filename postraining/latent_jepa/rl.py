@@ -185,6 +185,7 @@ from postraining.benchmark_report import _atomic_write_text, render_benchmark_re
 from postraining.rollout_report import LABELS, _pick_key, purge_rollout_samples_from, write_rollout_samples
 
 from . import policy as P
+from .action_derivatives import REPLAY_TOLERANCE, action_derivatives, check_replay
 from .critic import CODECS, Critic, critic_loss, sequence
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
@@ -192,6 +193,7 @@ from .maxrl import maxrl_coefficients
 from .marginal import expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
+from .q_target import TARGETS as Q_TARGETS, q_loss
 from .report_credit import action_credit_rows, attach_action_credit
 from .runs import Run, load_parent, rng_state, set_rng_state, sha256_file
 from .sft_onepass import make_plan
@@ -236,6 +238,8 @@ MATRIX_MOMENTUM_SCHEMA = "linear_warmup_per_iteration/v1"
 # --q-warmup-seconds: critic-only updates on fresh pools of the frozen initial policy before the first actor
 # step, drawn from the same one-pass cursor the joint iterations continue (``main``).
 Q_WARMUP_SCHEMA = "critic_only_wallclock_same_one_pass_cursor/v1"
+# --q-gate: the transition's pre-registered learnability gate on the stein critic (``transition_gate``).
+Q_GATE_SCHEMA = "stein_transition_gate/v1"
 WARMUP_SAVE_EVERY = 100  # warmup updates between latest.pt saves (a resumed warmup keeps its clock)
 # --baseline q's (alpha, beta): least squares on the batch's other groups (``q_weights``).
 Q_WEIGHTS = "leave_one_group_out_least_squares/v1"
@@ -300,11 +304,23 @@ def parse_args(argv=None):
                          "(control_variate, the default recipe's), or Q(s_t, a_t) replaces the row's return G in "
                          "the coefficient, w (Q - m) with MaxRL's weight and level (action_value: biased by the "
                          "critic's error, the controlled actor-critic variant)")
+    ap.add_argument("--q-target", choices=Q_TARGETS, default="return",
+                    help="--baseline q: the critic's regression, (Q - G)^2 (return) or (G - c)^2 + |u - d|^2 with "
+                         "d = dG/d eps the exact action derivative (stein: the same expected critic step, u's "
+                         "gradient estimated by the derivative instead of G's projection on eps; ``q_target``)")
     ap.add_argument("--q-warmup-seconds", type=float, default=0.0,
                     help="--baseline q: train the critic alone for this much wall-clock time before the first actor "
                          "step, on fresh pools of the frozen initial policy from the same one-pass cursor (the "
                          "joint iterations continue after its prompts); its optimizer state carries into the joint "
                          "phase, and the actor's optimizers start fresh there (0: no warmup)")
+    ap.add_argument("--q-gate", action=argparse.BooleanOptionalAction, default=False,
+                    help="--q-target stein with a warmup: at the transition, start the joint phase only if over the "
+                         "last --q-gate-window warmup updates the held-out stein gain 2 u . d - |u|^2 exceeds 0 by "
+                         "--q-gate-z standard errors and the first thought's aggregate cos(u, u*) exceeds "
+                         "--q-gate-cos (``transition_gate``); else the run stops there and does not resume")
+    ap.add_argument("--q-gate-window", type=int, default=1000)
+    ap.add_argument("--q-gate-z", type=float, default=2.0)
+    ap.add_argument("--q-gate-cos", type=float, default=0.1)
     ap.add_argument("--train-encoder", action=argparse.BooleanOptionalAction,
                     help="latent arm: also train the encoder, through the forced latents the policy reads "
                          "(default: on for the latent arm's score estimator)")
@@ -424,6 +440,10 @@ def parse_args(argv=None):
                  "credited (the hindsight critic and the gold support read the answer channel only)")
     if args.q_credit != "control_variate" and args.baseline != "q":
         ap.error("--q-credit qualifies --baseline q")
+    if args.q_target == "stein" and (args.baseline != "q" or args.arm != "latent" or args.reward != "marginal"):
+        ap.error("--q-target stein differentiates the latent arm's marginal return E[R | z] (--baseline q)")
+    if args.q_gate and (args.q_target != "stein" or not args.q_warmup_seconds or args.q_gate_window < 2):
+        ap.error("--q-gate reads the stein critic's warmup (--q-target stein, --q-warmup-seconds > 0, window >= 2)")
     if not 0 <= args.q_warmup_seconds < math.inf or args.q_warmup_seconds and args.baseline != "q":
         ap.error("--q-warmup-seconds is a finite nonnegative duration and qualifies --baseline q")
     if args.baseline in ("value", "q") and args.mask_score:
@@ -702,15 +722,68 @@ def q_fit_tags(rewards: torch.Tensor, level: torch.Tensor, c: torch.Tensor, q: t
     return tags
 
 
-def q_step(critic, opt, matrix_opt, c: torch.Tensor, q: torch.Tensor, rewards: torch.Tensor,
-           m: torch.Tensor, tags: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def transition_gate(stats: list[list[float]], window: int, z: float, cos_min: float) -> dict:
+    """The stein critic's learnability verdict at the warmup's transition,
+    from its last ``window`` updates' pre-step ``stein_tags`` (gain, first u .
+    u*, first |u|^2, first |u*|^2), each update's batch fresh: the mean gain
+    (unbiased for the action term's MSE reduction over c) must exceed 0 by
+    ``z`` standard errors over updates, and the aggregate first-thought cos
+    sum u . u* / sqrt(sum |u|^2 sum |u*|^2) must exceed ``cos_min``."""
+    if len(stats) < window:
+        return {"passed": False, "reason": f"{len(stats)} updates < window {window}", "updates": len(stats)}
+    x = np.asarray(stats[-window:], dtype=np.float64)
+    gain, se = float(x[:, 0].mean()), float(x[:, 0].std(ddof=1) / math.sqrt(window))
+    dot, usq, star = x[:, 1].mean(), x[:, 2].mean(), x[:, 3].mean()
+    cos = float(dot / math.sqrt(usq * star)) if usq > 0 and star > 0 else math.nan
+    out = {"window": window, "gain": gain, "gain_se": se, "gain_z": gain / se if se > 0 else math.nan,
+           "first_cos": cos, "first_u_dot_ustar": float(dot), "first_u_sq": float(usq),
+           "first_ustar_sq": float(star), "z_min": z, "cos_min": cos_min}
+    failed = [name for name, ok in (("gain", gain > z * se), ("cos", cos > cos_min)) if not ok]
+    return out | {"passed": not failed, "reason": ", ".join(failed) or "passed"}
+
+
+def stein_tags(u: torch.Tensor, d: torch.Tensor, m: torch.Tensor, group: int, think: int) -> dict:
+    """The critic's action term against the exact derivatives d (B, W, k) of a
+    batch it has not trained on: E[u . d] = E[u . u*] (Stein), so ``gain``
+    = 2 u . d - |u|^2 is unbiased for the action term's expected MSE
+    reduction over c, and ``cos_lower`` = E[u . d] / sqrt(E|u|^2 E|d|^2)
+    bounds cos(u, u*) from below; at the first thought, which a group's rows
+    share, the unbiased |u*|^2 (off-diagonal pairs of the group's d_0) and
+    u . u*, whose ratio over a run is cos(u, u*) itself."""
+    u, d = u.double(), d.double()
+    tags = {}
+    regions = [("", m)] + ([("_think", m & (torch.arange(m.shape[1], device=m.device) < think)),
+                            ("_answer", m & (torch.arange(m.shape[1], device=m.device) >= think))] if think else [])
+    for name, mask in regions:
+        if not mask.any():
+            continue
+        uu, dd = u[mask], d[mask]
+        usq, dsq, ud = (float(x) for x in (uu.square().sum(-1).mean(), dd.square().sum(-1).mean(),
+                                           (uu * dd).sum(-1).mean()))
+        tags |= {f"stein/u_sq{name}": usq, f"stein/d_sq{name}": dsq, f"stein/u_dot_d{name}": ud,
+                 f"stein/gain{name}": 2 * ud - usq,
+                 f"stein/cos_lower{name}": ud / math.sqrt(usq * dsq) if usq > 0 and dsq > 0 else math.nan}
+    d0, u0 = d[:, 0].view(-1, group, d.shape[-1]), u[:, 0].view(-1, group, u.shape[-1])[:, 0]
+    total = d0.sum(1)
+    star = (total.square().sum(-1) - d0.square().sum((1, 2))) / (group * (group - 1))
+    tags["stein/first_ustar_sq"] = float(star.mean())
+    tags["stein/first_u_dot_ustar"] = float((u0 * total / group).sum(-1).mean())
+    tags["stein/first_u_sq"] = float(u0.square().sum(-1).mean())
+    return tags
+
+
+def q_step(critic, opt, matrix_opt, c: torch.Tensor, u: torch.Tensor, eps: torch.Tensor, rewards: torch.Tensor,
+           m: torch.Tensor, tags: dict, target: str = "return", d: torch.Tensor | None = None
+           ) -> tuple[torch.Tensor, torch.Tensor]:
     """One step of the Q critic on the batch whose values (c, Q) its own
     forward just computed, regressing Q on each row's return at every valid
     action (MSE, lambda = 1, as the drill's critic); returns those values
     detached, the ones the baseline serves. Its parameters are its own, so
     no actor parameter receives this gradient. The matrix optimizer's
-    momentum is the caller's (``set_matrix_momentum``)."""
-    loss = masked_mean((q - rewards[:, None].detach()).square(), m)
+    momentum is the caller's (``set_matrix_momentum``). ``target``:
+    ``q_target``'s, the stein target reading the action derivatives d."""
+    q = c + (u * eps.detach().float()).sum(-1)
+    loss = q_loss(target, c, u, eps.detach().float(), rewards, m, d)
     for o in (opt, matrix_opt):
         if o is not None:
             o.zero_grad(set_to_none=True)
@@ -1556,12 +1629,20 @@ def main(argv=None):
             "target": "E[R | z]" if args.reward == "marginal" else "R", "credit": Q_CREDIT[args.q_credit]}
         if args.q_credit == "control_variate":
             contract["value"]["weights"] = Q_WEIGHTS
+        if args.q_target == "stein":
+            contract["value"]["regression"] = {
+                "target": "stein", "loss": "(G - c)^2 + |u - d|^2 per valid action",
+                "d": "dG/d eps_t of the behavior rollout, the causal adjoint through every later mu and sigma",
+                "replay_tolerance": REPLAY_TOLERANCE}
         if args.q_warmup_seconds:
             contract["value"]["warmup"] = {
                 "schema": Q_WARMUP_SCHEMA, "seconds": args.q_warmup_seconds, "trained": ["critic backbone", "critic head"],
                 "frozen": ["actor", "thought_std", "decoder", "actor optimizers"],
                 "cursor": "warmup pool u is plan batch u; joint iteration i is plan batch (warmup updates) + i",
                 "critic_matrix_momentum_axis": "critic updates", "save_every": WARMUP_SAVE_EVERY}
+            if args.q_gate:
+                contract["value"]["warmup"]["gate"] = {"schema": Q_GATE_SCHEMA, "window": args.q_gate_window,
+                                                       "z": args.q_gate_z, "cos": args.q_gate_cos}
     run = Run(args.run_dir, contract, args.tensorboard)
     params, extra_groups = policy_parameters(args.arm, actor, decoder, args.train_encoder, args.train_decoder)
     # Each trained group's relative displacement from the parent, ||theta - theta_0|| / ||theta_0||.
@@ -1732,6 +1813,20 @@ def main(argv=None):
             ro.rewards, success = expected.float(), expected
         return prompts, ro, lattice, shown, success, marginal_tags
 
+    def derivatives(ro, lattice, u, valid, batch: int, tags: dict):
+        """--q-target stein: the behavior rollout's exact action derivatives
+        d = dG/d eps (fail-closed on its replay check), and the critic's
+        served u against them before its step (``stein_tags``); else None."""
+        if args.q_target != "stein":
+            return None
+        start = time.perf_counter()
+        d, check = action_derivatives(actor, std_head, decoder if behavior is None else behavior, ro, lattice)
+        check_replay(check, f"plan batch {batch}")
+        tags |= {f"stein/{k}": v for k, v in check.items()} | stein_tags(u.detach(), d, valid, args.group, ro.think)
+        torch.cuda.synchronize()
+        tags["perf/stein_seconds"] = time.perf_counter() - start
+        return d
+
     # -- critic-only warmup: the frozen initial policy's fresh pools ------------
     # The actor, std head and decoder take no step and their optimizers stay
     # untouched (the joint phase's first actor step is a fresh optimizer's);
@@ -1755,16 +1850,21 @@ def main(argv=None):
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
         _, _, eps, action_valid = ro.actions()
         with torch.autocast("cuda", torch.bfloat16):
-            c, q = value_head(ro, eps)
+            c, u, _ = value_head.values(ro, eps)
+        d = derivatives(ro, lattice, u, action_valid, batch, tags)
         if value_matrix_opt is not None:
             tags["optim/q_matrix_momentum"] = set_matrix_momentum(value_matrix_opt, batch, args)
-        c, q = q_step(value_head, value_opt, value_matrix_opt, c, q, ro.rewards, action_valid, tags)
+        c, q = q_step(value_head, value_opt, value_matrix_opt, c, u, eps, ro.rewards, action_valid, tags,
+                      args.q_target, d)
         level = maxrl_coefficients(success, args.group).level if args.objective == "maxrl" \
             else leave_one_out_mean(ro.rewards, args.group)
         tags |= q_fit_tags(ro.rewards, level, c, q, action_valid, args.group, ro.think)
         moved = torch._foreach_sub([p.detach() for p in value_head.backbone.parameters()], critic_initial)
         tags["q/backbone_displacement"] = float(
             torch.linalg.vector_norm(torch.stack(torch._foreach_norm(moved))) / critic_initial_norm.sqrt())
+        if args.q_gate:
+            warm.setdefault("gate_stats", []).append(
+                [tags[f"stein/{k}"] for k in ("gain", "first_u_dot_ustar", "first_u_sq", "first_ustar_sq")])
         torch.cuda.synchronize()
         warm["updates"] += 1
         warm["seconds"] += time.perf_counter() - start
@@ -1784,16 +1884,23 @@ def main(argv=None):
         warm |= {"done": True, "batches": warm["updates"], "prompts": len(consumed),
                  "unique_prompts": len(consumed), "joint_first_plan_position": len(consumed)}
         warm["plan_limited"] = warm["seconds"] < warm["budget"]
+        if args.q_gate:
+            warm["gate"] = transition_gate(warm["gate_stats"], args.q_gate_window, args.q_gate_z, args.q_gate_cos)
         # The metadata before latest.pt: a resume from a finished warmup finds it written.
         digest = run.save(latest_state(), "transition.pt")
         _atomic_write_text(run.dir / "q_warmup.json", json.dumps(
-            warm | {"schema": Q_WARMUP_SCHEMA, "transition_sha256": digest, "actor_optimizer_steps": 0,
+            {k: v for k, v in warm.items() if k != "gate_stats"} | {"schema": Q_WARMUP_SCHEMA, "transition_sha256": digest, "actor_optimizer_steps": 0,
                     "critic_head_adam_steps": int(next(iter(value_opt.state.values()))["step"])
                     if value_opt.state else 0}, indent=2, sort_keys=True) + "\n")
         run.save(latest_state(), "latest.pt")
         warm_writer.close()
         print(f"q warmup done: {warm['updates']} critic updates on {warm['prompts']} unique prompts in "
               f"{warm['seconds']:.1f} s; transition.pt sha256 {digest}", flush=True)
+    # The pre-registered gate: a failed transition never starts (or, resumed, continues) the joint phase.
+    if warm.get("gate") is not None:
+        print("q transition gate: " + json.dumps(warm["gate"]), flush=True)
+        if not warm["gate"]["passed"]:
+            raise SystemExit(f"{run.dir}: the transition gate failed ({warm['gate']['reason']}); no joint phase")
     # The joint phase continues the plan after the warmup's batches.
     offset = warm["updates"]
     iters = args.iters if explicit_iters else passes - offset
@@ -1900,11 +2007,13 @@ def main(argv=None):
                 # The standardized noise each action was drawn with: E_pi Q = c exactly.
                 eps = ro.actions()[2]
                 with torch.autocast("cuda", torch.bfloat16):
-                    c, q = value_head(ro, eps)
+                    c, u, _ = value_head.values(ro, eps)
+                d = derivatives(ro, lattice, u, action_valid, batch, tags)
                 if value_matrix_opt is not None:
                     # The critic's own update count: the warmup's updates, then one per iteration.
                     set_matrix_momentum(value_matrix_opt, batch, args)
-                c, q = q_step(value_head, value_opt, value_matrix_opt, c, q, ro.rewards, action_valid, tags)
+                c, q = q_step(value_head, value_opt, value_matrix_opt, c, u, eps, ro.rewards, action_valid, tags,
+                              args.q_target, d)
                 m = action_valid & region
                 # The group baseline the critic's terms adjust, and MaxRL's weight outside it.
                 level = leave_one_out_mean(ro.rewards, args.group) if maxrl is None else maxrl.level

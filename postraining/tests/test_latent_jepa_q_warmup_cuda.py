@@ -198,3 +198,55 @@ def test_warmup_stops_where_the_plan_must_leave_the_joint_iterations(parent, tmp
     meta = json.loads((tmp_path / "run" / "q_warmup.json").read_text())
     assert meta["updates"] == 3 and meta["plan_limited"] and meta["seconds"] < 1000
     assert torch.load(tmp_path / "run" / "final.pt", map_location="cpu", weights_only=False)["iter"] == 2
+
+
+def test_stein_target_regresses_u_on_the_exact_derivatives(parent, tmp_path, clock):
+    """--q-target stein through the warmup and the joint phase: the contract
+    records the regression, every critic step reads derivatives whose replay
+    reproduces its rollout, the policy stays frozen through the warmup, and
+    the critic's alignment with d is logged before each of its steps."""
+    path, initial = parent
+    out = tmp_path / "run"
+    run(path, out, "--q-target", "stein")
+    contract = json.loads((out / "manifest.json").read_text())["contract"]
+    assert contract["value"]["regression"]["target"] == "stein"
+    assert contract["value"]["regression"]["replay_tolerance"] == R.REPLAY_TOLERANCE
+    transition = torch.load(out / "transition.pt", map_location="cpu", weights_only=False)
+    for name, value in transition["actor"].items():
+        assert torch.equal(value, initial[name].cpu()), name
+    metrics = rows(out)
+    critic_rows = [r for r in metrics if r["kind"] in ("q_warmup", "train")]
+    assert {r["kind"] for r in critic_rows} == {"q_warmup", "train"}
+    for r in critic_rows:
+        assert all(r[f"stein/{k}"] <= tol for k, tol in R.REPLAY_TOLERANCE.items()), r
+        assert r["stein/d_sq"] > 0 and "stein/gain_think" in r and "stein/first_ustar_sq" in r
+        assert r["perf/stein_seconds"] > 0
+    # A fresh zero head: u = 0 at the first step, so its gain and alignment are 0 there.
+    first = critic_rows[0]
+    assert first["stein/u_sq"] == 0 and first["stein/gain"] == 0
+    assert any(r["stein/u_sq"] > 0 for r in critic_rows[1:])
+
+
+def test_failed_transition_gate_stops_before_the_joint_phase_and_on_resume(parent, tmp_path, clock):
+    path, _ = parent
+    out = tmp_path / "run"
+    flags = ("--q-target", "stein", "--q-gate", "--q-gate-window", "2", "--q-gate-cos", "2")  # cos > 2: impossible
+    with pytest.raises(SystemExit, match="transition gate failed"):
+        run(path, out, *flags)
+    meta = json.loads((out / "q_warmup.json").read_text())
+    assert meta["gate"]["passed"] is False and "cos" in meta["gate"]["reason"].split(", ") and "gate_stats" not in meta
+    contract = json.loads((out / "manifest.json").read_text())["contract"]
+    assert contract["value"]["warmup"]["gate"] == {"schema": R.Q_GATE_SCHEMA, "window": 2, "z": 2.0, "cos": 2.0}
+    assert not [r for r in rows(out) if r["kind"] == "train"] and not (out / "final.pt").exists()
+    with pytest.raises(SystemExit, match="transition gate failed"):
+        run(path, out, *flags)  # the resume refuses too
+    assert not [r for r in rows(out) if r["kind"] == "train"]
+
+
+def test_passed_transition_gate_runs_the_joint_phase(parent, tmp_path, clock):
+    path, _ = parent
+    out = tmp_path / "run"
+    run(path, out, "--q-target", "stein", "--q-gate", "--q-gate-window", "2", "--q-gate-z", "-1e9",
+        "--q-gate-cos", "-2")
+    assert json.loads((out / "q_warmup.json").read_text())["gate"]["passed"] is True
+    assert len([r for r in rows(out) if r["kind"] == "train"]) == ITERS

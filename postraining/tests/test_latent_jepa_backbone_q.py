@@ -176,9 +176,10 @@ def test_q_step_serves_the_values_it_was_fitted_on_then_moves_only_the_critic(en
     actor_before = {n: p.clone() for n, p in actor.named_parameters()}
     tags = {}
     for step in range(3):
-        c, q = critic(ro, eps)
+        c, u, q = critic.values(ro, eps)
+        assert torch.equal((c, q)[1], critic(ro, eps)[1])
         served = c.detach().clone(), q.detach().clone()
-        c2, q2 = q_step(critic, opt, matrix, c, q, ro.rewards, valid, tags)
+        c2, q2 = q_step(critic, opt, matrix, c, u, eps, ro.rewards, valid, tags)
         assert not c2.requires_grad and torch.equal(c2, served[0]) and torch.equal(q2, served[1])
         # A zero head passes no gradient to the backbone at the first step; the head's step lets it through.
         assert (tags["grad/q_backbone"] == 0.0) == (step == 0) and tags["grad/q_head"] > 0
@@ -227,8 +228,8 @@ def test_q_step_with_normuon_moves_every_critic_matrix(envs):
     tags = {}
     for it in range(2):
         set_matrix_momentum(matrix, it, args)
-        c, q = critic(ro, eps)
-        q_step(critic, opt, matrix, c, q, ro.rewards, valid, tags)
+        c, u, _ = critic.values(ro, eps)
+        q_step(critic, opt, matrix, c, u, eps, ro.rewards, valid, tags)
         assert all(p.grad is None for p in critic.parameters())  # freed once stepped
     assert matrix.param_groups[0]["momentum"] == pytest.approx(0.85 + 0.1 / 300)
     assert all(not torch.equal(p, p0) for p, p0 in zip(matrix.param_groups[0]["params"], start))
@@ -272,3 +273,28 @@ def test_report_credit_reads_the_backbone_critic_on_every_action(envs):
         cols = valid[i].nonzero()[:, 0].tolist()
         assert [a["q"] for a in row] == pytest.approx(q[i, cols].tolist())
         assert [a["baseline"] for a in row] == pytest.approx(c[i, cols].tolist())
+
+
+def test_q_step_stein_target_fits_u_to_the_derivatives(envs):
+    """--q-target stein: u's step reads d alone, not G's projection on eps;
+    with d = 0 and c already at G the loss is |u|^2, so u shrinks."""
+    _, env = envs
+    model, actor, std, ro = setup(env)
+    critic = P.BackboneQ(model)
+    opt, matrix = actor_optimizers(critic, list(critic.backbone.parameters()), list(critic.head.parameters()),
+                                   optimizer="adamw", actor_lr=1e-3, std_lr=1e-2, fused=False)
+    eps = standardized(actor, std, ro)
+    ro.rewards = torch.rand(len(ro.valid), generator=gen(4))
+    valid = ro.actions()[3]
+    k = eps.shape[-1]
+    target = torch.randn(len(ro.valid), valid.shape[1], k, generator=gen(5)) * valid[..., None]
+    tags = {}
+    with pytest.raises(ValueError, match="derivatives"):
+        c, u, _ = critic.values(ro, eps)
+        q_step(critic, opt, matrix, c, u, eps, ro.rewards, valid, tags, "stein")
+    errors = []
+    for _ in range(4):
+        c, u, _ = critic.values(ro, eps)
+        errors.append(float(masked_mean((u.detach() - target).square().sum(-1), valid)))
+        q_step(critic, opt, matrix, c, u, eps, ro.rewards, valid, tags, "stein", target)
+    assert errors[-1] < errors[0]
