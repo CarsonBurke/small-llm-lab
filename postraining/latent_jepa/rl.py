@@ -2099,8 +2099,12 @@ def main(argv=None):
         update_start = time.perf_counter()
         epochs, retries, undone = 0, 0, 0
         stop = args.kl_stop * args.target_kl if args.kl_control else None
-        with torch.no_grad():
-            after = terms_fn()  # the policy as it is (KL 0)
+        after = None
+        if args.kl_control or args.actor_epochs < 1:
+            # The policy as it is (KL 0), read only when no accepted epoch replaces it: without
+            # the KL control every epoch's trial is accepted, so the last one's is the reading.
+            with torch.no_grad():
+                after = terms_fn()
         while epochs < args.actor_epochs:
             snapshot = Snapshot(trainable, actor_opt) if args.kl_control else None
             terms = terms_fn()
