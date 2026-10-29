@@ -1218,25 +1218,57 @@ def baseline_agreement(objective: torch.Tensor, params, control: torch.Tensor) -
             "debug/norm_ratio_score_group": float(mine.norm() / theirs.norm())}
 
 
+SNR_CHUNK = 1 << 24
+
+
+def _numel_chunks(tensors: list, limit: int) -> list[list[int]]:
+    """Consecutive index runs of ``tensors`` holding at most ``limit``
+    elements each (a larger tensor alone)."""
+    chunks, size = [[]], 0
+    for i, t in enumerate(tensors):
+        if chunks[-1] and size + t.numel() > limit:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(i)
+        size += t.numel()
+    return chunks
+
+
 def adam_snrs(opt, groups: dict[str, list]) -> dict:
     """Each named parameter list's mean |m_hat| / sqrt(v_hat), deferred
     (``telemetry.resolve``); the bias corrections need the step counts on
-    the host, read for every group in one copy."""
+    the host, read for every parameter in one copy. Each stepped parameter's
+    sum of ratios runs once, over every group's parameters together, as
+    multi-tensor (``_foreach``) ops and one float64 norm; each group's mean
+    is then one product with its (G, P) membership weights 1 / numel."""
     b1, b2 = opt.param_groups[0]["betas"]
-    stated = {name: [(p, opt.state[p]) for p in params if opt.state.get(p) and "exp_avg" in opt.state[p]]
+    stated = {name: [p for p in params if opt.state.get(p) and "exp_avg" in opt.state[p]]
               for name, params in groups.items()}
-    steps = iter(read([torch.as_tensor(st["step"]) for pairs in stated.values() for _, st in pairs]))
-    out = {}
-    for name, pairs in stated.items():
-        parts = []
-        for _, st in pairs:
-            step = next(steps)
-            m = st["exp_avg"] / (1 - b1 ** step)
-            v = st["exp_avg_sq"] / (1 - b2 ** step)
-            parts.append((m.abs() / (v.sqrt() + 1e-12)).sum())
-        den = sum(p.numel() for p, _ in pairs)
-        out[name] = HostReduce(tuple(parts), lambda sums, den=den: sum(sums) / max(den, 1))
-    return out
+    unique = list({id(p): p for params in stated.values() for p in params}.values())
+    if not unique:
+        return {name: 0.0 for name in groups}
+    states = [opt.state[p] for p in unique]
+    steps = read([torch.as_tensor(st["step"]) for st in states])
+    norms = []
+    # Chunks of at most SNR_CHUNK elements bound the m_hat and v_hat temporaries (a few launches per chunk).
+    for chunk in _numel_chunks([st["exp_avg"] for st in states], SNR_CHUNK):
+        m = torch._foreach_div([states[i]["exp_avg"] for i in chunk], [1 - b1 ** steps[i] for i in chunk])
+        v = torch._foreach_div([states[i]["exp_avg_sq"] for i in chunk], [1 - b2 ** steps[i] for i in chunk])
+        torch._foreach_sqrt_(v)
+        torch._foreach_add_(v, 1e-12)
+        torch._foreach_abs_(m)
+        torch._foreach_div_(m, v)
+        norms += torch._foreach_norm(m, 1, dtype=torch.float64)  # each parameter's sum of |m| / (sqrt v + eps)
+        del m, v
+    sums = torch.stack(norms)
+    at = {id(p): i for i, p in enumerate(unique)}
+    weights = np.zeros((len(groups), len(unique)))
+    for g, params in enumerate(stated.values()):
+        den = max(sum(p.numel() for p in params), 1)
+        for p in params:  # a parameter listed twice counts twice, as its sum and numel do
+            weights[g, at[id(p)]] += 1.0 / den
+    snr = to_device(torch.from_numpy(weights), sums.device) @ sums
+    return dict(zip(groups, snr))
 
 
 def clip_tags(terms: dict, clip: tuple[float, float], when: str) -> dict:

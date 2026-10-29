@@ -63,7 +63,10 @@ def eager_adam_snr(opt, params):
     return num / max(den, 1)
 
 
-def test_grad_norms_and_adam_snrs_equal_the_eager_reads_bitwise():
+def test_grad_norms_equal_and_adam_snrs_match_the_eager_reads():
+    """grad_norms bitwise; adam_snrs (multi-tensor ops, float64 sums) within
+    relative 1e-6, with parameters at different step counts and listed in
+    several groups (or twice in one)."""
     from postraining.tests.test_latent_jepa_rl import latent_model
 
     model, _ = latent_model()
@@ -71,18 +74,40 @@ def test_grad_norms_and_adam_snrs_equal_the_eager_reads_bitwise():
     unused = torch.nn.Parameter(torch.ones(3))  # never stepped: no Adam state, no gradient
     opt = torch.optim.AdamW([{"params": params}, {"params": [unused]}], lr=1e-3)
     g = torch.Generator().manual_seed(1)
-    for _ in range(3):
-        for p in params:
-            p.grad = torch.randn(p.shape, generator=g)
+    for step in range(3):
+        for i, p in enumerate(params):
+            p.grad = torch.randn(p.shape, generator=g) if step or i % 3 else None  # some miss the first step
         opt.step()
+    assert {float(opt.state[p]["step"]) for p in params} == {2.0, 3.0}
     norms = resolve(grad_norms(model, None, "latent", {"extra": params[:3] + [unused]}))
     assert norms["grad/trunk"] == eager_grad_norm([p for m in ("predictor_in", "predictor")
                                                    for p in getattr(model, m).parameters()])
     assert norms["grad/extra"] == eager_grad_norm(params[:3] + [unused])
-    snr = resolve(adam_snrs(opt, {"a": params, "b": params[:2] + [unused], "none": [unused]}))
-    assert snr["a"] == eager_adam_snr(opt, params)
-    assert snr["b"] == eager_adam_snr(opt, params[:2] + [unused])
+    lists = {"a": params, "b": params[:2] + [unused], "none": [unused], "twice": params[3:5] + params[3:4]}
+    snr = resolve(adam_snrs(opt, lists))
+    assert list(snr) == list(lists)
+    for name, group in lists.items():
+        assert snr[name] == pytest.approx(eager_adam_snr(opt, group), rel=1e-6, abs=0)
     assert snr["none"] == eager_adam_snr(opt, [unused]) == 0.0
+    assert resolve(adam_snrs(opt, {"none": [unused]})) == {"none": 0.0}
+
+
+def test_adam_snrs_chunks_give_each_parameter_the_same_sum(monkeypatch):
+    """Bounding the temporaries (``SNR_CHUNK``) changes no value: each
+    parameter's sum is its own reduction."""
+    from postraining.latent_jepa import rl
+    from postraining.tests.test_latent_jepa_rl import latent_model
+
+    params = list(latent_model()[0].parameters())
+    opt = torch.optim.AdamW(params, lr=1e-3)
+    g = torch.Generator().manual_seed(3)
+    for p in params:
+        p.grad = torch.randn(p.shape, generator=g)
+    opt.step()
+    whole = resolve(adam_snrs(opt, {"all": params, "half": params[1::2]}))
+    monkeypatch.setattr(rl, "SNR_CHUNK", 1000)
+    assert len(rl._numel_chunks(params, 1000)) > 2
+    assert resolve(adam_snrs(opt, {"all": params, "half": params[1::2]})) == whole
 
 
 def eager_rollout_tags(ro, prompts, end_answer):
