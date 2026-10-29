@@ -10,17 +10,32 @@ in ``BENCH_CHUNK`` chunks on the bench's seeds), under thought ablations
   iteration, draw for draw (``--reference`` checks it).
 - ``mean``: every free thought is its mean (the policy's draws without
   the thought noise; the deterministic run is the control's).
+- ``answer_mean``: every answer latent is its mean, the thoughts drawn
+  (the answer noise's share; sampled runs only, the deterministic run is
+  the control's). A sampled decoder still draws its tokens.
 - ``zero``: every slot fed the zero latent.
 - ``foreign``: every slot fed another prompt's thoughts (a fixed
   derangement of the panel; the same draw index for sampled rows), from
   the control run.
 - ``foreign_slot{j}``: slot j alone fed the other prompt's thought j.
-- ``no_think``: the zero-slot prompt (no thinking slots at all).
+- ``no_think``: the zero-slot prompt (no thinking slots at all). Its
+  sampled runs first take (and discard) the K thought draws the control
+  takes, so its answer draws are the control's too.
+- ``project``: every slot fed the token projection of the control's own
+  thought j, the nearest prototype (the decoder's argmax token's): what
+  survives if a thought carries only its token identity. Open loop: the
+  projected sequence is the control's thoughts', not a re-run.
+- ``project_matched``: every slot fed its own thought displaced by the
+  same distance as its projection, in a random direction (fixed seed): the
+  magnitude control, a perturbation as large that keeps no token
+  structure. ``project`` below ``project_matched`` means the thoughts'
+  non-token content matters beyond the perturbation's size.
 
 Every Gaussian draw is still taken under an ablation, so the answer draws
 are the control's (common random numbers): each paired difference is the
 ablation's effect at these weights, with no trajectory variance. The
-bootstrap over questions (module-stratified) is the whole uncertainty.
+bootstrap over questions (module-stratified) is the whole uncertainty;
+each module's own effect is reported too.
 """
 
 from __future__ import annotations
@@ -39,8 +54,9 @@ from .gate import load_grader
 from .rl import BENCH_CHUNK, BENCH_SEED_DOMAIN, DECODE_SEED_DOMAIN, bench_metrics
 from .runs import sha256_file
 
-SCHEMA = "latent_think_necessity/v1"
+SCHEMA = "latent_think_necessity/v2"
 DERANGEMENT_SEED = 0
+PROJECTION_SEED = 1
 
 
 def parse_args(argv=None):
@@ -103,6 +119,27 @@ def thoughts(ro) -> torch.Tensor:
     return ro.actions()[0][:, :ro.think]
 
 
+def projections(decoder, z: torch.Tensor, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """(..., k) thoughts -> their token projections (the nearest prototype:
+    the prototype decoder's argmax) and the magnitude control: each thought
+    moved as far as its projection, in a uniformly random direction
+    (``seed``)."""
+    projected = decoder.prototypes.float()[decoder(z).argmax(-1)]
+    gen = torch.Generator(device=z.device).manual_seed(seed)
+    direction = torch.randn(z.shape, device=z.device, generator=gen)
+    direction = direction / direction.norm(dim=-1, keepdim=True)
+    return projected, z + (projected - z).norm(dim=-1, keepdim=True) * direction
+
+
+def burn_thought_draws(gen: torch.Generator, rows: int, slots: int, k: int, device) -> torch.Generator:
+    """Take the K thought draws a thinking run takes before its answer
+    (``text.episode_rollout``: one (rows, k) draw per slot), so a zero-slot
+    run on ``gen`` draws the thinking run's answer noise."""
+    for _ in range(slots):
+        torch.randn(rows, k, device=device, generator=gen)
+    return gen
+
+
 @torch.no_grad()
 def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samples: int, seed: int,
                decode_sample: bool) -> dict[str, dict]:
@@ -112,7 +149,10 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     n = len(episodes)
     source = torch.as_tensor(derangement(n, DERANGEMENT_SEED), device=device)
     every = torch.ones(slots, dtype=torch.bool, device=device)
-    names = ["control", "mean", "zero", "foreign"] + [f"foreign_slot{j}" for j in range(slots)] + ["no_think"]
+    if not hasattr(decoder, "prototypes"):
+        raise SystemExit("the token projection reads a prototype decoder")
+    names = (["control", "mean", "answer_mean", "zero", "foreign"] + [f"foreign_slot{j}" for j in range(slots)]
+             + ["no_think", "project", "project_matched"])
     out = {c: {k: [] for k in ("answer", "reward", "length", "ended", "sampled_answers", "sampled_rewards",
                                "sampled_ended")} for c in names}
     vocab = episodes.vocab
@@ -136,6 +176,7 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     det_thoughts = thoughts(det)
     record("control", det, 1)
     record("mean", det, 1)
+    record("answer_mean", det, 1)
     record("zero", env.rollout(actor, decoder, episodes, think_forced=torch.zeros_like(det_thoughts),
                                think_override=every), 1)
     record("foreign", env.rollout(actor, decoder, episodes, think_forced=det_thoughts[source], think_override=every), 1)
@@ -143,12 +184,16 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         record(f"foreign_slot{j}", env.rollout(actor, decoder, episodes, think_forced=det_thoughts[source],
                                                think_override=one_hot(j)), 1)
     record("no_think", plain.rollout(actor, decoder, episodes), 1)
+    for c, forced in zip(("project", "project_matched"), projections(decoder, det_thoughts, PROJECTION_SEED)):
+        record(c, env.rollout(actor, decoder, episodes, think_forced=forced, think_override=every), 1)
 
     # The policy draws: the control first (the foreign thoughts' source), chunk by chunk on the bench's seeds.
     chunks = [np.arange(s, min(s + BENCH_CHUNK, n)) for s in range(0, n, BENCH_CHUNK)]
 
-    def sample(e, c, part, **kw):
+    def sample(e, c, part, burn: bool = False, **kw):
         gen = torch.Generator(device=device).manual_seed(seed + c)
+        if burn:
+            burn_thought_draws(gen, len(part) * samples, slots, det_thoughts.shape[-1], device)
         tokens = torch.Generator(device=device).manual_seed(DECODE_SEED_DOMAIN + seed + c) if decode_sample else None
         return e.rollout(actor, decoder, part, std=std, generator=gen, group=samples, decode_generator=tokens, **kw)
 
@@ -161,27 +206,44 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         part = episodes.select(idx)
         foreign = drawn[source[torch.as_tensor(idx, device=device)]].reshape(len(idx) * samples, slots, -1)
         record("mean", sample(env, c, part, thought_noise=False), samples)
+        record("answer_mean", sample(env, c, part, answer_noise=False), samples)
         record("zero", sample(env, c, part, think_forced=torch.zeros_like(foreign), think_override=every), samples)
         record("foreign", sample(env, c, part, think_forced=foreign, think_override=every), samples)
         for j in range(slots):
             record(f"foreign_slot{j}", sample(env, c, part, think_forced=foreign, think_override=one_hot(j)), samples)
-        record("no_think", sample(plain, c, part), samples)
+        record("no_think", sample(plain, c, part, burn=True), samples)
+        own = drawn[torch.as_tensor(idx, device=device)].reshape(len(idx) * samples, slots, -1)
+        for name, forced in zip(("project", "project_matched"), projections(decoder, own, PROJECTION_SEED + 1 + c)):
+            record(name, sample(env, c, part, think_forced=forced, think_override=every), samples)
     return out
 
 
+METRICS = ("deterministic", "sampled", "pass_at_samples")
+
+
 def paired(a: dict, b: dict, modules: list[str], rng: np.random.Generator, draws: int = 2000) -> dict:
-    """a - b per question (det, sampled mean, pass@k), module-stratified bootstrap 95%."""
+    """a - b per question (det, sampled mean, pass@k), module-stratified
+    bootstrap 95%; ``modules`` each module's own mean and bootstrap 95%."""
     def per_question(d):
         s = np.asarray(d["sampled_rewards"], dtype=np.float64)
         return np.stack([np.asarray(d["reward"], dtype=np.float64), s.mean(1), (s.max(1) > 0).astype(np.float64)], 1)
     diff = per_question(a) - per_question(b)
     mods = np.asarray(modules)
-    strata = [diff[mods == m] for m in sorted(set(modules))]
-    boots = np.stack([np.concatenate([v[rng.integers(0, len(v), len(v))] for v in strata]).mean(0)
-                      for _ in range(draws)])
+    names = sorted(set(modules))
+    strata = [diff[mods == m] for m in names]
+    picks = [[rng.integers(0, len(v), len(v)) for _ in range(draws)] for v in strata]
+    per = [np.stack([v[i].mean(0) for i in pick]) for v, pick in zip(strata, picks)]
+    weights = np.asarray([len(v) for v in strata], dtype=np.float64) / len(diff)
+    boots = np.einsum("m,mdj->dj", weights, np.stack(per))
     lo, hi = np.percentile(boots, [2.5, 97.5], 0)
-    return {name: {"mean": float(diff[:, j].mean()), "lo": float(lo[j]), "hi": float(hi[j])}
-            for j, name in enumerate(("deterministic", "sampled", "pass_at_samples"))}
+    out = {name: {"mean": float(diff[:, j].mean()), "lo": float(lo[j]), "hi": float(hi[j])}
+           for j, name in enumerate(METRICS)}
+    out["modules"] = {}
+    for m, v, b in zip(names, strata, per):
+        mlo, mhi = np.percentile(b, [2.5, 97.5], 0)
+        out["modules"][m] = {name: {"mean": float(v[:, j].mean()), "lo": float(mlo[j]), "hi": float(mhi[j])}
+                             for j, name in enumerate(METRICS)} | {"questions": len(v)}
+    return out
 
 
 def main(argv=None):
@@ -227,7 +289,8 @@ def main(argv=None):
             delta = report["conditions"][c]["minus_control"]
             print(f"{label} {c}: det {metrics['deterministic_accuracy']:.4f} sampled {metrics['policy_accuracy']:.4f} "
                   f"pass {metrics['pass_at_samples']:.4f}" + ("" if delta is None else "  minus control " + " ".join(
-                      f"{k} {v['mean']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}]" for k, v in delta.items())), flush=True)
+                      f"{k} {delta[k]['mean']:+.4f} [{delta[k]['lo']:+.4f}, {delta[k]['hi']:+.4f}]" for k in METRICS)),
+                  flush=True)
         summary["checkpoints"][label] = report
         (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 

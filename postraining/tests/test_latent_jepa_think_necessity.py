@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 import torch
 
-from postraining.latent_jepa.think_necessity import derangement, paired, thoughts
+from postraining.latent_jepa.think_necessity import (METRICS, burn_thought_draws, derangement, paired, projections,
+                                                       thoughts)
 from postraining.tests.test_latent_jepa_rl import PROMPTS, gen, latent_model
 from postraining.tests.test_latent_jepa_think_rl import K, envs, varied_std  # noqa: F401 (fixture)
 
@@ -79,7 +80,7 @@ def test_paired_differences_and_their_strata():
     assert out["deterministic"]["mean"] == pytest.approx(0.25)
     assert out["sampled"]["mean"] == pytest.approx(0.25)
     assert out["pass_at_samples"]["mean"] == pytest.approx(0.5)
-    assert all(v["lo"] <= v["mean"] <= v["hi"] for v in out.values())
+    assert all(out[k]["lo"] <= out[k]["mean"] <= out[k]["hi"] for k in METRICS)
 
 
 @pytest.mark.parametrize("decode_sample", [False, True])
@@ -94,8 +95,61 @@ def test_control_is_rl_decide_draw_for_draw_and_conditions_cover_every_slot(envs
     out = decide_all(model, std, decoder, env, plain, PROMPTS, 3, 11, decode_sample)
     for key in ("answer", "reward", "sampled_answers", "sampled_rewards"):
         assert out["control"][key] == ref[key]
-    assert set(out) == {"control", "mean", "zero", "foreign", "no_think", *(f"foreign_slot{j}" for j in range(K))}
-    # Noise-free thoughts leave the deterministic run (mean thoughts already) unchanged.
-    assert out["mean"]["reward"] == out["control"]["reward"]
+    assert set(out) == {"control", "mean", "answer_mean", "zero", "foreign", "no_think", "project", "project_matched",
+                        *(f"foreign_slot{j}" for j in range(K))}
+    # Noise-free thoughts or answers leave the deterministic run (no noise) unchanged.
+    assert out["mean"]["reward"] == out["control"]["reward"] == out["answer_mean"]["reward"]
     assert all(len(o["sampled_rewards"]) == len(PROMPTS) and all(len(s) == 3 for s in o["sampled_rewards"])
                for o in out.values())
+
+
+def test_no_think_after_the_burned_thought_draws_takes_the_controls_answer_noise(envs):
+    plain, env = envs
+    model, decoder = latent_model()
+    std = varied_std(model)
+    control = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(9), group=2)
+    rows = len(PROMPTS) * 2
+    aligned = plain.rollout(model, decoder, PROMPTS, std=std, group=2,
+                            generator=burn_thought_draws(gen(9), rows, K, model.cfg.latent_dim, "cpu"))
+    unaligned = plain.rollout(model, decoder, PROMPTS, std=std, generator=gen(9), group=2)
+    width = min(aligned.noise.shape[1], control.noise.shape[1])
+    both = aligned.valid[:, :width] & control.valid[:, :width]
+    assert both.any()
+    torch.testing.assert_close(aligned.noise[:, :width][both], control.noise[:, :width][both], rtol=0, atol=0)
+    assert not torch.allclose(unaligned.noise[:, :width][both], control.noise[:, :width][both])
+
+
+def test_noise_free_answers_are_their_means_and_the_thoughts_stay(envs):
+    _, env = envs
+    model, decoder = latent_model()
+    std = varied_std(model)
+    control = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(10), group=2)
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(10), group=2, answer_noise=False)
+    torch.testing.assert_close(thoughts(ro), thoughts(control), rtol=0, atol=0)
+    torch.testing.assert_close(ro.latents[ro.valid], ro.means[ro.valid], rtol=0, atol=0)
+    width = min(ro.noise.shape[1], control.noise.shape[1])
+    both = ro.valid[:, :width] & control.valid[:, :width]
+    torch.testing.assert_close(ro.noise[:, :width][both], control.noise[:, :width][both], rtol=0, atol=0)
+    with pytest.raises(ValueError):
+        env.rollout(model, decoder, PROMPTS, answer_noise=False)
+
+
+def test_projections_are_prototypes_and_the_control_moves_as_far():
+    model, decoder = latent_model()
+    z = torch.randn(5, K, model.cfg.latent_dim, generator=gen(11))
+    projected, matched = projections(decoder, z, 3)
+    protos = decoder.prototypes.float()
+    assert torch.equal(projected, protos[decoder(z).argmax(-1)])
+    torch.testing.assert_close((matched - z).norm(dim=-1), (projected - z).norm(dim=-1))
+    assert not torch.allclose(matched, projected)
+    torch.testing.assert_close(projections(decoder, z, 3)[1], matched, rtol=0, atol=0)
+
+
+def test_paired_reports_each_modules_effect():
+    a = {"reward": [1.0, 0.0, 1.0, 0.0], "sampled_rewards": [[1, 0], [0, 0], [1, 1], [0, 1]]}
+    b = {"reward": [0.0, 0.0, 1.0, 0.0], "sampled_rewards": [[0, 0], [0, 0], [1, 1], [0, 0]]}
+    out = paired(a, b, ["x", "x", "y", "y"], np.random.default_rng(0), draws=200)
+    assert out["modules"]["x"]["deterministic"]["mean"] == pytest.approx(0.5)
+    assert out["modules"]["y"]["sampled"]["mean"] == pytest.approx(0.25)
+    assert out["modules"]["x"]["questions"] == 2
+    assert out["deterministic"]["lo"] <= 0.25 <= out["deterministic"]["hi"]

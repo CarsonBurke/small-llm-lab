@@ -488,7 +488,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     noise_at: str = "both", std=None, think: bool = False,
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
-                    think_override: Tensor | None = None, thought_noise: bool = True) -> EpisodeRollout:
+                    think_override: Tensor | None = None, thought_noise: bool = True,
+                    answer_noise: bool = True) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -531,7 +532,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     (slots,) bool marks the slots fed ``think_forced`` (rows, slots, k)
     instead of the drawn thought; the later slots and the answer follow the
     policy from the changed state. ``thought_noise`` False feeds each free
-    thought's mean. Either way every Gaussian draw is still taken from
+    thought's mean; ``answer_noise`` False each free answer latent's mean
+    (decoded and fed back as z is; a sampled decoder still draws its token). Either way every Gaussian draw is still taken from
     ``generator``, so the answer draws stay the control's, draw for draw
     (common random numbers).
 
@@ -556,6 +558,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             branch_at or prefix is not None or forced is not None or bottleneck or noise_at != "both"):
         raise ValueError("a sampled decoder or a horizon takes no branching, forcing, bottleneck or noise_at "
                          "diagnostic")
+    if not answer_noise and (std is None and not noise_scale or noise_at != "both" or forced is not None
+                             or prefix is not None):
+        raise ValueError("answer_noise False removes the policy's answer noise: a noisy run without diagnostics")
     if (think_override is not None or not thought_noise) and not think:
         raise ValueError("the thought ablations act on free thinking slots")
     if (think_override is None) != (think_forced is None):
@@ -655,7 +660,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         else:
             eps = torch.randn(rows, k, device=device, generator=generator) if noisy else \
                 torch.zeros(rows, k, device=device)
-            z = mu + scale * eps
+            z = mu + scale * eps if answer_noise else mu
             fed = mu if noise_at == "decode" else z
         latents[:, j], means[:, j], noise[:, j] = fed, mu, eps
         # Under ``feed`` free slots decode mu; per-row forced slots decode their own latent.
