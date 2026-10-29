@@ -231,3 +231,35 @@ def test_parse_args_q_credit():
                 ["--q-credit", "action_value", "--mask-score"]):
         with pytest.raises(SystemExit):
             parse_args(base + bad)
+
+
+@pytest.mark.parametrize("credit", ["control_variate", "action_value"])
+def test_q_credit_weights_each_coefficient_by_the_row_weight_once(credit):
+    """Regression (MLQ 15440, profile_q): the control variate's coefficient is
+    w ((G - m) - alpha (c_t - c_0) - beta (c_0 - m)), the action value's
+    w (Q - m), and the reference w (G - m): never w^2 (G - m)."""
+    from postraining.latent_jepa.rl import q_credit_advantage, q_features
+
+    g = torch.Generator().manual_seed(11)
+    B, W, group = 8, 5, 4
+    rewards = torch.rand(B, generator=g)
+    level = torch.rand(B, generator=g)
+    c = torch.rand(B, W, generator=g)
+    q = torch.rand(B, W, generator=g)
+    w = torch.rand(B, generator=g) * 3 + 0.25  # nonuniform, far from 1
+    weights = torch.randn(B, 2, generator=g)
+    features, plain = q_features(rewards, level, c)
+    advantage, reference = q_credit_advantage(credit, features, plain, weights, q, level, w)
+    gm = (rewards - level)[:, None]
+    torch.testing.assert_close(reference, (w[:, None] * gm).expand(B, W))
+    if credit == "control_variate":
+        b = weights[:, None, 0] * (c - c[:, :1]) + weights[:, None, 1] * (c[:, :1] - level[:, None])
+        torch.testing.assert_close(advantage, w[:, None] * (gm - b))
+        # A zero control variate is the group baseline itself: variance reduction exactly 0.
+        zero, ref = q_credit_advantage(credit, features, plain, torch.zeros_like(weights), q, level, w)
+        torch.testing.assert_close(zero, ref)
+    else:
+        torch.testing.assert_close(advantage, w[:, None] * (q - level[:, None]))
+    unweighted, ref = q_credit_advantage(credit, features, plain, weights, q, level, None)
+    torch.testing.assert_close(advantage, w[:, None] * unweighted)
+    torch.testing.assert_close(ref, gm.expand(B, W))

@@ -683,6 +683,21 @@ def q_advantage(features: torch.Tensor, plain: torch.Tensor, weights: torch.Tens
     return advantage if row_weight is None else row_weight.float()[:, None] * advantage
 
 
+def q_credit_advantage(credit: str, features: torch.Tensor, plain: torch.Tensor, weights: torch.Tensor,
+                       q: torch.Tensor, level: torch.Tensor,
+                       row_weight: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """(B, W) actor coefficients under --q-credit ``credit`` from the
+    unweighted (B, 1) G - m ``plain`` (``q_features``), and (B, W) the group
+    baseline's own w (G - m), the variance reduction's reference (N a_i
+    under maxrl). Each weights by w once."""
+    if credit == "action_value":
+        advantage = q_value_advantage(q, level, row_weight)
+    else:
+        advantage = q_advantage(features, plain, weights, row_weight)
+    reference = plain if row_weight is None else row_weight.float()[:, None] * plain
+    return advantage, reference.expand_as(advantage)
+
+
 def q_value_advantage(q: torch.Tensor, level: torch.Tensor, row_weight: torch.Tensor | None = None) -> torch.Tensor:
     """(B, W) --q-credit action_value's coefficients w (Q(s_t, a_t) - m):
     the critic's served (detached, pre-fit) value of each action in place of
@@ -2032,10 +2047,10 @@ def main(argv=None):
                 features, plain = q_features(ro.rewards, level, c)
                 # The control variate's weights are logged under either credit (the counterfactual's).
                 weights = q_weights(features, plain, m, args.group, decoder_weight)
-                # The group baseline's advantages, the variance reduction's reference: N a_i under maxrl.
-                plain = (plain if decoder_weight is None else decoder_weight[:, None] * plain).expand_as(c)
+                # The credit, and the group baseline's advantages (the variance reduction's reference).
+                advantage, plain = q_credit_advantage(args.q_credit, features, plain, weights, q, level,
+                                                      decoder_weight)
                 if args.q_credit == "action_value":
-                    advantage = q_value_advantage(q, level, decoder_weight)
                     w = 1.0 if decoder_weight is None else decoder_weight.float()[:, None]
                     # Its parts: the action term w (Q - c) carries its expected step, w (c - m) is zero-mean.
                     tags.update({"q/credit_power_ratio": float(masked_mean(advantage.square(), m))
@@ -2046,7 +2061,6 @@ def main(argv=None):
                                  "q/action_term_rms": float(masked_mean((w * (q - c)).square(), m).sqrt()),
                                  "q/level_term_rms": float(masked_mean((w * (c - level[:, None])).square(), m).sqrt())})
                 else:
-                    advantage = q_advantage(features, plain, weights, decoder_weight)
                     tags["q/variance_reduction"] = 1 - float(masked_mean(advantage.square(), m)) / max(
                         float(masked_mean(plain.square(), m)), 1e-12)
                 shown = advantage
