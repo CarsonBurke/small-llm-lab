@@ -11,7 +11,8 @@ Per (checkpoint, module, target, split) it reports:
   accuracy, selectivity, rank-r curve, and train N.
 
 ``site`` is C1's rule, fixed before any C1 result: among slot cells (slot
-columns at every layer, and z_s), the highest selectivity on the held-out
+columns at every layer, and z_s; not block4 or h at the last slot, which
+reach nothing), the highest selectivity on the held-out
 ``template`` split, ties broken by the earlier slot, then the earlier layer.
 The rank is the smallest r whose rank-r accuracy is within ``RANK_TOLERANCE``
 of the full probe on that split, else the full probe's centred rank
@@ -27,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .mech_capture import LAYER_NAMES
+from .mech_capture import LAYER_NAMES, RECURRENCE_ONLY
 from .mech_probes import RANKS
 
 SITE_SPLIT = "template"
@@ -61,9 +62,12 @@ def best(cells: pd.DataFrame, key: str = "selectivity") -> pd.Series | None:
     return order.iloc[0]
 
 
-def site(cells: pd.DataFrame) -> dict | None:
-    """C1's pre-registered site for one (checkpoint, module, target)."""
-    slot = cells[(cells.split == SITE_SPLIT) & cells.column.map(is_slot)]
+def site(cells: pd.DataFrame, slots: int) -> dict | None:
+    """C1's pre-registered site for one (checkpoint, module, target), among the
+    slot cells that can reach the answer (``RECURRENCE_ONLY`` layers at the
+    last slot act on nothing)."""
+    dead = (cells.column == f"slot{slots - 1}") & cells.layer.isin(RECURRENCE_ONLY)
+    slot = cells[(cells.split == SITE_SPLIT) & cells.column.map(is_slot) & ~dead]
     row = best(slot)
     if row is None:
         return None
@@ -99,9 +103,10 @@ def report(frame: pd.DataFrame) -> dict:
             # per slot: the best layer's accuracy (the per-slot profile)
             "slot_profile": {c: float(h.accuracy.max()) for c, h in g[g.column.map(is_slot)].groupby("column")},
         }
+    slots = 1 + max(int(c[4:]) for c in frame.column.unique() if is_slot(c))
     sites = {}
     for (ck, module, target), g in live.groupby(["checkpoint", "module", "target"], sort=True):
-        if (s := site(g)) is not None:
+        if (s := site(g, slots)) is not None:
             sites.setdefault(ck, {}).setdefault(module, {})[target] = s
     skipped = frame[frame.skipped][["module", "target", "split", "n_train", "n_test", "classes"]].drop_duplicates()
     return {"cells": out, "sites": sites, "skipped": skipped.to_dict("records")}

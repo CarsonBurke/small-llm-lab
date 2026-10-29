@@ -65,6 +65,10 @@ ANSWER_COLUMNS = 8
 # Captured columns relative to the prompt width P (prompts right-aligned, ending
 # ``<think> <slot>*K </think> <answer>``), then the answer latents P + j.
 LAYER_NAMES = ("input", "block1", "block2", "block3", "block4", "h")
+# Layers whose state at a slot writes no K/V (the last block's output and h
+# feed only the final norm and mu): they act only through the next thought,
+# so at the last slot they act on nothing.
+RECURRENCE_ONLY = ("block4", "h")
 REGIONS = ("eot", "question", "think", *(f"slot{s}" for s in range(8)), "end_think", "answer_token", "answer_latents")
 GROUP_LAYERS = (2, 5)  # block2 residual and the final h, for the group run's states
 

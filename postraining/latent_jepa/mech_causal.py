@@ -1,7 +1,8 @@
 """C1, subspace interchange with exact counterfactuals, for the thought-mechanism
 study (docs/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C1, §5.3a).
 
-Per pre-registered spec (``--spec``, a JSON list), on each checkpoint:
+Per pre-registered spec (``--spec``, ``mech_c1_spec``'s JSON: the Holm family
+size, the MDE convention and the specs), on each checkpoint:
 
 - **Recipients and donors** are the dev prompts of the spec's module after the
   capture's 512 (``mech_capture``'s bench and extra rows, which fit the
@@ -35,7 +36,8 @@ Per pre-registered spec (``--spec``, a JSON list), on each checkpoint:
   ``matched``. Exact McNemar, Holm over the job's whole primary family.
 
 Fail closed: the hook-free ``think_rollout`` must reproduce ``env.rollout``'s
-deterministic answers exactly, with thought means within 1e-5. The capture's
+deterministic answers, thought means and tokens bit for bit, in the pool
+batch and again in each spec's recipient batch. The capture's
 first 512 prompts per module must be the capture's own prompts, so recipients
 never overlap the probe-fitting rows. No model runs on CPU here, and nothing
 is trained: the only fitted object is the probe, on frozen captured states.
@@ -63,7 +65,7 @@ from . import mech_probes as MP
 from . import mech_stats as ST
 from . import mech_variables as MV
 from .env import TextEnv, load_pretrained
-from .mech_capture import LAYER_NAMES
+from .mech_capture import LAYER_NAMES, RECURRENCE_ONLY
 from .mech_rollout import think_rollout
 from .runs import load_parent, sha256_file
 from .think_necessity import policy_at
@@ -77,12 +79,6 @@ MIN_CLASS = 5
 
 def spec_seed(seed: int, *parts: str) -> int:
     return int(hashlib.sha256("|".join([str(seed), *parts]).encode()).hexdigest()[:15], 16)
-
-
-# Layers whose state at a slot writes no K/V (the last block's output and h
-# feed only the final norm and mu): they act only through the next thought,
-# so at the last slot they act on nothing.
-RECURRENCE_ONLY = ("block4", "h")
 
 
 def validate_spec(plan: dict, slots: int, primary_labels: list[str]) -> list[dict]:
@@ -101,6 +97,11 @@ def validate_spec(plan: dict, slots: int, primary_labels: list[str]) -> list[dic
             raise SystemExit(f"{s['id']}: {s['layer']} at the last slot reaches nothing")
         if s["rank"] < 1 or s["l2"] <= 0:
             raise SystemExit(f"{s['id']}: rank >= 1, l2 > 0")
+        if s.get("primary") and not 0 <= s.get("plausible_effect", -1) <= 1:
+            raise SystemExit(f"{s['id']}: a primary spec pre-registers its plausible effect in [0, 1]")
+    m = plan.get("mde", {})
+    if not (0 <= m.get("p0", -1) < 1 and 0 < m.get("alpha", 0) < 1 and 0 < m.get("power", 0) < 1):
+        raise SystemExit("the plan pre-registers the MDE convention (p0, alpha, power)")
     family = sum(bool(s.get("primary")) for s in specs) * len(CONTROLS) * len(primary_labels)
     if family != plan["holm_family"]:
         raise SystemExit(f"the specs make a Holm family of {family}, not the pre-registered {plan['holm_family']}")
@@ -215,7 +216,8 @@ def main(argv=None):
         ap.error("--checkpoint takes distinct label=path pairs")
     if not set(args.primary) <= {c[0] for c in checkpoints}:
         ap.error("--primary names checkpoints")
-    specs = validate_spec(json.loads(args.spec.read_text()), args.think_slots, args.primary)
+    plan = json.loads(args.spec.read_text())
+    specs = validate_spec(plan, args.think_slots, args.primary)
     capture_manifest = json.loads((args.capture / "manifest.json").read_text())
     for label, _ in checkpoints:
         if label not in capture_manifest["checkpoints"]:
@@ -362,7 +364,7 @@ def main(argv=None):
             if spec.get("primary") and (label, spec["id"]) not in tested:
                 summary["primary"] += [{"checkpoint": label, "spec": spec["id"], "control": ctl, "p": 1.0,
                                         "untested": True} for ctl in CONTROLS]
-    if len(summary["primary"]) != json.loads(args.spec.read_text())["holm_family"]:
+    if len(summary["primary"]) != plan["holm_family"]:
         raise SystemExit("the primary family is not the pre-registered size")
     adjusted, reject = ST.holm([c["p"] for c in summary["primary"]])
     for c, p, r in zip(summary["primary"], adjusted, reject):
@@ -373,6 +375,11 @@ def main(argv=None):
         if not (spec.get("primary") and label in args.primary):
             entry["beats_both_controls_under_holm"] = None  # not in the confirmatory family
             continue
+        # The pre-registered power rule, from N alone: underpowered when the MDE exceeds the plausible effect.
+        m = plan["mde"]
+        entry["mde"] = ST.mde(entry["n"], m["p0"], m["alpha"], m["power"])
+        entry["plausible_effect"] = spec["plausible_effect"]
+        entry["underpowered"] = not entry["mde"] <= spec["plausible_effect"]
         entry["beats_both_controls_under_holm"] = all(
             any(c["spec"] == sid and c["checkpoint"] == label and c["control"] == ctl and c["reject"]
                 and entry["contrasts"][ctl]["difference"] > 0 for c in summary["primary"]) for ctl in CONTROLS)

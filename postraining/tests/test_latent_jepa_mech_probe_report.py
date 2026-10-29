@@ -36,3 +36,12 @@ def test_ties_go_to_the_earlier_slot_and_rank_is_capped_by_classes():
                       row("slot1", "block3", "template", 0.8, 0.5, (0.6, 0.6, np.nan, np.nan), classes=2)])
     s = R.report(f)["sites"]["ck"]["m"]["t"]
     assert (s["slot"], s["layer"], s["rank"]) == (1, "block3", 1)
+
+
+def test_site_skips_last_slot_cells_that_reach_nothing():
+    f = pd.DataFrame([row("slot7", "h", "template", 0.95, 0.3, (0.95,) * 4),
+                      row("slot7", "block4", "template", 0.95, 0.3, (0.95,) * 4),
+                      row("slot7", "block3", "template", 0.90, 0.3, (0.9,) * 4),
+                      row("slot0", "h", "template", 0.5, 0.3, (0.5,) * 4)])
+    s = R.report(f)["sites"]["ck"]["m"]["t"]
+    assert (s["slot"], s["layer"]) == (7, "block3")
