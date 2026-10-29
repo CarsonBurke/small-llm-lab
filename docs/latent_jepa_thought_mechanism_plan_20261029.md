@@ -526,6 +526,34 @@ whether the within-state spread is thought content (several candidates coded
 at once) or the decoder's temperature over one code. That needs the
 representation check above.
 
+**C2 follow-up: thought content against decoder temperature (2026-10-29,
+`postraining/runs/ljepa_mech_temperature_v1_20261029`, `mech_temperature`,
+CPU only, snapshot `mech_temp_v1_20261029`).** The 16-draw group run is
+re-scored per draw two ways under the same sampled thoughts: the answer
+decoded at the mean (argmax at every step) and the sampled answer. C2's exact
+per-draw target probability p_s gives the split
+Var(r) = mean_s p_s(1 − p_s) (decoder, thoughts fixed) + Var_s p_s (thought
+content).
+- With the decoder fixed, the thoughts barely move the answer. At r15438 the
+  argmax answer under a sampled draw's thoughts equals the deterministic
+  run's in 75-100% of draws (sort 68%; 1.0-2.1 distinct argmax answers per 16
+  draws, sort 3.4).
+- With the thoughts fixed, the decoder does. The sampled answer differs from
+  its own draw's argmax answer in 22-79% of draws (place_value 0.4%, where
+  the decoder is near-deterministic).
+- Pooled over prompts, thought content is 0.1-7% of the within-prompt reward
+  variance at r15438 for every module except sort (19%) and place_value
+  (34% of a near-zero total). The parent is similar (≤ 5%, sort 11%), and so
+  are r15412 and r15482.
+- The argmax answer scores at least the sampled one in most modules (r15438
+  round .40 against .30, sort .335 against .255).
+- So the within-state spread C2 found is mostly the decoder's temperature
+  over one code, not several candidates carried in the thoughts. This is
+  descriptive (128 prompts per module, one group run, no test). It weakens the
+  one-state superposition reading without refuting it. A thought code that
+  shifts p_s within one argmax basin would still count as content here only
+  through Var_s p_s.
+
 **C3. KV / causal-path patches (latest-z recurrence against a persistent scratchpad).**
 - Thoughts reach the answer only through attention (§1). Three paths are
   separable:
@@ -684,6 +712,167 @@ the spec out; it does not mean adequately powered.
   carried redundantly or re-derived. Multi-slot swaps, or C3's KV-only and
   readout-KV-only paths, are needed.
 
+#### C1 multi-slot and C3 paths (pre-registered 2026-10-29, before either outcome)
+
+Both run in one mlq job, from one snapshot. Their specs are built
+mechanically by `mech_c1_spec --kind multislot` and `--kind paths` into
+`postraining/runs/ljepa_mech_probe_report_v3_20261029/`, from probe report v3
+(the same probes as v2, plus the per-slot rule) and necessity v2 at r15438.
+- **Primary checkpoint:** r15438 at iteration 12000 only. The parent runs the
+  same specs as reference, outside the family. r15412 and r15482 are not run.
+- **Power rule:** as in C1 job 1. The MDE is exact McNemar at α/family,
+  power 0.8, p0 = 0.02. A cell is **underpowered** when its necessity ceiling
+  minus p0 is below the MDE at its N. The jobs apply the rule at their actual
+  N.
+- **Ceiling caveat, from C1 job 1:** the necessity ceilings come from mostly
+  cross-module donors. At single sites, within-module whole-state swaps moved
+  answers 10-100× less than those ceilings. So no "underpowered" label below
+  means only that the lenient ceiling does not rule a cell out.
+
+**C1 multi-slot (`mech_multislot`).**
+- Each of C1's 10 primary interchanges is swapped at **every slot where its
+  probe decodes it**, all at once. Every later state is recomputed from the
+  patched ones: each patch acts online on the state as that run computed it.
+- **Slot rule (`mech_probe_report.slot_sites`):**
+  - per slot, the most selective live cell on the site split, with C1's rank
+    rule;
+  - kept when the accuracy's 95% lower bound is at least 0.05 above both the
+    majority baseline and that cell's control-task accuracy
+    (`DECODABLE_MARGIN`);
+  - excluding block4 and h at slot 7.
+  - Winner's curse: the cell is the best of the slot's layers on the same
+    test rows its CI comes from, so the bound is optimistic. The margin
+    absorbs that selection. It was fixed after looking at which slots
+    margins of 0, 0.05 and 0.1 keep (probe data only), and before any
+    multi-slot outcome. At 0.05 it drops pv_length slots 3 and 6,
+    sort_first_index slot 0 and addsub_negative slot 0.
+- **Conditions at every kept slot:**
+  - probe: U Uᵀ (x_d − v);
+  - random: a random orthonormal r-frame per recipient and slot;
+  - matched: a random direction at the probe delta's norm;
+  - complement: (I − U Uᵀ)(x_d − v);
+  - whole: the donor's state;
+  - whole_z: the donor's thoughts at those slots, everything after
+    recomputed;
+  - whole_all_z: the donor's thoughts at all 8 slots, everything after
+    recomputed (C3's full_all with this job's donors);
+  - same-value: a donor that agrees on the variable, expected to leave the
+    answer.
+  Donors are C1's: within-module, counterfactual on the variable.
+- **Holm family:** 10 specs × 2 controls (random, matched) = **20**, at
+  familywise α = 0.05. The MDE level is 0.0025. The statistic is the exact
+  counterfactual rate, probe against each control.
+- **Ceiling:** necessity v2's all-slot foreign change rate, among r15438's
+  control-correct prompts.
+- **Redundancy test (descriptive, not in the family).**
+  - A null whole or whole_z does **not** show re-derivation from the
+    question. A site at block4 or h writes no K/V at its own slot, and only
+    the recurrence carries it. At a residual site the lower layers' K/V stay
+    the recipient's own. Undecodable slots are not patched.
+  - whole_all_z is the bound. If it leaves the answer, the answer depends on
+    the recipients' thoughts only through the question that the recomputed
+    slots attend to. That is re-derivation from the question, and C3's
+    full_all and readout knockout should agree with it.
+  - If whole_all_z moves answers but probe does not beat its controls, the
+    variable is not carried by the probe subspaces at the kept slots.
+
+| spec | kept slots (layer) | ceiling (N) | expected N | MDE | label |
+|---|---|---|---|---|---|
+| pv_place | 0-7 | .255 (255) | ~1230 | .030 | — |
+| pv_left_index | 0-7 | .255 (255) | ~1240 | .030 | — |
+| pv_digit | 1-7 | .255 (255) | ~1260 | .030 | — |
+| pv_length | 0, 2 | .255 (255) | ~1065 | .0325 | — |
+| sort_descending | 0-7 | .636 (88) | ~437 | .0575 | — |
+| sort_first_index | 1-4 | .636 (88) | ~437 | .0575 | — |
+| div_negative | 1-7 | .247 (93) | ~462 | .055 | — |
+| addsub_negative | 1-7 | .262 (42) | ~189 | .1025 | — |
+| round_round_up | 0-7 | .144 (104) | ~581 | .0475 | — |
+| round_exponent | 0-7 | .144 (104) | ~581 | .0475 | — |
+
+The per-slot layers and ranks are in the spec file. The rule keeps more slots
+than the lead's sketch for pv_digit (slots 1-7, not 1-4): the lower bounds
+clear the baselines through slot 7. The rule is applied as written.
+
+**C3 paths (`mech_paths`).**
+- **Recipients and donors:**
+  - recipients are the clean-correct dev prompts after the capture's;
+  - each gets a random within-module donor among them with a different
+    answer;
+  - the donor's thoughts are its own clean (deterministic) thoughts.
+- **Primary conditions, at all 8 slots:**
+  - full_all: the donor's thoughts, everything recomputed;
+  - kv_readout_all: the donor's K/V visible only to `</think>`, `<answer>`
+    and the answer steps, so the slot chain is clean (path i);
+  - kv_slots_all: the donor's K/V visible only to later slots, while the
+    readout sees the clean copies of the resulting chain (path ii);
+  - knockout_readout_all: the readout sees no slot key. This is C5's
+    question-only readout bound;
+  - latest_only: each query sees only the most recent slot key.
+- **Structural identities, not run as conditions.** The closers are forced,
+  so the thoughts reach the answer only through K/V.
+  - Recurrence-only at all slots leaves the clean K/V everywhere, so it is
+    null by construction. Recurrence-only (path iii) runs one slot at a
+    time.
+  - K/V-only at all slots writes each donor thought's K/V in the context of
+    the donor K/V before it. That is the full swap's cache exactly, so
+    kv_all_all is full_all. The queued CUDA test asserts the identity, at
+    all slots and at slot 7 alone.
+  - At slot 7, recurrence and slot-K/V reach nothing and are skipped.
+    kv_all_s7 equals full_s7 (asserted).
+- **The K/V conditions are approximations and do not decompose full_all.**
+  - kv_readout_all's donor copy at slot j is the donor thought's K/V
+    computed while attending to the recipient's *clean* earlier slots. Only
+    its first layer is the donor's own.
+  - kv_slots_all's clean readout copies at layers ≥ 2 are computed by queries
+    that attended to the donor's earlier slot copies, so they carry donor
+    content.
+  - So kv_readout_all and kv_slots_all bound path i and path ii only
+    loosely. Their sum need not match full_all.
+- **Per-slot conditions (descriptive, at each j alone):** full, kv_all,
+  recurrence, kv_readout and kv_slots, each against its own null.
+  kv_all_s{j} against full_s{j} isolates the recurrence's share at j.
+- **Nulls.** Each dual-step condition is scored against the same plan with
+  donor = the thoughts of the recipients' own unplanned batch. That null
+  differs from the plain run only by reduction order over the extra masked
+  key copy, bounded at 1e-3 in the thought means by the CUDA test. full, the
+  knockout and latest-only are scored against the plain run.
+- **Statistic:** the paired change rate (the answer differs from the
+  recipient's clean answer), condition against null, by exact McNemar. CIs
+  are donor-clustered bootstrap. Also reported are the donor-answer rate (the
+  answer becomes the donor's) and accuracy.
+- **Modules:** the 5 primary modules (place_value, sort, div, add_or_sub,
+  round) are primary. kth_biggest, closest, pair and gcd are secondary.
+- **Holm family:** 5 modules × 5 conditions = **25**, at familywise
+  α = 0.05. The MDE level is 0.002.
+- **Ceilings:** the all-slot foreign rate for the donor conditions. For the
+  removals (knockout_readout_all, latest_only) it is necessity's no-think
+  rate.
+
+| module | N expected | MDE | donor-condition ceiling | removal ceiling | label |
+|---|---|---|---|---|---|
+| place_value | ~1384 | .0275 | .255 | .443 | — |
+| sort | ~437 | .0575 | .636 | .511 | — |
+| div | ~500 | .0525 | .247 | .151 | — |
+| add_or_sub | ~189 | .105 | .262 | .167 | — |
+| round | ~585 | .0475 | .144 | .337 | — |
+
+- **Pre-registered readings** (a condition "carries" an effect when it
+  rejects under Holm with a positive difference):
+  - KV-SCRATCH, read directly: kv_readout_all carries it and kv_slots_all
+    does not (within the approximations above).
+  - Re-read by later slots: kv_slots_all carries it.
+  - KV-RECUR: latest_only is harmless and the per-slot recurrence moves
+    answers. The per-slot result is descriptive only.
+  - Question-only readout: if knockout_readout_all is null, the readout
+    does not need the slot keys, and the answer is re-derived from the
+    question.
+  - Slot keys needed, but not their within-module content: knockout_readout_all
+    moves answers while full_all is null.
+  - Statuses stay **inconclusive** unless a multi-site test discriminates.
+    A null under a powered cell weighs against the hypothesis that predicts a
+    carried effect. It does not refute it: within-module donors share
+    module-level content.
+
 ### 5.4 Constraint: no BPTT across thinking steps
 
 - Nothing in this study trains, and nothing propagates gradients backward
@@ -733,7 +922,7 @@ Status ∈ {untested, supported, refuted, inconclusive, underpowered}.
 | LIN-collect / LIN-elim / LIN-prior | linear_1d/2d | collected A, B (det) decodable; wrong answers = prior or echo | probes, behavioural | accuracy 12–14%, thoughts null | — | underpowered (causal) |
 | REM-quot / REM-longdiv | div_remainder | q or partial remainders decodable | probes | accuracy 3.5% | — | underpowered (causal) |
 | GCD-euclid / GCD-small | gcd | Euclid chain against the smaller operand or a factor | probes, behavioural, C1 | — | — | untested |
-| SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | I(s; c) 0.001-0.037 nats against a 0.6-1.6 shuffle null; per-draw entropy up to 1.37; sampled reward = per-draw target probability | decoder temperature, rather than thought content, spreads mass | separate trajectories refuted; one-state superposition inconclusive (content against temperature untested) |
+| SUPERPOS | all causal families | per-draw candidate entropy high (one state, many candidates) or I(s; c) dominant (separate trajectories) | C2 | I(s; c) 0.001-0.037 nats against a 0.6-1.6 shuffle null; per-draw entropy up to 1.37; sampled reward = per-draw target probability; temperature split: thought content is 0.1-7% of within-prompt reward variance (sort 19%), argmax answers under sampled thoughts equal the det answer in 75-100% of draws (sort 68%) | decoder temperature, rather than thought content, spreads mass (now the leading reading) | separate trajectories refuted; one-state superposition inconclusive (descriptive evidence favours decoder temperature) |
 | KV-SCRATCH | all | KV-only patch carries the effect; latest-only hurts | C3 | — | — | untested |
 | KV-RECUR | all | recurrence-only patch carries the effect; latest-only is harmless | C3 | — | — | untested |
 | BASIN | all | answer invariant out to α·σ along random directions, then jumps to a frontier candidate | C4 | — | the std head simply keeps σ below the basin radius | untested |
