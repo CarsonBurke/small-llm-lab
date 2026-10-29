@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 import torch
 
-from postraining.latent_jepa.think_necessity import (METRICS, burn_thought_draws, derangement, paired, projections,
-                                                       thoughts)
+from postraining.latent_jepa.think_necessity import (METRICS, burn_thought_draws, derangement, holm, paired,
+                                                       residual_swap, token_swap_sources, thoughts)
 from postraining.tests.test_latent_jepa_rl import PROMPTS, gen, latent_model
 from postraining.tests.test_latent_jepa_think_rl import K, envs, varied_std  # noqa: F401 (fixture)
 
@@ -92,15 +92,18 @@ def test_control_is_rl_decide_draw_for_draw_and_conditions_cover_every_slot(envs
     model, decoder = latent_model()
     std = varied_std(model)
     ref = decide("latent", model, decoder, std, env, PROMPTS, 3, 11, None, decode_sample)
-    out = decide_all(model, std, decoder, env, plain, PROMPTS, 3, 11, decode_sample)
+    out, diagnostics = decide_all(model, std, decoder, env, plain, PROMPTS, 3, 11, decode_sample)
     for key in ("answer", "reward", "sampled_answers", "sampled_rewards"):
         assert out["control"][key] == ref[key]
-    assert set(out) == {"control", "mean", "answer_mean", "zero", "foreign", "no_think", "project", "project_matched",
+    assert set(out) == {"control", "mean", "answer_mean", "zero", "foreign", "no_think", "panel_mean", "token_swap", "residual_swap",
                         "std_x0.5", "std_x2", *(f"foreign_slot{j}" for j in range(K))}
     # Noise-free thoughts or answers leave the deterministic run (no noise) unchanged.
     assert out["mean"]["reward"] == out["control"]["reward"] == out["answer_mean"]["reward"] == out["std_x2"]["reward"]
     assert all(len(o["sampled_rewards"]) == len(PROMPTS) and all(len(s) == 3 for s in o["sampled_rewards"])
                for o in out.values())
+    assert len(diagnostics["thought_tokens"]["slots"]) == K and diagnostics["thought_tokens"]["answer_distance"] > 0
+    for key in ("deterministic", "sampled"):
+        assert 0 <= diagnostics[key]["token_swap_coverage"] <= 1 and 0 <= diagnostics[key]["residual_swap_token_kept"] <= 1
 
 
 def test_no_think_after_the_burned_thought_draws_takes_the_controls_answer_noise(envs):
@@ -134,15 +137,31 @@ def test_noise_free_answers_are_their_means_and_the_thoughts_stay(envs):
         env.rollout(model, decoder, PROMPTS, answer_noise=False)
 
 
-def test_projections_are_prototypes_and_the_control_moves_as_far():
+def test_token_swaps_keep_the_token_and_move_to_another_prompt():
+    tokens = np.array([[3, 1], [3, 2], [4, 1], [3, 1], [5, 5], [4, 2]])
+    for draws in (1, 2):
+        src = token_swap_sources(tokens, draws, 0)
+        rows = np.arange(len(tokens))
+        for s in range(2):
+            moved = src[:, s] != rows
+            assert (tokens[src[:, s], s] == tokens[:, s]).all() and (rows[moved] % draws == src[moved, s] % draws).all()
+            assert (rows[moved] // draws != src[moved, s] // draws).all() or draws == 1
+            assert sorted(src[:, s].tolist()) == rows.tolist()  # a permutation
+    src = token_swap_sources(tokens, 1, 0)
+    assert src[4, 0] == 4 and (src[[0, 1, 3], 0] != [0, 1, 3]).all()  # a singleton class stays
+
+
+def test_residual_swap_keeps_the_prototype_and_takes_the_foreign_residual():
     model, decoder = latent_model()
-    z = torch.randn(5, K, model.cfg.latent_dim, generator=gen(11))
-    projected, matched = projections(decoder, z, 3)
     protos = decoder.prototypes.float()
-    assert torch.equal(projected, protos[decoder(z).argmax(-1)])
-    torch.testing.assert_close((matched - z).norm(dim=-1), (projected - z).norm(dim=-1))
-    assert not torch.allclose(matched, projected)
-    torch.testing.assert_close(projections(decoder, z, 3)[1], matched, rtol=0, atol=0)
+    z, zf = torch.randn(6, model.cfg.latent_dim, generator=gen(13)), torch.randn(6, model.cfg.latent_dim, generator=gen(14))
+    out = residual_swap(decoder, z, zf)
+    torch.testing.assert_close(out - protos[decoder(z).argmax(-1)], zf - protos[decoder(zf).argmax(-1)])
+
+
+def test_holm_adjusts_step_down():
+    adj = holm({"a": 0.01, "b": 0.04, "c": 0.03})
+    assert adj == pytest.approx({"a": 0.03, "c": 0.06, "b": 0.06})
 
 
 def test_paired_reports_each_modules_effect():
@@ -152,7 +171,7 @@ def test_paired_reports_each_modules_effect():
     assert out["modules"]["x"]["deterministic"]["mean"] == pytest.approx(0.5)
     assert out["modules"]["y"]["sampled"]["mean"] == pytest.approx(0.25)
     assert out["modules"]["x"]["questions"] == 2
-    assert out["deterministic"]["lo"] <= 0.25 <= out["deterministic"]["hi"]
+    assert out["deterministic"]["lo"] <= 0.25 <= out["deterministic"]["hi"] and 0 < out["deterministic"]["p"] <= 1
 
 
 def test_a_scaled_sigma_draws_the_same_noise_at_the_scaled_size(envs):

@@ -21,24 +21,41 @@ in ``BENCH_CHUNK`` chunks on the bench's seeds), under thought ablations
 - ``no_think``: the zero-slot prompt (no thinking slots at all). Its
   sampled runs first take (and discard) the K thought draws the control
   takes, so its answer draws are the control's too.
-- ``project``: every slot fed the token projection of the control's own
-  thought j, the nearest prototype (the decoder's argmax token's): what
-  survives if a thought carries only its token identity. Open loop: the
-  projected sequence is the control's thoughts', not a re-run.
-- ``project_matched``: every slot fed its own thought displaced by the
-  same distance as its projection, in a random direction (fixed seed): the
-  magnitude control, a perturbation as large that keeps no token
-  structure. ``project`` below ``project_matched`` means the thoughts'
-  non-token content matters beyond the perturbation's size.
+- ``panel_mean``: every slot fed the panel's mean thought at that slot
+  (over prompts, and draws for sampled rows): the prompt-independent,
+  on-distribution input. ``foreign`` < ``panel_mean`` < ``control`` reads
+  as prompt-specific content beyond generic activation; ``panel_mean``
+  near ``control`` as thoughts that carry little about the prompt.
+- ``token_swap``: every slot fed another prompt's thought from the same
+  slot (and draw index) whose nearest token (the decoder's argmax) is the
+  same: on the thought distribution, token identity kept, the
+  prompt-specific residual swapped. A (slot, token) no other prompt shares
+  keeps its own thought; ``coverage`` reports the swapped fraction.
+- ``residual_swap``: every slot fed c(z) + (z_f - c(z_f)), its own nearest
+  token's prototype c(z) plus the residual of the ``foreign`` prompt's
+  thought z_f: token identity kept at a typical magnitude, the non-token
+  residual swapped (``token_kept`` reports how often the argmax survives).
+  Neither swap re-runs the thoughts: both feed the control's (open loop).
+  "Token" is the decoder's prototype geometry, which ``--train-decoder``
+  checkpoints move away from the encoder's anchor.
 - ``std_x{s}`` (``STD_SCALES``): every draw, thoughts and answers, at s
   times the policy's sigma(h) on the same noise (sampled runs only): the
   outcome's sensitivity to the exploration scale at fixed weights.
 
 Every Gaussian draw is still taken under an ablation, so the answer draws
 are the control's (common random numbers): each paired difference is the
-ablation's effect at these weights, with no trajectory variance. The
-bootstrap over questions (module-stratified) is the whole uncertainty;
-each module's own effect is reported too.
+ablation's effect at these weights, without the noise both share (the
+noise-by-intervention interaction remains, inside the question
+bootstrap). The module-stratified bootstrap over questions is the
+uncertainty; each module's own effect is reported too, uncorrected.
+``PRIMARY`` contrasts (deterministic and sampled) carry Holm-adjusted
+bootstrap p-values; every other contrast and module is exploratory.
+
+What this can show: whether answers depend on the thoughts, on their
+prompt-specific content, and on more than their token identity. It cannot
+show that the thoughts compute: ``zero`` and ``no_think`` are off the RL
+distribution (``no_think`` also shifts the answer's positions by K), and
+``foreign`` injects misleading content.
 """
 
 from __future__ import annotations
@@ -59,7 +76,8 @@ from .runs import sha256_file
 
 SCHEMA = "latent_think_necessity/v2"
 DERANGEMENT_SEED = 0
-PROJECTION_SEED = 1
+SWAP_SEED = 1
+PRIMARY = ("mean", "panel_mean", "foreign", "token_swap", "residual_swap", "no_think")
 STD_SCALES = (0.5, 2.0)
 
 
@@ -123,16 +141,56 @@ def thoughts(ro) -> torch.Tensor:
     return ro.actions()[0][:, :ro.think]
 
 
-def projections(decoder, z: torch.Tensor, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """(..., k) thoughts -> their token projections (the nearest prototype:
-    the prototype decoder's argmax) and the magnitude control: each thought
-    moved as far as its projection, in a uniformly random direction
-    (``seed``)."""
-    projected = decoder.prototypes.float()[decoder(z).argmax(-1)]
-    gen = torch.Generator(device=z.device).manual_seed(seed)
-    direction = torch.randn(z.shape, device=z.device, generator=gen)
-    direction = direction / direction.norm(dim=-1, keepdim=True)
-    return projected, z + (projected - z).norm(dim=-1, keepdim=True) * direction
+def nearest_tokens(decoder, z: torch.Tensor) -> torch.Tensor:
+    """(..., k) latents -> (...) their nearest prototype's token (the
+    prototype decoder's argmax)."""
+    return decoder(z).argmax(-1)
+
+
+def token_swap_sources(tokens: np.ndarray, draws: int, seed: int) -> np.ndarray:
+    """(R, K) nearest tokens of R = prompts x ``draws`` rows (prompt-major)
+    -> (R, K) source row per row and slot: a random derangement within each
+    (draw index, slot, token) class, whose rows are distinct prompts; a
+    class of one keeps its own row."""
+    rows, slots = tokens.shape
+    rng = np.random.default_rng(seed)
+    source = np.repeat(np.arange(rows)[:, None], slots, 1)
+    draw = np.arange(rows) % draws
+    for s in range(slots):
+        keys = draw * (int(tokens.max()) + 1) + tokens[:, s]
+        order = np.argsort(keys, kind="stable")
+        bounds = np.flatnonzero(np.diff(keys[order])) + 1
+        for members in np.split(order, bounds):
+            if len(members) > 1:
+                perm = rng.permutation(members)
+                source[perm, s] = np.roll(perm, -1)
+    return source
+
+
+def residual_swap(decoder, z: torch.Tensor, z_foreign: torch.Tensor) -> torch.Tensor:
+    """c(z) + (z_f - c(z_f)): each latent's nearest prototype plus the
+    foreign latent's residual from its own."""
+    protos = decoder.prototypes.float()
+    return protos[nearest_tokens(decoder, z)] + z_foreign - protos[nearest_tokens(decoder, z_foreign)]
+
+
+def token_stats(decoder, z: torch.Tensor, answers: torch.Tensor, answer_tokens: torch.Tensor,
+                answer_valid: torch.Tensor) -> dict:
+    """Per slot of (R, K, k) thoughts: their nearest tokens' distinct count,
+    entropy (nats) and modal share over the rows, and the mean distance to
+    the nearest prototype; for scale, the answer latents' mean distance to
+    their decoded token's prototype."""
+    protos = decoder.prototypes.float()
+    tokens = nearest_tokens(decoder, z)
+    out = {"slots": []}
+    for s in range(z.shape[1]):
+        _, counts = tokens[:, s].unique(return_counts=True)
+        p = counts.double() / counts.sum()
+        out["slots"].append({"distinct": int(len(counts)), "entropy": float(-(p * p.log()).sum()),
+                             "modal_share": float(p.max()),
+                             "distance": float((z[:, s] - protos[tokens[:, s]]).norm(dim=-1).mean())})
+    out["answer_distance"] = float((answers - protos[answer_tokens]).norm(dim=-1)[answer_valid].mean())
+    return out
 
 
 class ScaledStd(torch.nn.Module):
@@ -165,9 +223,11 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     source = torch.as_tensor(derangement(n, DERANGEMENT_SEED), device=device)
     every = torch.ones(slots, dtype=torch.bool, device=device)
     if not hasattr(decoder, "prototypes"):
-        raise SystemExit("the token projection reads a prototype decoder")
-    names = (["control", "mean", "answer_mean", "zero", "foreign"] + [f"foreign_slot{j}" for j in range(slots)]
-             + ["no_think", "project", "project_matched"] + [f"std_x{s:g}" for s in STD_SCALES])
+        raise SystemExit("the token swaps read a prototype decoder")
+    names = (["control", "mean", "answer_mean", "panel_mean", "zero", "foreign"]
+             + [f"foreign_slot{j}" for j in range(slots)]
+             + ["no_think", "token_swap", "residual_swap"] + [f"std_x{s:g}" for s in STD_SCALES])
+    diagnostics = {}
     out = {c: {k: [] for k in ("answer", "reward", "length", "ended", "sampled_answers", "sampled_rewards",
                                "sampled_ended")} for c in names}
     vocab = episodes.vocab
@@ -201,8 +261,24 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         record(f"foreign_slot{j}", env.rollout(actor, decoder, episodes, think_forced=det_thoughts[source],
                                                think_override=one_hot(j)), 1)
     record("no_think", plain.rollout(actor, decoder, episodes), 1)
-    for c, forced in zip(("project", "project_matched"), projections(decoder, det_thoughts, PROJECTION_SEED)):
-        record(c, env.rollout(actor, decoder, episodes, think_forced=forced, think_override=every), 1)
+
+    def swaps(z: torch.Tensor, z_foreign: torch.Tensor, draws: int, seed: int, key: str):
+        """(panel mean, token swap, residual swap) thoughts of (R, K, k) ``z``."""
+        tokens = nearest_tokens(decoder, z)
+        src = torch.as_tensor(token_swap_sources(tokens.cpu().numpy(), draws, seed), device=device)
+        swapped = z[src, torch.arange(slots, device=device)]
+        residual = residual_swap(decoder, z, z_foreign)
+        diagnostics[key] = {"token_swap_coverage": float((src != torch.arange(len(z), device=device)[:, None])
+                                                          .double().mean()),
+                            "residual_swap_token_kept": float((nearest_tokens(decoder, residual) == tokens)
+                                                              .double().mean())}
+        return z.mean(0, keepdim=True).expand_as(z), swapped, residual
+
+    for c, forced in zip(("panel_mean", "token_swap", "residual_swap"),
+                         swaps(det_thoughts, det_thoughts[source], 1, SWAP_SEED, "deterministic")):
+        record(c, env.rollout(actor, decoder, episodes, think_forced=forced.contiguous(), think_override=every), 1)
+    answer_tokens = nearest_tokens(decoder, det.latents)
+    diagnostics["thought_tokens"] = token_stats(decoder, det_thoughts, det.latents, answer_tokens, det.valid)
 
     # The policy draws: the control first (the foreign thoughts' source), chunk by chunk on the bench's seeds.
     chunks = [np.arange(s, min(s + BENCH_CHUNK, n)) for s in range(0, n, BENCH_CHUNK)]
@@ -220,6 +296,11 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         ro = sample(env, c, episodes.select(idx))
         drawn[idx] = thoughts(ro).view(len(idx), samples, slots, -1)
         record("control", ro, samples)
+    # The sampled swaps over the whole panel's draws (classes span chunks), prompt-major rows.
+    flat = drawn.reshape(n * samples, slots, -1)
+    sampled_mean, sampled_token, sampled_residual = (
+        x.reshape(n, samples, slots, -1) for x in swaps(flat, drawn[source].reshape(n * samples, slots, -1),
+                                                        samples, SWAP_SEED + 1, "sampled"))
     for c, idx in enumerate(chunks):
         part = episodes.select(idx)
         foreign = drawn[source[torch.as_tensor(idx, device=device)]].reshape(len(idx) * samples, slots, -1)
@@ -230,12 +311,14 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         for j in range(slots):
             record(f"foreign_slot{j}", sample(env, c, part, think_forced=foreign, think_override=one_hot(j)), samples)
         record("no_think", sample(plain, c, part, burn=True), samples)
-        own = drawn[torch.as_tensor(idx, device=device)].reshape(len(idx) * samples, slots, -1)
-        for name, forced in zip(("project", "project_matched"), projections(decoder, own, PROJECTION_SEED + 1 + c)):
-            record(name, sample(env, c, part, think_forced=forced, think_override=every), samples)
+        at = torch.as_tensor(idx, device=device)
+        for name, forced in (("panel_mean", sampled_mean), ("token_swap", sampled_token),
+                             ("residual_swap", sampled_residual)):
+            record(name, sample(env, c, part, think_forced=forced[at].reshape(len(idx) * samples, slots, -1),
+                                think_override=every), samples)
         for s in STD_SCALES:
             record(f"std_x{s:g}", sample(env, c, part, scale=s), samples)
-    return out
+    return out, diagnostics
 
 
 METRICS = ("deterministic", "sampled", "pass_at_samples")
@@ -243,7 +326,9 @@ METRICS = ("deterministic", "sampled", "pass_at_samples")
 
 def paired(a: dict, b: dict, modules: list[str], rng: np.random.Generator, draws: int = 2000) -> dict:
     """a - b per question (det, sampled mean, pass@k), module-stratified
-    bootstrap 95%; ``modules`` each module's own mean and bootstrap 95%."""
+    bootstrap 95% and two-sided bootstrap p-value (the share of resampled
+    means on the far side of 0, doubled, with the +1 correction);
+    ``modules`` each module's own mean and bootstrap 95%."""
     def per_question(d):
         s = np.asarray(d["sampled_rewards"], dtype=np.float64)
         return np.stack([np.asarray(d["reward"], dtype=np.float64), s.mean(1), (s.max(1) > 0).astype(np.float64)], 1)
@@ -256,13 +341,25 @@ def paired(a: dict, b: dict, modules: list[str], rng: np.random.Generator, draws
     weights = np.asarray([len(v) for v in strata], dtype=np.float64) / len(diff)
     boots = np.einsum("m,mdj->dj", weights, np.stack(per))
     lo, hi = np.percentile(boots, [2.5, 97.5], 0)
-    out = {name: {"mean": float(diff[:, j].mean()), "lo": float(lo[j]), "hi": float(hi[j])}
+    tail = np.minimum((boots <= 0).sum(0), (boots >= 0).sum(0))
+    p = np.minimum(1.0, 2 * (tail + 1) / (draws + 1))
+    out = {name: {"mean": float(diff[:, j].mean()), "lo": float(lo[j]), "hi": float(hi[j]), "p": float(p[j])}
            for j, name in enumerate(METRICS)}
     out["modules"] = {}
     for m, v, b in zip(names, strata, per):
         mlo, mhi = np.percentile(b, [2.5, 97.5], 0)
         out["modules"][m] = {name: {"mean": float(v[:, j].mean()), "lo": float(mlo[j]), "hi": float(mhi[j])}
                              for j, name in enumerate(METRICS)} | {"questions": len(v)}
+    return out
+
+
+def holm(p: dict) -> dict:
+    """Holm step-down adjusted p-values of a family {name: p}."""
+    order = sorted(p, key=p.get)
+    out, running = {}, 0.0
+    for i, name in enumerate(order):
+        running = max(running, min(1.0, (len(order) - i) * p[name]))
+        out[name] = running
     return out
 
 
@@ -283,7 +380,7 @@ def main(argv=None):
         plain = TextEnv(pre.env.corpus, pre.env.max_answer)
         corpus = env.corpus
         episodes = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, env.slots).panel(args.per_module, 0)
-        out = decide_all(actor, std, decoder, env, plain, episodes, args.samples, seed, decode_sample)
+        out, diagnostics = decide_all(actor, std, decoder, env, plain, episodes, args.samples, seed, decode_sample)
         if label in args.reference:
             ref = [json.loads(line) for line in open(args.reference[label])]
             got = out["control"]
@@ -294,7 +391,8 @@ def main(argv=None):
                 raise SystemExit(f"{label}: the control does not reproduce {args.reference[label]}")
         rng = np.random.default_rng(0)
         report = {"path": path, "sha256": digest, "iteration": iteration, "slots": slots,
-                  "decode_sample": decode_sample, "reference_reproduced": label in args.reference, "conditions": {}}
+                  "decode_sample": decode_sample, "reference_reproduced": label in args.reference,
+                  "diagnostics": diagnostics, "conditions": {}}
         with open(args.run_dir / f"outcomes_{label}.jsonl", "w") as f:
             for i in range(len(episodes)):
                 f.write(json.dumps({"module": episodes.modules[i], "question": episodes.questions[i],
@@ -311,6 +409,9 @@ def main(argv=None):
                   f"pass {metrics['pass_at_samples']:.4f}" + ("" if delta is None else "  minus control " + " ".join(
                       f"{k} {delta[k]['mean']:+.4f} [{delta[k]['lo']:+.4f}, {delta[k]['hi']:+.4f}]" for k in METRICS)),
                   flush=True)
+        family = {f"{c}/{m}": report["conditions"][c]["minus_control"][m]["p"] for c in PRIMARY
+                  for m in ("deterministic", "sampled")}
+        report["primary_holm"] = holm(family)
         summary["checkpoints"][label] = report
         (args.run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 
