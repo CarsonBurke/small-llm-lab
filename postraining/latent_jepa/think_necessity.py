@@ -86,7 +86,8 @@ def parse_args(argv=None):
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--pretrain", type=Path, required=True, help="the RL runs' parent pretraining final.pt")
     ap.add_argument("--checkpoint", action="append", required=True,
-                    help="label=path of a latent RL latest.pt / final.pt, or label=parent (the pretrained "
+                    help="label=path of a latent RL latest.pt or milestone_iter{N}.pt (final.pt keeps the actor "
+                         "under 'model', not 'actor'), or label=parent (the pretrained "
                          "model with --initial-std)")
     ap.add_argument("--reference", action="append", default=[],
                     help="label=path of the run's outcomes_dev_iter*.jsonl at the checkpoint's iteration: "

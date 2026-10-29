@@ -502,7 +502,8 @@ def load_probe(args, device) -> SimpleNamespace:
 
     state, digest = load_parent(args.checkpoint)
     if "contract" not in state or "actor" not in state:
-        raise SystemExit("the probe reads a latest.pt-format checkpoint (final.pt holds no contract)")
+        raise SystemExit("the probe reads a latest.pt or milestone_iter{N}.pt (final.pt keeps the actor "
+                         "under 'model', not 'actor')")
     contract = state["contract"]
     if contract.get("value", {}).get("schema") != CRITIC_SCHEMA:
         raise SystemExit("the checkpoint has no own-backbone q critic")
