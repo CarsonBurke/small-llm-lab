@@ -180,3 +180,12 @@ def test_kl_spread_tags_equal_the_eager_reads_bitwise(density):
     deferred, eager = resolve(kl_spread_tags(terms)), eager_kl_spread_tags(terms)
     assert list(deferred) == list(eager) and deferred == eager
     assert bool(eager) == bool(valid.any())
+
+
+def test_answer_steps_rejects_a_rollout_without_steps():
+    """The rollouts trim to the last step's width on the host, so zero steps fail up front."""
+    from postraining.latent_jepa.text import _answer_steps
+
+    assert _answer_steps([3, 5], 8, 10) == 5
+    with pytest.raises(ValueError, match="at least one answer step"):
+        _answer_steps([3, 5], 8, 0)

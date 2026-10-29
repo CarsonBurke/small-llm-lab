@@ -436,6 +436,9 @@ def _answer_steps(lengths: list[int], max_len: int, max_answer: int) -> int:
     token j sits at position last + 1 + j (last = length - 1), so a row has
     room for max_len - 1 - last tokens and stops at its own window end (rows
     run until the roomiest one is done)."""
+    if max_answer < 1:
+        # Zero steps used to fail on the empty trim's device read; the host-side width needs a step.
+        raise ValueError("a rollout takes at least one answer step")
     room = [max_len - n for n in lengths]
     if min(room) < 1:
         raise ValueError(f"a prompt fills the {max_len}-position window")
