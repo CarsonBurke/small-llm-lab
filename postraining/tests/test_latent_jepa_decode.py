@@ -111,7 +111,7 @@ def test_a_step_matches_the_dict_cache_predict_on_fixed_inputs():
             close(logits.log_softmax(-1), ref.log_softmax(-1), f"log probs step {j}")
 
 
-def test_the_static_caches_refuse_to_run_past_the_window():
+def test_the_static_caches_refuse_to_run_past_their_columns():
     model, _ = model_and_decoder(max_len=16)
     tokens, key_valid, positions = _left_pad([[1] * 15], V.PAD, "cpu")
     with torch.no_grad():
@@ -120,15 +120,36 @@ def test_the_static_caches_refuse_to_run_past_the_window():
         dec = StaticDecoder(model, 1)
         dec.load(caches, key_valid)
         dec.step(torch.zeros(1, 1, model.cfg.latent_dim), positions[:, -1:])
-        with pytest.raises(ValueError, match="window"):
+        with pytest.raises(ValueError, match="columns"):
             dec.step(torch.zeros(1, 1, model.cfg.latent_dim), positions[:, -1:])
 
 
-def test_a_decoder_is_kept_per_model_and_row_count():
+def test_a_decoder_is_kept_per_model_row_count_and_column_bucket():
     model, _ = model_and_decoder()
-    assert static_decoder(model, 4) is static_decoder(model, 4)
-    assert static_decoder(model, 4) is not static_decoder(model, 5)
-    assert static_decoder(model_and_decoder()[0], 4) is not static_decoder(model, 4)
+    window = model.cfg.max_len
+    assert static_decoder(model, 4, 10) is static_decoder(model, 4, window)
+    assert static_decoder(model, 4, 10).length == window
+    assert static_decoder(model, 4, 10) is not static_decoder(model, 5, 10)
+    assert static_decoder(model_and_decoder()[0], 4, 10) is not static_decoder(model, 4, 10)
+    longer = static_decoder(model, 4, window + 1)
+    assert longer.length > window and longer.length % 32 == 0 and longer is static_decoder(model, 4, longer.length)
+
+
+@pytest.mark.parametrize("think", [False, True])
+def test_a_padded_batch_may_write_more_columns_than_the_window(think):
+    """Rows are left-padded to the longest prompt and each stops at its own
+    window end, so a short row keeps stepping after the batch's columns
+    pass ``max_len``: the static buffers must hold them, as the dict
+    caches do."""
+    from postraining.tests.test_latent_jepa_text import _never_answers, episodes
+    torch.manual_seed(5)
+    model = LatentModel(LatentConfig(**{**SMALL, "max_len": 32})).eval()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False)
+    eps = episodes(["What is 1 + 2 + 3?", "x"], ["15", "y"])
+    runs = [episode_rollout(model, _never_answers(16), eps, slots=2, max_answer=12, std=std, think=think, group=2,
+                            generator=torch.Generator().manual_seed(6), static_kv=static) for static in (True, False)]
+    assert runs[0].prompt_tokens.shape[1] + runs[0].tokens.shape[1] - 1 > model.cfg.max_len
+    compare(*runs)
 
 
 # -- CUDA: the captured graph (through mlq) ------------------------------------

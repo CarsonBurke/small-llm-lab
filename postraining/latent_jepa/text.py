@@ -620,6 +620,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     # One-latent steps run on static caches (``decode.StaticDecoder``, a CUDA graph replay each) unless
     # the loop expands its rows mid-run (a branch point past step 0), which dict caches serve.
     static = static_kv and branch_at <= 0
+    columns = tokens.shape[1] + steps - 1  # the prompt's, then every answer step's but the last
     dec = None
     if think:
         plain = model.encode(torch.cat([tokens[:, :cols.start], tokens[:, cols.stop:]], 1))
@@ -640,7 +641,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         mu, h = model.predict(e[:, :head], caches=caches, positions=positions[:, :head],
                               mask=padded_mask(key_valid[:, :head]))
         if static:
-            dec = static_decoder(model, rows)
+            dec = static_decoder(model, rows, columns)
             dec.load(caches, key_valid[:, :head])
         for s, t in enumerate(range(cols.start, cols.stop)):
             mu, h = mu[:, -1].float(), h[:, -1]
@@ -716,7 +717,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         step_positions = (last + j + 1).clamp(max=model.cfg.max_len - 1)[:, None]
         if static:
             if dec is None:  # the prompt was prefilled into the dict caches (and expanded at step 0)
-                dec = static_decoder(model, rows)
+                dec = static_decoder(model, rows, columns)
                 dec.load(caches, key_valid)
             mu, h = dec.step(fed[:, None], step_positions)
         else:

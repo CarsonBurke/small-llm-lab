@@ -5,8 +5,9 @@ A free rollout feeds one latent per step through ``LatentModel.predict``
 with growing key/value caches. Eagerly, each step concatenates every
 layer's cache (a copy of the whole cache per step) and launches some sixty
 small kernels, so the rollout is bound by the host's launch rate rather
-than by the device. ``StaticDecoder`` keeps the caches in fixed buffers of
-the model's full window (``cfg.max_len`` keys) and
+than by the device. ``StaticDecoder`` keeps the caches in fixed buffers
+(``length`` key columns: the model's window, or more when a left-padded
+batch needs more columns than that, see ``static_decoder``) and
 
 - runs a multi-latent chunk (the prompt's tail after the thinking slots)
   eagerly into the buffers, attending to exactly the keys written so far
@@ -17,7 +18,7 @@ the model's full window (``cfg.max_len`` keys) and
   (unwritten columns are masked out).
 
 Every kernel of a step is the eager one at the eager shapes, except the
-step's attention: it reads all ``max_len`` keys with the unwritten ones
+step's attention: it reads all ``length`` keys with the unwritten ones
 masked, as two batched products and a masked softmax (``StaticKV.attend``)
 instead of SDPA's memory-efficient kernel over exactly the written keys.
 A masked key's softmax weight is exactly zero, so the step's output
@@ -65,7 +66,7 @@ class StaticKV:
             return kb, vb
         end = o.filled + t
         if end > kb.shape[2]:
-            raise ValueError("the rollout ran past the model's window")
+            raise ValueError("the rollout ran past the decoder's columns")
         kb[:, :, o.filled:end] = k
         vb[:, :, o.filled:end] = v
         return kb[:, :, :end], vb[:, :, :end]
@@ -83,22 +84,23 @@ class StaticKV:
 
 
 class StaticDecoder:
-    """Static caches and the captured one-latent step for ``model`` at
-    ``rows`` rows (see the module docstring). ``load`` fills the buffers
-    from a prefilled rollout's dict caches; ``chunk`` and ``step`` then
-    continue it."""
+    """Static caches of ``length`` key columns and the captured one-latent
+    step for ``model`` at ``rows`` rows (see the module docstring). ``load``
+    fills the buffers from a prefilled rollout's dict caches; ``chunk`` and
+    ``step`` then continue it."""
 
-    def __init__(self, model, rows: int):
+    def __init__(self, model, rows: int, length: int | None = None):
         cfg = model.cfg
+        length = cfg.max_len if length is None else length
         blocks = model.predictor.blocks
         p = next(model.parameters())
         heads = blocks[0].heads
-        shape = (rows, heads, cfg.max_len, cfg.dim // heads)
+        shape = (rows, heads, length, cfg.dim // heads)
         self.model_ref = weakref.ref(model)
-        self.rows, self.length, self.device = rows, cfg.max_len, p.device
+        self.rows, self.length, self.device = rows, length, p.device
         self.k = [torch.zeros(shape, dtype=p.dtype, device=p.device) for _ in blocks]
         self.v = [torch.zeros(shape, dtype=p.dtype, device=p.device) for _ in blocks]
-        self.mask = torch.zeros(rows, cfg.max_len, dtype=torch.bool, device=p.device)
+        self.mask = torch.zeros(rows, length, dtype=torch.bool, device=p.device)
         self.at = torch.zeros(1, dtype=torch.long, device=p.device)
         self.layers = [StaticKV(self, i) for i in range(len(blocks))]
         self.filled, self.stepping = 0, False
@@ -181,7 +183,7 @@ class StaticDecoder:
         ...). On CUDA a graph replay; its outputs are the graph's buffers,
         overwritten by the next step (copy what must outlive it)."""
         if self.filled >= self.length:
-            raise ValueError("the rollout ran past the model's window")
+            raise ValueError("the rollout ran past the decoder's columns")
         model = self.model_ref()
         self.fed.copy_(fed)
         self.positions.copy_(positions)
@@ -201,10 +203,19 @@ class StaticDecoder:
 _DECODERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
-def static_decoder(model, rows: int) -> StaticDecoder:
-    """The model's ``StaticDecoder`` for ``rows`` rows, kept with the model
-    (one capture per row count: the training batch, and the bench's)."""
+COLUMN_BUCKET = 32
+
+
+def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
+    """The model's ``StaticDecoder`` for ``rows`` rows and a rollout that
+    writes up to ``columns`` key columns, kept with the model. Rows are
+    left-padded to the batch's longest prompt and each row stops at its
+    own window end, so a batch can write more columns than the window
+    (``cfg.max_len``) holds positions: the buffers hold the window, or
+    ``columns`` rounded up to ``COLUMN_BUCKET`` past it. One capture per
+    (rows, length): the training batch, the bench's, and rare long batches."""
+    length = max(model.cfg.max_len, -(-columns // COLUMN_BUCKET) * COLUMN_BUCKET)
     per = _DECODERS.setdefault(model, {})
-    if rows not in per:
-        per[rows] = StaticDecoder(model, rows)
-    return per[rows]
+    if (rows, length) not in per:
+        per[rows, length] = StaticDecoder(model, rows, length)
+    return per[rows, length]
