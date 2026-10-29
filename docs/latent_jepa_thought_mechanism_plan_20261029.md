@@ -51,7 +51,7 @@ snapshots at priority 9.
 | `parent` | `ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt` (sha c831299b…) | 0 | ThoughtStd zero-init at 0.1, think 8 |
 | `r15412_i7500` | `…maxrl_backboneq_normuon_mwarm_v1_20261028/latest.pt` (sha 78253d62…) | 7500 | culled; final.pt also exists |
 | `r15438_i12000` | `…maxrl_group_nocritic_normuon_mwarm_v1_20261029/latest.pt` (sha 089da5a5…) | 12000 | |
-| `r15482_iN` | `…group_nocritic_stdpathwise_normuon_mwarm_v1_20261029/latest.pt` | 1500 at planning time | still running; a byte copy is snapshotted with its sha before queueing |
+| `r15482_i1500` | byte copy `ljepa_mech_inputs_20261029/r15482_latest_iter1500.pt` of `…stdpathwise…/latest.pt` | 1500 | **historical, retired estimator, iteration 1500** (sigma-pathwise is retired by the no-BPTT rule); descriptive only, excluded from every primary contrast |
 
 **No early or mid checkpoints exist for these runs.**
 - `rl.py` overwrites `latest.pt` at every bench (every 500 iterations) and
@@ -68,10 +68,12 @@ snapshots at priority 9.
     state: about 20 MB each, about 0.2 GB per run) with its `.sha256`, recorded
     in `metrics.jsonl`.
   - It is a 15-line change at the `run.save(latest_state(), "latest.pt")` bench
-    site. I have not implemented it, because `rl.py` is under active edit on the
-    perf branch and the lead should decide.
-- 15482 (std-pathwise) contributes a young checkpoint of a *different* run.
-  It is not an early point of 15438, and it is treated as its own lineage.
+    site. The lead approved it as a proposal and will route it to the perf
+    branch owner. This study does not touch `rl.py`.
+- 15482 is **historical, retired estimator, iteration 1500**. It is not an
+  early point of 15438, and it is excluded from every primary contrast.
+  Mechanism claims about the default recipe rest on parent against
+  15412/15438 only.
 
 ## 2. Known facts and what they constrain
 
@@ -388,7 +390,9 @@ set:
      only causal tests speak to it.
   5. *Parent against RL*: the same variable and column.
 - **Report:** test accuracy with bootstrap CIs over prompts, selectivity, and
-  rank-r curves. Per-variable subspaces (the row spaces of the probe weights,
+  rank-r curves. The train-set N is reported next to every accuracy, per
+  (module, column, layer). The rank-r curves use the same held-out splits as
+  the full probe. Per-variable subspaces (the row spaces of the probe weights,
   orthonormalised) are exported for step 5.
 
 ### 5.3 Causal tests (step 5, the core)
@@ -409,6 +413,11 @@ Common design:
   probe-derived r-dim subspace (no fitting against the counterfactual), or a
   DAS rotation fit on a training split of pairs and evaluated on held-out pairs
   and templates.
+  - Probe-derived subspaces are the **primary** arm; DAS is **secondary**.
+  - Required DAS control: the same DAS fit on **shuffled-counterfactual
+    pairs**, at the same rank and with the same optimizer budget (DAS can find
+    spurious subspaces in high dimension).
+  - DAS is evaluated only on held-out pairs and held-out templates.
 - All later thoughts are re-drawn from the patched state (consistent
   recomputation).
 - Outcome categories: the exact answer under each hypothesis (§4), recipient
@@ -452,6 +461,16 @@ Common design:
     clean step produces the next thought, and the donor step writes the cache.
   - **Recurrence-only**: the clean K/V at j, with later thoughts drawn from the
     donor-consumed state.
+  - **Readout-KV-only** (separates path i from path ii): the donor K/V at
+    slot j is visible only to the closer and answer queries (`</think>`,
+    `<answer>`, answer steps). Later slots attend to the clean K/V at j, and
+    the recurrence is clean. This is implemented as two key copies at j: the
+    attention mask routes slot queries to the clean copy and readout queries
+    to the donor copy.
+  - **Slot-KV-only** (the complement): later slots see the donor K/V at j,
+    and the readout sees the clean K/V. The recurrence is clean.
+  - KV-SCRATCH requires the effect to be carried by readout-KV-only. If
+    slot-KV-only carries it instead, the result is "re-read by later slots".
   - **Knockout**: the attention mask removes key j for all later queries, with
     the rest recomputed.
   - **Latest-only**: each query sees only the most recent slot key, and the
@@ -493,6 +512,19 @@ Common design:
   RL trained the encoder, the decoder and the predictor jointly. They are
   reported only as a descriptive bound, never as evidence of where a
   computation lives.
+
+### 5.3a Pre-registration before each causal job
+
+Before each causal job is queued, this section records:
+- its primary contrasts and their count (the Holm family);
+- the clean-correct recipient N per family;
+- the minimum detectable effect (paired, two-sided α = 0.05 after Holm, power
+  0.8) at that N.
+
+A family whose MDE is larger than the effect size plausible from necessity v2
+(§2) is labelled **underpowered** in advance. A ledger status of "supported"
+requires the exact-counterfactual rate to beat both the random-subspace and
+the matched-magnitude controls under Holm.
 
 ### 5.4 Constraint: no BPTT across thinking steps
 
