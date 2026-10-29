@@ -68,10 +68,14 @@ def test_null_interventions_change_nothing(setup):
             assert torch.equal(out["thought_means"], base["thought_means"]), (mode, slot)
     for mode in ("kv_readout", "kv_slots"):
         # Two identical key copies, one masked per audience: equal up to the
-        # attention kernel's reduction order over the longer key row.
+        # attention kernel's reduction order over the longer key row, compounded
+        # over the later slots. The bound is the scale of two exactly equivalent
+        # paths elsewhere (mech_capture's teacher-forced against incremental think
+        # means: 2e-5 to 3.8e-4 on these checkpoints); C3 measures its effects
+        # against this donor = clean run, not against the plain run.
         for slot in (2, 5):
             out = run(setup, plan=PathPlan(mode, slot, base["thoughts"][:, slot].clone()))
-            assert (out["thought_means"] - base["thought_means"]).abs().max() < 1e-4, (mode, slot)
+            assert (out["thought_means"] - base["thought_means"]).abs().max() < 1e-3, (mode, slot)
             agree = np.mean([a == b for a, b in zip(out["answers"], base["answers"])])
             assert agree >= 0.98, (mode, slot, agree)
 
