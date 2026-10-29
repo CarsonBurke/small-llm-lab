@@ -1955,10 +1955,15 @@ def main(argv=None):
         torch.cuda.synchronize()
         collect_seconds = time.perf_counter() - start
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
+        # MaxRL's coefficients read only the pool's success probabilities: computed (and their range
+        # checked, a host read) here, while the device queue holds just the pool's telemetry.
+        maxrl = maxrl_coefficients(success, args.group) if args.estimator == "score" and args.objective == "maxrl" \
+            else None
         gold = env.gold_sequences(prompts, device) if args.estimator == "sft" else None
         advantage = None
         if args.arm == "latent":
-            target = env.targets(prompts, args.group, device)
+            # The answer symbols only the pathwise estimator and the critic read.
+            target = env.targets(prompts, args.group, device) if args.estimator == "pathwise" or critic else None
             action_valid = ro.actions()[3]
             region = ro.region if args.credit_region == "think" else torch.ones_like(action_valid)
             support = None
@@ -2001,7 +2006,6 @@ def main(argv=None):
 
         decoder_weight = None
         if args.estimator == "score":
-            maxrl = maxrl_coefficients(success, args.group) if args.objective == "maxrl" else None
             if maxrl is not None:
                 # Algorithm 1's conditional expectation given the latents: each row's trajectory
                 # coefficient N a_i = N c_i (q_i - m_i) on every action (the sum convention under

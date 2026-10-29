@@ -27,6 +27,7 @@ import torch
 from torch import Tensor, nn
 
 from .model import LatentConfig, LatentModel, Transformer, padded_layout
+from .telemetry import to_device
 
 IGNORE = -1
 
@@ -68,7 +69,7 @@ class AnswerCodec:
                     raise ValueError(f"{self.name} answer symbol outside the alphabet")
                 out[i, : len(a)] = torch.tensor(list(a), dtype=torch.long)
                 out[i, len(a)] = self.end
-        return out.to(device)
+        return to_device(out, device)
 
 
 DIGITS = AnswerCodec("digits", 10, 4)  # SumTask: non-negative integers
