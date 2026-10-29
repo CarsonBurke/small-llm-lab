@@ -649,6 +649,41 @@ dropping them now, after seeing which are underpowered, would change the family
 after the fact. A "—" label means only that the lenient ceiling does not rule
 the spec out; it does not mean adequately powered.
 
+**C1 job 1 result (mlq 15516, `postraining/runs/ljepa_mech_c1_job1_20261029`).**
+- Fail-closed checks passed at all three checkpoints. Parity with
+  `env.rollout` was bit-exact (0 answer mismatches, max thought-mean
+  difference 0.0). Every recipient batch reproduced its pool answers. Actual
+  N at r15438 was within 5% of the expected N, and the power labels came out
+  as pre-registered.
+- **No primary contrast rejects. All 20 have Holm p = 1.**
+- The exact-counterfactual rate under the probe swap is 0 to .0024 in every
+  spec at r15438. The 95% upper bounds are .003 to .019, below every MDE.
+- The bound is the issue. The whole-state swap at the site, with a
+  within-module donor, is itself almost never counterfactual: .000 to .0155.
+  It changes the answer in 0.1% to 6% of recipients for place_value, div,
+  add_or_sub and round, and in 23% to 25% for sort. When sort's answer
+  changes, it is to structurally broken lists (duplicates, drops), never the
+  reversed or reordered counterfactual.
+- So at these single pre-registered sites, with later thoughts recomputed, no
+  subspace can carry the variable to the answer, because the whole state does
+  not. Necessity v2's slot-3 foreign-swap effect on place_value (.227) comes
+  from mostly cross-module donors. A within-module whole swap there changes
+  .3% of answers. That effect is module-level content, not the variable.
+- The one non-null subspace effect is non-specific. On place_value digit at
+  r15438, the probe swap changes 14.7% of answers and the matched-magnitude
+  swap 11.3%, against 0.8% for random subspaces and 0.3% for the whole swap.
+  The changed answers are other positions' digits (cf_length 68, cf_left_index
+  54, cf_place 22, cf_digit 3), under matched magnitude too (47, 31, 25, 5).
+  This is a magnitude, off-manifold effect along a position-sensitive
+  direction, not the digit code.
+- Secondary checkpoints (parent, r15412) show the same null. The parent's
+  pv_digit probe gives .021 against random .005 and matched .029.
+- Not tested, and the main open alternative: redundancy across slots. The
+  digit is decodable at slots 1-4, and recomputed later slots can re-derive
+  it from the question. A single-slot swap cannot detect a code that is
+  carried redundantly or re-derived. Multi-slot swaps, or C3's KV-only and
+  readout-KV-only paths, are needed.
+
 ### 5.4 Constraint: no BPTT across thinking steps
 
 - Nothing in this study trains, and nothing propagates gradients backward
@@ -682,17 +717,17 @@ Status ∈ {untested, supported, refuted, inconclusive, underpowered}.
 
 | id | family | prediction | intervention | observation | alternatives | status |
 |---|---|---|---|---|---|---|
-| PV-ptr | place_value | slot code for position k; swapping it → recipient digit at k′ | C1 on z_s / h[l, s], with donors k′ ≠ k and N′ ≠ N | — | readout re-derives k from the question tokens; the swap moves attention nonspecifically | untested |
-| PV-val | place_value | slot code for digit d; swapping it → donor digit | C1 | — | digit copied by the answer readout, thoughts only gate | untested |
-| PV-len | place_value | slot code for length L; swapping it → N[L′−1−k] | C1 | — | length read from the question at the answer | untested |
+| PV-ptr | place_value | slot code for position k; swapping it → recipient digit at k′ | C1 on z_s / h[l, s], with donors k′ ≠ k and N′ ≠ N | C1 job 1: place (slot 1 block4) underpowered and null; left_index (slot 4 block3) cf .0008 (upper .0045), whole-state swap .0008 | readout re-derives k from the question tokens; the swap moves attention nonspecifically | untested |
+| PV-val | place_value | slot code for digit d; swapping it → donor digit | C1 | C1 job 1 (slot 3 input): cf .0024 (upper .0069), whole swap .000; probe and matched swaps change 15% and 11% of answers to other positions' digits (non-specific) | digit copied by the answer readout, thoughts only gate | untested |
+| PV-len | place_value | slot code for length L; swapping it → N[L′−1−k] | C1 | C1 job 1 (slot 0 z): null, underpowered by the necessity ceiling | length read from the question at the answer | untested |
 | PV-none | place_value | swaps leave the answer unchanged | C1, C5 | foreign −25 pp says the thoughts matter for *something* | thoughts as a constant bias needed in-distribution | untested |
 | SORT-rank | sort | rank/π code; donor π′ → recipient elements in π′ order | C1 | — | partial ranks only (first element) | untested |
 | SORT-elim | sort | answer-time elimination; v(remaining) > v(emitted) per step; duplicates from failed elimination | C2 values per answer step, C5 | behavioural duplicates dominate (motivation only) | decoder copy noise | untested |
-| SORT-dir | sort | direction code; swap → exact reversal | C1 with opposite-direction donors | — | direction read from the question at the answer | untested |
+| SORT-dir | sort | direction code; swap → exact reversal | C1 with opposite-direction donors | C1 job 1 (slot 5 h): cf .000 (upper .0084); whole swap changes 25% of answers, all to broken lists, none reversed | direction read from the question at the answer | untested |
 | KTH-sort / KTH-elim / KTH-extreme | kth_biggest | k-code swap → (k′)-th element; slot-wise shrinking frontier; extreme regardless of k | C1, C2, behavioural | — | letter priors | untested |
 | PAIR-bit / PAIR-ans | pair | the swap answer follows f(rel_r, bit_d) or f(rel_d, bit_d) | C1 with mismatched-relation donors | — | thoughts unused (no_think +0.8 pp) | untested |
-| RND-bit / RND-place / RND-copy | round_number | swap → truncated ±ulp; rounded at p′; truncation errors | C1, behavioural | — | — | untested |
-| DIV-reduce / DIV-copy | div | sign swap → negation; divisibility code | C1, behavioural | behavioural "a/b" copies (motivation) | — | untested |
+| RND-bit / RND-place / RND-copy | round_number | swap → truncated ±ulp; rounded at p′; truncation errors | C1, behavioural | behavioural wrong direction .36 against .00; C1 job 1 round_up (slot 3 block1) and exponent (slot 6 h): cf .000 (upper .0063), whole swap cf ≤ .0155 | — | untested |
+| DIV-reduce / DIV-copy | div | sign swap → negation; divisibility code | C1, behavioural | behavioural unreduced a/b .48 against .00; C1 job 1 sign (slot 4 block4): cf .000 (upper .008), whole swap 3.9% changed | — | untested |
 | ADD-col / ADD-copy / ADD-nocarry | add_or_sub | carry code; operand echo; errors at carry columns | probes, behavioural, C1 on sign | — | — | untested |
 | ADD-prefix / ADD-tree | add_sub_multiple | prefix subtotals or sub-expression values decodable beyond the prompt state | probes, behavioural | accuracy 7.4%, thoughts null | intermediates absent in a model that cannot do the task | underpowered (causal) |
 | LIN-collect / LIN-elim / LIN-prior | linear_1d/2d | collected A, B (det) decodable; wrong answers = prior or echo | probes, behavioural | accuracy 12–14%, thoughts null | — | underpowered (causal) |
