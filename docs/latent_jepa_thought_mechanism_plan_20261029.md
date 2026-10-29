@@ -947,8 +947,10 @@ differences positive). The dual-mode nulls changed 0 answers in every module.
     with SLOT01-CONST.
 - **Secondary modules agree:** knockout 16-46%, full_all 4-24%, donor
   answer ≤ 1.5%.
-- **The parent agrees qualitatively:** kv_readout ≈ full, kv_slots smaller,
-  and removal costs as large as or larger than swaps.
+- **The parent agrees on the read path:** kv_readout ≈ full, and kv_slots is
+  smaller. In the parent, though, removal is not uniformly costlier than a
+  swap. In div, pair and closest the readout knockout changes fewer answers
+  than full_all (for example div .287 against .368).
 
 *Reading.*
 - The answer depends on the slot keys being present. It uses several slots
