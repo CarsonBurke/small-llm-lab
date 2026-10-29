@@ -213,6 +213,7 @@ def test_critic_optimizer_routes_like_the_actor():
 
 def test_q_step_with_normuon_moves_every_critic_matrix(envs):
     from postraining.latent_jepa.rl import parse_args, set_matrix_momentum
+    from postraining.latent_jepa.telemetry import resolve
 
     _, env = envs
     model, actor, std, ro = setup(env)
@@ -233,6 +234,7 @@ def test_q_step_with_normuon_moves_every_critic_matrix(envs):
         assert all(p.grad is None for p in critic.parameters())  # freed once stepped
     assert matrix.param_groups[0]["momentum"] == pytest.approx(0.85 + 0.1 / 300)
     assert all(not torch.equal(p, p0) for p, p0 in zip(matrix.param_groups[0]["params"], start))
+    tags = resolve(tags)
     assert tags["q/adam_snr_head"] > 0 and "q/adam_snr_backbone" in tags
 
 

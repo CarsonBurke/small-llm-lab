@@ -197,6 +197,7 @@ from .q_target import TARGETS as Q_TARGETS, q_loss
 from .report_credit import action_credit_rows, attach_action_credit
 from .runs import Run, load_parent, rng_state, set_rng_state, sha256_file
 from .sft_onepass import make_plan
+from .telemetry import HostReduce, read, resolve, to_device
 from .text import EpisodeRollout, Episodes, grade, parse_answer, think_columns, think_logits
 
 ESTIMATORS = {"latent": ("pathwise", "score", "sft"), "token": ("score", "sft")}
@@ -822,8 +823,7 @@ def q_step(critic, opt, matrix_opt, c: torch.Tensor, u: torch.Tensor, eps: torch
             o.step()
             o.zero_grad(set_to_none=True)
     # The head's group (``actor_optimizers``' second) apart from the backbone's Adam parameters.
-    tags["q/adam_snr_head"] = adam_snr(opt, head)
-    tags["q/adam_snr_backbone"] = adam_snr(opt, opt.param_groups[0]["params"])
+    tags |= adam_snrs(opt, {"q/adam_snr_head": head, "q/adam_snr_backbone": opt.param_groups[0]["params"]})
     return c.detach(), q.detach()
 
 
@@ -1025,21 +1025,21 @@ def rollout_tags(ro, prompts: Episodes, end_answer: int) -> dict:
     """main's pool tags (``rollout_tensorboard_metrics``): reward, its
     within-group spread, termination and length, overall and per source
     (DeepMind module), plus the mixed-group fraction main leaves to the
-    within-group spread."""
+    within-group spread. Deferred (``telemetry.resolve``)."""
     group = ro.group
     rewards = ro.rewards.float()
     lengths = ro.valid.sum(1).float()
     ended = (ro.tokens == end_answer).any(1).float()
-    parsed = torch.tensor([a is not None for a in ro.answers], dtype=torch.float32, device=rewards.device)
+    parsed = to_device(torch.tensor([a is not None for a in ro.answers], dtype=torch.float32), rewards.device)
 
     def summary(rows: torch.Tensor) -> dict:
         r, n = rewards[rows].view(-1, group), lengths[rows]
         mean = r.mean(1)
-        return {"reward_mean": float(r.mean()), "exact_accuracy": float(r.mean()),
-                "within_group_reward_std": float(r.std(1, unbiased=False).mean()),
-                "mixed_group_fraction": float(((mean > 0) & (mean < 1)).float().mean()),
-                "ended_fraction": float(ended[rows].mean()), "actions_per_trajectory": float(n.mean()),
-                "length_reward_covariance": float(((n - n.mean()) * (rewards[rows] - rewards[rows].mean())).mean())}
+        return {"reward_mean": r.mean(), "exact_accuracy": r.mean(),
+                "within_group_reward_std": r.std(1, unbiased=False).mean(),
+                "mixed_group_fraction": ((mean > 0) & (mean < 1)).float().mean(),
+                "ended_fraction": ended[rows].mean(), "actions_per_trajectory": n.mean(),
+                "length_reward_covariance": ((n - n.mean()) * (rewards[rows] - rewards[rows].mean())).mean()}
 
     every = torch.arange(len(rewards), device=rewards.device)
     whole = summary(every)
@@ -1048,12 +1048,15 @@ def rollout_tags(ro, prompts: Episodes, end_answer: int) -> dict:
             "reward/exact_within_group_std": whole["within_group_reward_std"],
             "reward/mixed_group_fraction": whole["mixed_group_fraction"],
             "reward/ended_fraction": whole["ended_fraction"],
-            "reward/answer_format_fraction": float(parsed.mean()),
+            "reward/answer_format_fraction": parsed.mean(),
             "behavior/actions_per_trajectory": whole["actions_per_trajectory"],
             "behavior/length_reward_covariance": whole["length_reward_covariance"]}
     modules = np.repeat(np.array(prompts.modules), group)
-    for module in sorted(set(prompts.modules)):
-        rows = torch.from_numpy(np.flatnonzero(modules == module)).to(rewards.device)
+    names = sorted(set(prompts.modules))
+    # Every source's rows in one host-to-device copy, each source's a slice of it.
+    picks = [np.flatnonzero(modules == module) for module in names]
+    index = to_device(torch.from_numpy(np.concatenate(picks)), rewards.device).split([len(p) for p in picks])
+    for module, rows in zip(names, index):
         tags |= {f"source/{module}/{key}": value for key, value in summary(rows).items()}
     return tags
 
@@ -1078,21 +1081,21 @@ def thought_tags(ro: Rollout, old_mu: torch.Tensor, old_std: torch.Tensor) -> di
     of the mean log std (zero while the std head is state-independent),
     over every action; under free thinking also the thoughts' own std and
     the spread of the thoughts across the rows of a group (the realized
-    diversity of what each attempt thought)."""
+    diversity of what each attempt thought). Deferred (``telemetry.resolve``)."""
     actions, _, _, v = ro.actions()
     log_std = old_std.log().mean(-1)
     mean_log = masked_mean(log_std, v)
-    tags = {"behavior/thought_component_std": float(masked_mean(old_std.mean(-1), v)),
-            "behavior/thought_sigma_vector": float(masked_mean(old_std.square().sum(-1).sqrt(), v)),
-            "behavior/sampled_noise_norm": float(masked_mean((actions - old_mu).norm(dim=-1), v)),
-            "behavior/thought_log_std_state_spread": float(masked_mean((log_std - mean_log).square(), v).sqrt())}
+    tags = {"behavior/thought_component_std": masked_mean(old_std.mean(-1), v),
+            "behavior/thought_sigma_vector": masked_mean(old_std.square().sum(-1).sqrt(), v),
+            "behavior/sampled_noise_norm": masked_mean((actions - old_mu).norm(dim=-1), v),
+            "behavior/thought_log_std_state_spread": masked_mean((log_std - mean_log).square(), v).sqrt()}
     if ro.think:
         k = ro.think
         thoughts = actions[:, :k].view(-1, ro.group, k, actions.shape[-1])
-        tags |= {"behavior/think_component_std": float(old_std[:, :k].mean()),
-                 "behavior/think_norm": float(actions[:, :k].norm(dim=-1).mean()),
-                 "behavior/think_group_spread": float((thoughts - thoughts.mean(1, keepdim=True)).norm(dim=-1).mean()),
-                 "behavior/think_mean_drift": float((old_mu[:, 1:k] - old_mu[:, :k - 1]).norm(dim=-1).mean())
+        tags |= {"behavior/think_component_std": old_std[:, :k].mean(),
+                 "behavior/think_norm": actions[:, :k].norm(dim=-1).mean(),
+                 "behavior/think_group_spread": (thoughts - thoughts.mean(1, keepdim=True)).norm(dim=-1).mean(),
+                 "behavior/think_mean_drift": (old_mu[:, 1:k] - old_mu[:, :k - 1]).norm(dim=-1).mean()
                  if k > 1 else 0.0}
     return tags
 
@@ -1151,7 +1154,9 @@ def actor_optimizers(actor, params: list, std_params: list, *, optimizer: str, a
 
 def grad_norms(actor, std_head, arm: str, extra: dict | None = None) -> dict:
     """main's ``grad/*``: pre-step gradient norms per parameter group, read
-    from the step's own ``.grad``; ``extra`` adds named parameter lists."""
+    from the step's own ``.grad``; ``extra`` adds named parameter lists.
+    Deferred (``telemetry.resolve``): each group's per-parameter squared
+    norms summed on the host, in parameter order."""
     out = {}
     groups = {name: [p for module in modules for p in getattr(actor, module).parameters()]
               for name, modules in GRAD_GROUPS[arm].items()}
@@ -1159,7 +1164,8 @@ def grad_norms(actor, std_head, arm: str, extra: dict | None = None) -> dict:
         groups["thought_std"] = list(std_head.parameters())
     groups |= extra or {}
     for name, params in groups.items():
-        out[f"grad/{name}"] = math.sqrt(sum(float(p.grad.square().sum()) for p in params if p.grad is not None))
+        out[f"grad/{name}"] = HostReduce(tuple(p.grad.square().sum() for p in params if p.grad is not None),
+                                         lambda squares: math.sqrt(sum(squares)))
     return out
 
 
@@ -1198,20 +1204,25 @@ def baseline_agreement(objective: torch.Tensor, params, control: torch.Tensor) -
             "debug/norm_ratio_score_group": float(mine.norm() / theirs.norm())}
 
 
-def adam_snr(opt, params) -> float:
-    """Mean |m_hat| / sqrt(v_hat) over ``params``."""
-    num, den = 0.0, 0
+def adam_snrs(opt, groups: dict[str, list]) -> dict:
+    """Each named parameter list's mean |m_hat| / sqrt(v_hat), deferred
+    (``telemetry.resolve``); the bias corrections need the step counts on
+    the host, read for every group in one copy."""
     b1, b2 = opt.param_groups[0]["betas"]
-    for p in params:
-        st = opt.state.get(p)
-        if not st or "exp_avg" not in st:
-            continue
-        step = float(st["step"])
-        m = st["exp_avg"] / (1 - b1 ** step)
-        v = st["exp_avg_sq"] / (1 - b2 ** step)
-        num += float((m.abs() / (v.sqrt() + 1e-12)).sum())
-        den += p.numel()
-    return num / max(den, 1)
+    stated = {name: [(p, opt.state[p]) for p in params if opt.state.get(p) and "exp_avg" in opt.state[p]]
+              for name, params in groups.items()}
+    steps = iter(read([torch.as_tensor(st["step"]) for pairs in stated.values() for _, st in pairs]))
+    out = {}
+    for name, pairs in stated.items():
+        parts = []
+        for _, st in pairs:
+            step = next(steps)
+            m = st["exp_avg"] / (1 - b1 ** step)
+            v = st["exp_avg_sq"] / (1 - b2 ** step)
+            parts.append((m.abs() / (v.sqrt() + 1e-12)).sum())
+        den = sum(p.numel() for p, _ in pairs)
+        out[name] = HostReduce(tuple(parts), lambda sums, den=den: sum(sums) / max(den, 1))
+    return out
 
 
 def clip_tags(terms: dict, clip: tuple[float, float], when: str) -> dict:
@@ -1222,18 +1233,17 @@ def clip_tags(terms: dict, clip: tuple[float, float], when: str) -> dict:
     off: r above the band at A > 0, below it at A < 0; an action with A = 0
     has none), and the k3 estimate of KL(old || new) on the sampled actions.
     Uncredited slots are zeroed first, so a padding slot's ratio cannot
-    reach the tags."""
+    reach the tags. Deferred (``telemetry.resolve``)."""
     m = terms["mask"]
     log_ratio, advantage = torch.where(m, terms["log_ratio"], 0.0), terms["advantage"]
     low, high = math.log1p(-clip[0]), math.log1p(clip[1])
     outside = (log_ratio < low) | (log_ratio > high)
     binds = (advantage > 0) & (log_ratio > high) | (advantage < 0) & (log_ratio < low)
     ratio = log_ratio[m].exp()
-    return {f"ratio/{when}_mean": float(ratio.mean()), f"ratio/{when}_max": float(ratio.max()),
-            f"ratio/{when}_min": float(ratio.min()),
-            f"clip/{when}_fraction": float(masked_mean(outside.float(), m)),
-            f"clip/{when}_binding_fraction": float(masked_mean(binds.float(), m)),
-            f"kl/{when}_k3": float(masked_mean(torch.expm1(log_ratio) - log_ratio, m))}
+    return {f"ratio/{when}_mean": ratio.mean(), f"ratio/{when}_max": ratio.max(), f"ratio/{when}_min": ratio.min(),
+            f"clip/{when}_fraction": masked_mean(outside.float(), m),
+            f"clip/{when}_binding_fraction": masked_mean(binds.float(), m),
+            f"kl/{when}_k3": masked_mean(torch.expm1(log_ratio) - log_ratio, m)}
 
 
 KL_QUANTILES = (0.5, 0.9, 0.99)
@@ -1248,20 +1258,21 @@ def kl_spread_tags(terms: dict) -> dict:
     valid actions, for the total and (latent arm) its mean and scale parts,
     the fraction of actions above ``KL_SPIKE`` and the action column of the
     maximum (the K thoughts first, then the answer slots). Under
-    --train-decoder the total also holds the decoder part (answer slots)."""
+    --train-decoder the total also holds the decoder part (answer slots).
+    Deferred (``telemetry.resolve``)."""
     valid = terms["kl_valid"]
     if not valid.any():
         return {}
     parts = terms["kl_actions"]
     v = torch.stack([kl[valid].float() for kl in parts.values()])
-    stats = torch.cat([torch.quantile(v, v.new_tensor(KL_QUANTILES), dim=1).T, v.amax(1, keepdim=True)], 1).tolist()
+    stats = torch.cat([torch.quantile(v, v.new_tensor(KL_QUANTILES), dim=1).T, v.amax(1, keepdim=True)], 1)
     out = {}
     for part, row in zip(parts, stats):
         out |= {f"kl/post_update_action{part}_p{round(100 * p)}": x for p, x in zip(KL_QUANTILES, row)}
         out[f"kl/post_update_action{part}_max"] = row[-1]
     total = parts[""]
-    out["kl/post_update_action_above_spike_fraction"] = float(masked_mean((total > KL_SPIKE).float(), valid))
-    out["kl/post_update_action_max_column"] = int(total.masked_fill(~valid, -math.inf).amax(0).argmax())
+    out["kl/post_update_action_above_spike_fraction"] = masked_mean((total > KL_SPIKE).float(), valid)
+    out["kl/post_update_action_max_column"] = total.masked_fill(~valid, -math.inf).amax(0).argmax()
     return out
 
 
@@ -1826,12 +1837,12 @@ def main(argv=None):
             gold_answers = [a for a in prompts.answers for _ in range(args.group)]
             draw = grade([parse_answer(env.vocab, row) for row in drawn], gold_answers)
             entropy = -(logp.exp() * logp).sum(-1)
-            marginal_tags = {"reward/expected_exact_accuracy": float(expected.mean()),
-                             "reward/expected_within_group_std": float(expected.view(-1, args.group).std(
-                                 1, unbiased=False).mean()),
-                             "reward/sampled_draw_accuracy": float(draw.mean()),
-                             "behavior/answer_horizon_slots": float(ro.valid.sum(1).float().mean()),
-                             "entropy/decoder_mean": float(masked_mean(entropy, ro.valid))}
+            marginal_tags = {"reward/expected_exact_accuracy": expected.mean(),
+                             "reward/expected_within_group_std": expected.view(-1, args.group).std(
+                                 1, unbiased=False).mean(),
+                             "reward/sampled_draw_accuracy": draw.mean(),
+                             "behavior/answer_horizon_slots": ro.valid.sum(1).float().mean(),
+                             "entropy/decoder_mean": masked_mean(entropy, ro.valid)}
             ro.rewards, success = expected.float(), expected
         return prompts, ro, lattice, shown, success, marginal_tags
 
@@ -1887,6 +1898,7 @@ def main(argv=None):
         moved = torch._foreach_sub([p.detach() for p in value_head.backbone.parameters()], critic_initial)
         tags["q/backbone_displacement"] = float(
             torch.linalg.vector_norm(torch.stack(torch._foreach_norm(moved))) / critic_initial_norm.sqrt())
+        tags = resolve(tags)
         if args.q_gate:
             warm.setdefault("gate_stats", []).append(
                 [tags[f"stein/{k}"] for k in ("gain", "first_u_dot_ustar", "first_u_sq", "first_ustar_sq")])
@@ -1952,13 +1964,13 @@ def main(argv=None):
             support = None
             if args.estimator in CRITIC_ESTIMATORS and args.support_mask == "exact" or args.mask_score:
                 support = env.gold_support(ro)
-                tags["behavior/gold_support_fraction"] = float(masked_mean(support.float(), ro.valid))
+                tags["behavior/gold_support_fraction"] = masked_mean(support.float(), ro.valid)
             with torch.no_grad():
                 *old, states = latent_policy(actor, std_head, ro, states=True)
             tags |= thought_tags(ro, *old)
             # The replay of the policy that drew the batch: zero up to kernel nondeterminism.
-            tags["debug/rollout_replay_mean_gap"] = float(masked_mean(
-                (old[0] - ro.actions()[1]).norm(dim=-1) / old[1].square().sum(-1).sqrt(), action_valid))
+            tags["debug/rollout_replay_mean_gap"] = masked_mean(
+                (old[0] - ro.actions()[1]).norm(dim=-1) / old[1].square().sum(-1).sqrt(), action_valid)
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
@@ -1996,12 +2008,11 @@ def main(argv=None):
                 # trajectory_mean's row mean), and N c_i on its E[R | z] for the decoder.
                 decoder_weight = (args.group * maxrl.decoder).float()
                 per_group = maxrl.actor.view(-1, args.group)
-                tags.update({"maxrl/actor_coef_rms": float((args.group * maxrl.actor).square().mean().sqrt()),
-                             "maxrl/decoder_coef_mean": float(decoder_weight.mean()),
-                             "maxrl/any_success_mean": float(maxrl.any_success.mean()),
-                             "maxrl/level_mean": float(maxrl.level.mean()),
-                             "maxrl/zero_actor_group_fraction": float(
-                                 (per_group.abs().amax(1) < 1e-12).double().mean())})
+                tags.update({"maxrl/actor_coef_rms": (args.group * maxrl.actor).square().mean().sqrt(),
+                             "maxrl/decoder_coef_mean": decoder_weight.mean(),
+                             "maxrl/any_success_mean": maxrl.any_success.mean(),
+                             "maxrl/level_mean": maxrl.level.mean(),
+                             "maxrl/zero_actor_group_fraction": (per_group.abs().amax(1) < 1e-12).double().mean()})
             if maxrl is not None and args.baseline == "group":
                 advantage = (args.group * maxrl.actor).float()[:, None].expand_as(action_valid)
                 m, shown = action_valid & region if args.arm == "latent" else action_valid, advantage
@@ -2086,9 +2097,8 @@ def main(argv=None):
             else:
                 m, shown = action_valid, group_advantage(ro.rewards, args.group)[:, None].expand_as(action_valid)
             mean = masked_mean(shown, m)
-            tags.update({"advantage/mean": float(mean),
-                         "advantage/std": float(masked_mean((shown - mean).square(), m).sqrt()),
-                         "advantage/nonzero_fraction": float(masked_mean((shown.abs() > 1e-6).float(), m))})
+            tags.update({"advantage/mean": mean, "advantage/std": masked_mean((shown - mean).square(), m).sqrt(),
+                         "advantage/nonzero_fraction": masked_mean((shown.abs() > 1e-6).float(), m)})
             if args.arm == "latent" and args.baseline in CRITIC_BASELINES:
                 v0 = p_astar[:, 0].float()
                 loo = score_advantage(ro.rewards, args.group, "loo", None, 1)[:, 0]
@@ -2110,7 +2120,7 @@ def main(argv=None):
             terms = terms_fn()
             first = epochs == 0 and retries == 0
             if first:
-                tags["loss/policy"] = tags["loss/actor_total"] = float(terms["objective"])
+                tags["loss/policy"] = tags["loss/actor_total"] = terms["objective"].detach()
                 if clip is not None:
                     # On a fresh batch the first epoch's ratios are 1: the clip cannot bind its step.
                     tags |= clip_tags(terms, clip, "pre_update")
@@ -2165,27 +2175,28 @@ def main(argv=None):
                 break
             retries += 1
             actor_opt.param_groups[0]["lr"] *= lr_factor(float(trial["kl"]), args.target_kl, 0.01, 0.5)
-        kl = float(after["kl"])
+        kl = after["kl"].detach()
         lr = actor_opt.param_groups[0]["lr"]
         action = "thought" if args.arm == "latent" else "token"
         if "kl_think" in after:
             # The trust region holds the mean over every action; the split shows where the step went.
-            tags.update({"kl/post_update_think_pre_step": float(after["kl_think"]),
-                         "kl/post_update_answer_pre_step": float(after["kl_answer"])})
+            tags.update({"kl/post_update_think_pre_step": after["kl_think"],
+                         "kl/post_update_answer_pre_step": after["kl_answer"]})
             if "flip_answer" in after:
-                tags["behavior/answer_flip_fraction"] = float(after["flip_answer"])
+                tags["behavior/answer_flip_fraction"] = after["flip_answer"]
         if "kl_decoder" in after:
-            tags["kl/post_update_decoder_pre_step"] = float(after["kl_decoder"])
+            tags["kl/post_update_decoder_pre_step"] = after["kl_decoder"]
             # E[R | z] at the batch's latents under the stepped decoder (pre-step: reward/expected_exact_accuracy).
-            tags["reward/decoder_expected_post_update"] = float(after["decoder_expected_reward"])
+            tags["reward/decoder_expected_post_update"] = after["decoder_expected_reward"]
         with torch.no_grad():
             for name, group in extra_groups.items():
                 moved = sum((p - p0).float().square().sum() for p, p0 in zip(group, initial_params[name]))
-                tags[f"update/{name}_displacement"] = float((moved / initial_norms[name]).sqrt())
-        tags.update({f"kl/post_update_{action}_pre_step": kl, "behavior/decoded_flip_fraction": float(after["flip_rate"]),
-                     "loss/policy_after": float(after["objective"]), "optim/lr": lr, "trust/epochs": epochs,
-                     "trust/retries": retries, "trust/undone": undone,
-                     "optim/adam_snr": adam_snr(actor_opt, params)})
+                tags[f"update/{name}_displacement"] = (moved / initial_norms[name]).sqrt()
+        snr = adam_snrs(actor_opt, {"optim/adam_snr": params} | (
+            {"optim/std_adam_snr": std_params} if args.arm == "latent" else {}))
+        tags.update({f"kl/post_update_{action}_pre_step": kl, "behavior/decoded_flip_fraction": after["flip_rate"],
+                     "loss/policy_after": after["objective"].detach(), "optim/lr": lr, "trust/epochs": epochs,
+                     "trust/retries": retries, "trust/undone": undone, "optim/adam_snr": snr["optim/adam_snr"]})
         if matrix_opt is not None:
             tags["optim/matrix_lr"] = matrix_opt.param_groups[0]["lr"]
             tags["optim/matrix_momentum"] = matrix_opt.param_groups[0]["momentum"]
@@ -2193,16 +2204,17 @@ def main(argv=None):
             # At --actor-epochs 1 the KL after the update is main's
             # kl/post_update_thought_pre_step: the new policy against the
             # behavior policy on the pool it trained on.
-            tags.update({"kl/post_update_thought_mean_pre_step": float(after["kl_mean"]),
-                         "kl/post_update_thought_scale_pre_step": float(after["kl_scale"]),
-                         "trust/scale_kl_share": float(after["kl_scale"]) / kl if kl > 0 else 0.0,
+            tags.update({"kl/post_update_thought_mean_pre_step": after["kl_mean"],
+                         "kl/post_update_thought_scale_pre_step": after["kl_scale"],
+                         "trust/scale_kl_share": HostReduce((after["kl_scale"], kl),
+                                                            lambda x: x[0] / x[1] if x[1] > 0 else 0.0),
                          "optim/std_lr": actor_opt.param_groups[1]["lr"],
-                         "optim/std_adam_snr": adam_snr(actor_opt, std_params)})
+                         "optim/std_adam_snr": snr["optim/std_adam_snr"]})
         tags |= kl_spread_tags(after)
         if clip is not None:
             tags |= clip_tags(after, clip, "post_update")
         if args.kl_control:
-            actor_opt.param_groups[0]["lr"] = lr * lr_factor(kl, args.target_kl, 0.5, 2.0)
+            actor_opt.param_groups[0]["lr"] = lr * lr_factor(float(kl), args.target_kl, 0.5, 2.0)
         torch.cuda.synchronize()
         tags["perf/update_seconds"] = time.perf_counter() - update_start
 
@@ -2254,6 +2266,7 @@ def main(argv=None):
         seconds += time.perf_counter() - start
         tags.update({"perf/collect_seconds": collect_seconds, "perf/train_seconds": seconds,
                      "perf/pool_prompts": len(prompts), "perf/pool_trajectories": len(ro.rewards)})
+        tags = resolve(tags)
         run.scalars(it, tags, "train")
         if it % 50 == 0:
             print(f"iter {it}: " + json.dumps({k: round(v, 4) for k, v in tags.items()

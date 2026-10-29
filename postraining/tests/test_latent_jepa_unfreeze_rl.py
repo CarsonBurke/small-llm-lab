@@ -20,6 +20,7 @@ from postraining.latent_jepa.marginal import expected_exact_match
 from postraining.latent_jepa.model import LatentConfig, LatentModel, PrototypeDecoder
 from postraining.latent_jepa.rl import (ACTOR_MODULES, ENCODER_MODULES, decode_terms, grad_norms, latent_policy,
                                         latent_terms, parse_args, policy_parameters)
+from postraining.latent_jepa.telemetry import resolve
 from postraining.tests.test_latent_jepa_rl import PROMPTS, gen
 from postraining.tests.test_latent_jepa_text import SMALL
 from postraining.tests.test_latent_jepa_think_rl import K, envs, varied_std  # noqa: F401
@@ -143,7 +144,7 @@ def test_one_step_moves_exactly_the_trained_groups(envs, encoder, decoder_trains
     opt = torch.optim.AdamW(params, lr=1e-3, weight_decay=0.0)
     terms = score_terms(actor, std, decoder, ro, advantage_for(ro), behavior, lattice)
     terms["objective"].backward()
-    norms = grad_norms(actor, std, "latent", extra)  # the std head is fixed here: no gradient
+    norms = resolve(grad_norms(actor, std, "latent", extra))  # the std head is fixed here: no gradient
     assert set(norms) == {"grad/trunk", "grad/thought_mean", "grad/thought_std", *(f"grad/{n}" for n in extra)}
     assert all(v > 1e-6 for k, v in norms.items() if k != "grad/thought_std"), norms
     opt.step()

@@ -17,6 +17,7 @@ from postraining.latent_jepa.rl import (ACTOR_MODULES, bench_attempts, bench_met
                                         trajectory_mean)
 from postraining.latent_jepa.env import Rollout
 from postraining.latent_jepa.runs import Run
+from postraining.latent_jepa.telemetry import resolve
 from postraining.latent_jepa.text import EpisodeRollout
 from postraining.tests.test_latent_jepa_rl import PROMPTS, env, gen, latent_model, train_only  # noqa: F401
 
@@ -127,7 +128,7 @@ class FakePrompts:
 def test_rollout_tags_are_mains_pool_metrics_overall_and_per_source():
     ro = fake_rollout([1, 0, 1, 1, 0, 0], [2, 3, 2, 2, 4, 1], group=2)
     prompts = FakePrompts(["a", "b", "a"])
-    tags = rollout_tags(ro, prompts, end_answer=V.END_ANSWER)
+    tags = resolve(rollout_tags(ro, prompts, end_answer=V.END_ANSWER))
     assert tags["reward/mean"] == pytest.approx(0.5) == tags["reward/exact_accuracy"]
     assert tags["reward/within_group_std"] == pytest.approx((0.5 + 0 + 0) / 3)  # population std per group
     assert tags["reward/mixed_group_fraction"] == pytest.approx(1 / 3)
@@ -144,14 +145,14 @@ def test_thought_tags_see_state_dependence():
     flat = torch.full((2, 2, 4), 0.1)
     ro = Rollout(None, torch.zeros(2, 3, 4), torch.ones(2, 3, dtype=torch.bool), mu + flat, mu, torch.ones_like(mu),
                  tokens.tokens, tokens.valid, tokens.rewards, tokens.answers, 2, tokens.valid.clone())
-    tags = thought_tags(ro, mu, flat)
+    tags = resolve(thought_tags(ro, mu, flat))
     assert tags["behavior/thought_component_std"] == pytest.approx(0.1)
     assert tags["behavior/thought_sigma_vector"] == pytest.approx(0.2)
     assert tags["behavior/sampled_noise_norm"] == pytest.approx(0.2)
     assert tags["behavior/thought_log_std_state_spread"] == pytest.approx(0.0, abs=1e-6)
     varied = flat.clone()
     varied[0] *= 2
-    assert thought_tags(ro, mu, varied)["behavior/thought_log_std_state_spread"] > 0.3
+    assert resolve(thought_tags(ro, mu, varied))["behavior/thought_log_std_state_spread"] > 0.3
 
 
 def test_majority_uses_mains_random_tie_break_in_expectation():

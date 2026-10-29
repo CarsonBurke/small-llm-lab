@@ -1,0 +1,129 @@
+"""Deferred telemetry (``latent_jepa.telemetry``) reads bitwise what the
+eager ``float(t)`` reads did, and the RL tag functions built on it equal
+their eager originals (kept here as references) exactly."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from postraining.latent_jepa import vocab as V
+from postraining.latent_jepa.rl import adam_snrs, grad_norms, rollout_tags
+from postraining.latent_jepa.telemetry import HostReduce, read, resolve, to_device
+from postraining.tests.test_latent_jepa_rl_policy import FakePrompts, fake_rollout
+
+
+def test_resolve_reads_every_dtype_exactly_and_keeps_order():
+    g = torch.Generator().manual_seed(0)
+    x32, x64 = torch.randn(7, generator=g), torch.randn(7, generator=g, dtype=torch.float64)
+    tags = {"plain": 0.25, "f32": x32.sum(), "f64": x64.mean(), "bf16": x32.bfloat16()[3], "bool": x32[0] > 0,
+            "int": x32.argmax(), "count": 5,
+            "reduce": HostReduce(tuple(x32.square()), lambda xs: math.sqrt(sum(xs))), "empty": HostReduce((), sum)}
+    out = resolve(tags)
+    assert list(out) == list(tags)
+    assert out["plain"] == 0.25 and out["count"] == 5
+    for k in ("f32", "f64", "bf16", "bool"):
+        assert type(out[k]) is float and out[k] == float(tags[k])
+    assert type(out["int"]) is int and out["int"] == int(tags["int"])
+    assert out["reduce"] == math.sqrt(sum(float(v) for v in x32.square()))
+    assert out["empty"] == 0
+
+
+def test_read_rejects_non_scalars():
+    with pytest.raises(ValueError, match="scalar"):
+        read([torch.zeros(2)])
+
+
+def test_to_device_is_identity_on_the_same_device():
+    x = torch.arange(3)
+    assert to_device(x, "cpu") is x
+
+
+def eager_grad_norm(params):
+    """``grad_norms``' original per-group read."""
+    return math.sqrt(sum(float(p.grad.square().sum()) for p in params if p.grad is not None))
+
+
+def eager_adam_snr(opt, params):
+    """``rl.adam_snr`` as it was before deferral."""
+    num, den = 0.0, 0
+    b1, b2 = opt.param_groups[0]["betas"]
+    for p in params:
+        st = opt.state.get(p)
+        if not st or "exp_avg" not in st:
+            continue
+        step = float(st["step"])
+        m = st["exp_avg"] / (1 - b1 ** step)
+        v = st["exp_avg_sq"] / (1 - b2 ** step)
+        num += float((m.abs() / (v.sqrt() + 1e-12)).sum())
+        den += p.numel()
+    return num / max(den, 1)
+
+
+def test_grad_norms_and_adam_snrs_equal_the_eager_reads_bitwise():
+    from postraining.tests.test_latent_jepa_rl import latent_model
+
+    model, _ = latent_model()
+    params = list(model.predictor.parameters()) + list(model.mu_proj.parameters())
+    unused = torch.nn.Parameter(torch.ones(3))  # never stepped: no Adam state, no gradient
+    opt = torch.optim.AdamW([{"params": params}, {"params": [unused]}], lr=1e-3)
+    g = torch.Generator().manual_seed(1)
+    for _ in range(3):
+        for p in params:
+            p.grad = torch.randn(p.shape, generator=g)
+        opt.step()
+    norms = resolve(grad_norms(model, None, "latent", {"extra": params[:3] + [unused]}))
+    assert norms["grad/trunk"] == eager_grad_norm([p for m in ("predictor_in", "predictor")
+                                                   for p in getattr(model, m).parameters()])
+    assert norms["grad/extra"] == eager_grad_norm(params[:3] + [unused])
+    snr = resolve(adam_snrs(opt, {"a": params, "b": params[:2] + [unused], "none": [unused]}))
+    assert snr["a"] == eager_adam_snr(opt, params)
+    assert snr["b"] == eager_adam_snr(opt, params[:2] + [unused])
+    assert snr["none"] == eager_adam_snr(opt, [unused]) == 0.0
+
+
+def eager_rollout_tags(ro, prompts, end_answer):
+    """``rl.rollout_tags`` as it was before deferral."""
+    group = ro.group
+    rewards = ro.rewards.float()
+    lengths = ro.valid.sum(1).float()
+    ended = (ro.tokens == end_answer).any(1).float()
+    parsed = torch.tensor([a is not None for a in ro.answers], dtype=torch.float32, device=rewards.device)
+
+    def summary(rows):
+        r, n = rewards[rows].view(-1, group), lengths[rows]
+        mean = r.mean(1)
+        return {"reward_mean": float(r.mean()), "exact_accuracy": float(r.mean()),
+                "within_group_reward_std": float(r.std(1, unbiased=False).mean()),
+                "mixed_group_fraction": float(((mean > 0) & (mean < 1)).float().mean()),
+                "ended_fraction": float(ended[rows].mean()), "actions_per_trajectory": float(n.mean()),
+                "length_reward_covariance": float(((n - n.mean()) * (rewards[rows] - rewards[rows].mean())).mean())}
+
+    whole = summary(torch.arange(len(rewards), device=rewards.device))
+    tags = {"reward/mean": whole["reward_mean"], "reward/exact_accuracy": whole["exact_accuracy"],
+            "reward/within_group_std": whole["within_group_reward_std"],
+            "reward/exact_within_group_std": whole["within_group_reward_std"],
+            "reward/mixed_group_fraction": whole["mixed_group_fraction"],
+            "reward/ended_fraction": whole["ended_fraction"],
+            "reward/answer_format_fraction": float(parsed.mean()),
+            "behavior/actions_per_trajectory": whole["actions_per_trajectory"],
+            "behavior/length_reward_covariance": whole["length_reward_covariance"]}
+    modules = np.repeat(np.array(prompts.modules), group)
+    for module in sorted(set(prompts.modules)):
+        rows = torch.from_numpy(np.flatnonzero(modules == module)).to(rewards.device)
+        tags |= {f"source/{module}/{key}": value for key, value in summary(rows).items()}
+    return tags
+
+
+def test_rollout_tags_equal_the_eager_reads_bitwise():
+    g = torch.Generator().manual_seed(2)
+    group, prompts = 4, FakePrompts(["c", "a", "b", "a", "c", "c"])
+    rows = group * len(prompts)
+    ro = fake_rollout([int(x) for x in torch.randint(0, 2, (rows,), generator=g)],
+                      [int(x) for x in torch.randint(1, 6, (rows,), generator=g)], group=group)
+    ro.rewards = torch.rand(rows, generator=g)  # E[R | z]-like rewards
+    deferred, eager = resolve(rollout_tags(ro, prompts, V.END_ANSWER)), eager_rollout_tags(ro, prompts, V.END_ANSWER)
+    assert list(deferred) == list(eager) and deferred == eager

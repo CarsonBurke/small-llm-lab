@@ -6,7 +6,8 @@ import torch
 
 from postraining.latent_jepa.model import LatentConfig, LatentModel, PrototypeDecoder
 from postraining.latent_jepa.optim import split_parameters
-from postraining.latent_jepa.rl import actor_optimizers, adam_snr, parse_args, policy_parameters
+from postraining.latent_jepa.rl import actor_optimizers, adam_snrs, parse_args, policy_parameters
+from postraining.latent_jepa.telemetry import resolve
 
 
 def ids(opt):
@@ -69,7 +70,7 @@ def test_optimizer_checkpoint_roundtrip_next_update(monkeypatch, optimizer):
     for opt in opts:
         if opt:
             opt.step()
-    assert adam_snr(opts[0], list(actor.parameters())) > 0
+    assert resolve(adam_snrs(opts[0], {"snr": list(actor.parameters())}))["snr"] > 0
     clone = copy.deepcopy(actor)
     clone_std = [torch.nn.Parameter(std[0].detach().clone())]
     resumed = actor_optimizers(clone, list(clone.parameters()), clone_std, optimizer=optimizer,

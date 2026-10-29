@@ -16,6 +16,7 @@ import torch
 from postraining.latent_jepa import policy as P
 from postraining.latent_jepa import vocab as V
 from postraining.latent_jepa.model import TokenLM
+from postraining.latent_jepa.telemetry import resolve
 from postraining.latent_jepa.rl import (CLIP_HIGH, CLIP_LOW, ENCODER_MODULES, clip_tags, latent_policy, latent_terms,
                                         parse_args, policy_parameters, token_actions, token_logits, token_terms,
                                         trajectory_mean)
@@ -77,7 +78,7 @@ def test_clipped_surrogate_is_ppo_with_asymmetric_bounds(envs):  # noqa: F811
     g_ref = torch.autograd.grad(unclipped["objective"], params)
     for a_, b_ in zip(g_clip, g_ref):
         torch.testing.assert_close(a_, b_, rtol=1e-4, atol=1e-7)
-    tags = clip_tags(terms, CLIP, "post_update")
+    tags = resolve(clip_tags(terms, CLIP, "post_update"))
     assert tags["clip/post_update_binding_fraction"] == pytest.approx(float(binds.sum() / valid.sum()))
     outside = ((r < 1 - CLIP_LOW) | (r > 1 + CLIP_HIGH)).float().mean()
     assert tags["clip/post_update_fraction"] == pytest.approx(float(outside))
@@ -101,7 +102,7 @@ def test_on_a_fresh_batch_the_clip_cannot_bind_the_first_step(envs):  # noqa: F8
     torch.testing.assert_close(clipped["objective"], plain["objective"])
     for a, b in zip(torch.autograd.grad(clipped["objective"], params), torch.autograd.grad(plain["objective"], params)):
         torch.testing.assert_close(a, b)
-    tags = clip_tags(clipped, CLIP, "pre_update")
+    tags = resolve(clip_tags(clipped, CLIP, "pre_update"))
     assert tags["clip/pre_update_fraction"] == 0 and tags["ratio/pre_update_mean"] == pytest.approx(1.0)
 
 
@@ -143,7 +144,7 @@ def test_token_clipped_surrogate_is_ppo_with_asymmetric_bounds(envs):  # noqa: F
     r = (logp.gather(-1, actions[..., None]) - old.gather(-1, actions[..., None]))[..., 0].exp()
     reference = trajectory_mean(-torch.minimum(r * adv, r.clamp(1 - CLIP_LOW, 1 + CLIP_HIGH) * adv), valid)
     torch.testing.assert_close(terms["objective"], reference)
-    tags = clip_tags(terms, CLIP, "post_update")
+    tags = resolve(clip_tags(terms, CLIP, "post_update"))
     # The moved actor straddles both bounds, so the test discriminates the asymmetry.
     rv = r[valid]
     assert (rv < 1 - CLIP_LOW).any() and (rv > 1 + CLIP_HIGH).any()
@@ -179,7 +180,7 @@ def test_token_clipped_surrogate_equals_the_unclipped_one_on_a_fresh_batch(envs)
     assert sum(float(g.abs().sum()) for g in grads[0]) > 0
     for a, b in zip(*grads):
         torch.testing.assert_close(a, b)
-    tags = clip_tags(token_terms(lm, ro, old, 1.0, "score", advantage=adv, clip=CLIP), CLIP, "pre_update")
+    tags = resolve(clip_tags(token_terms(lm, ro, old, 1.0, "score", advantage=adv, clip=CLIP), CLIP, "pre_update"))
     assert tags["clip/pre_update_fraction"] == 0 and tags["ratio/pre_update_mean"] == pytest.approx(1.0)
 
 
@@ -225,8 +226,8 @@ def test_kl_spread_reports_per_action_quantiles_and_the_raw_maximum():
     valid[3, 9] = True
     mean[~valid] = 100.0  # invalid slots never count
     assert kl_spread_tags({"kl_valid": torch.zeros_like(valid), "kl_actions": {"": mean}}) == {}
-    tags = kl_spread_tags({"kl_valid": valid,
-                           "kl_actions": {"": mean + scale, "_mean_part": mean, "_scale_part": scale}})
+    tags = resolve(kl_spread_tags({"kl_valid": valid,
+                                   "kl_actions": {"": mean + scale, "_mean_part": mean, "_scale_part": scale}}))
     v = (mean + scale)[valid]
     assert tags["kl/post_update_action_max"] == pytest.approx(7.5 + float(scale[3, 9]))
     assert tags["kl/post_update_action_max_column"] == 9

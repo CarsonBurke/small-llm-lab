@@ -1,0 +1,98 @@
+"""Deferred scalar telemetry: an iteration's tags hold device tensors until
+one read.
+
+An RL iteration logs a few hundred scalars. Reading each with ``float(t)``
+blocks the host until the device has drained everything queued before it,
+so every read stalls the launch pipeline and leaves the GPU idle while the
+host refills it. Instead a tag's value may be a 0-D tensor (or a
+``HostReduce`` of several), and ``resolve`` reads every tensor of the dict
+in one device-to-host copy.
+
+The values are bitwise those of the eager reads: a float tensor resolves to
+``float(t)`` (its exact float64 value; float32 and float64 widen exactly),
+an integer tensor to ``int(t)``, a bool to ``float(t)``, and a
+``HostReduce`` applies its host function to the exact values of its parts,
+so a Python-side accumulation (``sum`` of per-parameter reads) runs in the
+same order on the same numbers.
+
+``to_device`` moves a host tensor to the device without a host sync: a
+blocking copy synchronizes the stream (``Copy.cu``), the pinned one does
+not, and the caching host allocator keeps the pinned buffer alive until the
+copy has run."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+import torch
+from torch import Tensor
+
+
+@dataclass(frozen=True)
+class HostReduce:
+    """A tag finished on the host: ``finish`` of the exact float values of
+    ``parts`` (0-D tensors, in order)."""
+
+    parts: tuple[Tensor, ...]
+    finish: Callable[[list[float]], float]
+
+
+def read(tensors: list[Tensor]) -> list[float]:
+    """Every 0-D tensor's exact value as a Python float (integers exactly up
+    to 2^53), in one device-to-host copy per device."""
+    out: list[float | None] = [None] * len(tensors)
+    groups: dict[tuple, list[int]] = {}
+    for i, t in enumerate(tensors):
+        if t.numel() != 1:
+            raise ValueError(f"a deferred tag is a scalar, not shape {tuple(t.shape)}")
+        groups.setdefault((t.device, t.dtype), []).append(i)
+    by_device: dict[torch.device, list[tuple[list[int], Tensor]]] = {}
+    for (device, dtype), index in groups.items():
+        # One stack per dtype, then one widening: no per-scalar cast kernels.
+        stacked = torch.stack([tensors[i].detach().reshape(()) for i in index]).to(torch.float64)
+        by_device.setdefault(device, []).append((index, stacked))
+    for device, parts in by_device.items():
+        flat = torch.cat([s for _, s in parts]).cpu().tolist()
+        at = 0
+        for index, stacked in parts:
+            for i, v in zip(index, flat[at:at + len(index)]):
+                out[i] = v
+            at += len(index)
+    return out
+
+
+def resolve(tags: dict) -> dict:
+    """``tags`` with every tensor and ``HostReduce`` value read (one copy per
+    device); other values pass through unchanged, in the same key order."""
+    tensors, slots = [], []
+    for key, value in tags.items():
+        if isinstance(value, Tensor):
+            slots.append((key, len(tensors), 1))
+            tensors.append(value)
+        elif isinstance(value, HostReduce):
+            slots.append((key, len(tensors), len(value.parts)))
+            tensors.extend(value.parts)
+    values = read(tensors)
+    out = dict(tags)
+    for key, at, n in slots:
+        value = tags[key]
+        if isinstance(value, HostReduce):
+            out[key] = value.finish(values[at:at + n])
+        elif value.dtype.is_floating_point or value.dtype == torch.bool:
+            out[key] = values[at]
+        else:
+            out[key] = int(values[at])
+    return out
+
+
+def to_device(x: Tensor, device) -> Tensor:
+    """``x.to(device)`` without the blocking copy's stream sync (a host
+    tensor goes through pinned memory, asynchronously); a tensor already on
+    ``device`` is returned as it is."""
+    device = torch.device(device)
+    if x.device == device:
+        return x
+    if x.device.type == "cpu" and device.type == "cuda":
+        return x.pin_memory().to(device, non_blocking=True)
+    return x.to(device)
