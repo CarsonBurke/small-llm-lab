@@ -90,7 +90,8 @@ def attribute(cap: dict, top: int) -> dict:
     # Embedding rows: Adam's step on each row relative to the table's median row step.
     emb = [k for k in pre if k.split(".")[0] == "embed" and pre[k].dim() == 2]
     row_step = {k: (post[k] - pre[k]).norm(dim=-1) for k in emb}
-    median = {k: float(v.median()) for k, v in row_step.items()}
+    # Over the rows that moved (a row absent from every batch so far has no Adam state to step).
+    median = {k: float(v[v > 0].median()) if bool((v > 0).any()) else 0.0 for k, v in row_step.items()}
     prompts, group = ro.prompts, ro.group
     out = []
     for r, c in zip(rows.tolist(), cols.tolist()):
@@ -112,7 +113,7 @@ def attribute(cap: dict, top: int) -> dict:
         out.append(entry)
     move = {name: float((((mu - old_mu) / old_std).norm(dim=-1) * valid).sum() / valid.sum())
             for name, (mu, _, _) in mus.items()}
-    emb_summary = {k: {"median_row_step": median[k], "max_row_step": float(v.max()),
+    emb_summary = {k: {"median_moved_row_step": median[k], "moved_rows": int((v > 0).sum()), "max_row_step": float(v.max()),
                        "max_over_median": float(v.max()) / max(median[k], 1e-30),
                        "top_rows": v.argsort(descending=True)[:10].tolist()} for k, v in row_step.items()}
     return {"top_actions": out, "mean_move_over_sigma": move, "embedding_rows": emb_summary,
