@@ -30,6 +30,9 @@ in ``BENCH_CHUNK`` chunks on the bench's seeds), under thought ablations
   magnitude control, a perturbation as large that keeps no token
   structure. ``project`` below ``project_matched`` means the thoughts'
   non-token content matters beyond the perturbation's size.
+- ``std_x{s}`` (``STD_SCALES``): every draw, thoughts and answers, at s
+  times the policy's sigma(h) on the same noise (sampled runs only): the
+  outcome's sensitivity to the exploration scale at fixed weights.
 
 Every Gaussian draw is still taken under an ablation, so the answer draws
 are the control's (common random numbers): each paired difference is the
@@ -57,6 +60,7 @@ from .runs import sha256_file
 SCHEMA = "latent_think_necessity/v2"
 DERANGEMENT_SEED = 0
 PROJECTION_SEED = 1
+STD_SCALES = (0.5, 2.0)
 
 
 def parse_args(argv=None):
@@ -131,6 +135,17 @@ def projections(decoder, z: torch.Tensor, seed: int) -> tuple[torch.Tensor, torc
     return projected, z + (projected - z).norm(dim=-1, keepdim=True) * direction
 
 
+class ScaledStd(torch.nn.Module):
+    """``std``'s sigma(h) times ``scale``."""
+
+    def __init__(self, std, scale: float):
+        super().__init__()
+        self.std, self.scale = std, scale
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self.std(h) * self.scale
+
+
 def burn_thought_draws(gen: torch.Generator, rows: int, slots: int, k: int, device) -> torch.Generator:
     """Take the K thought draws a thinking run takes before its answer
     (``text.episode_rollout``: one (rows, k) draw per slot), so a zero-slot
@@ -152,7 +167,7 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     if not hasattr(decoder, "prototypes"):
         raise SystemExit("the token projection reads a prototype decoder")
     names = (["control", "mean", "answer_mean", "zero", "foreign"] + [f"foreign_slot{j}" for j in range(slots)]
-             + ["no_think", "project", "project_matched"])
+             + ["no_think", "project", "project_matched"] + [f"std_x{s:g}" for s in STD_SCALES])
     out = {c: {k: [] for k in ("answer", "reward", "length", "ended", "sampled_answers", "sampled_rewards",
                                "sampled_ended")} for c in names}
     vocab = episodes.vocab
@@ -177,6 +192,8 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     record("control", det, 1)
     record("mean", det, 1)
     record("answer_mean", det, 1)
+    for s in STD_SCALES:
+        record(f"std_x{s:g}", det, 1)
     record("zero", env.rollout(actor, decoder, episodes, think_forced=torch.zeros_like(det_thoughts),
                                think_override=every), 1)
     record("foreign", env.rollout(actor, decoder, episodes, think_forced=det_thoughts[source], think_override=every), 1)
@@ -190,12 +207,13 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
     # The policy draws: the control first (the foreign thoughts' source), chunk by chunk on the bench's seeds.
     chunks = [np.arange(s, min(s + BENCH_CHUNK, n)) for s in range(0, n, BENCH_CHUNK)]
 
-    def sample(e, c, part, burn: bool = False, **kw):
+    def sample(e, c, part, burn: bool = False, scale: float = 1.0, **kw):
         gen = torch.Generator(device=device).manual_seed(seed + c)
         if burn:
             burn_thought_draws(gen, len(part) * samples, slots, det_thoughts.shape[-1], device)
         tokens = torch.Generator(device=device).manual_seed(DECODE_SEED_DOMAIN + seed + c) if decode_sample else None
-        return e.rollout(actor, decoder, part, std=std, generator=gen, group=samples, decode_generator=tokens, **kw)
+        return e.rollout(actor, decoder, part, std=std if scale == 1.0 else ScaledStd(std, scale), generator=gen,
+                         group=samples, decode_generator=tokens, **kw)
 
     drawn = torch.zeros(n, samples, slots, det_thoughts.shape[-1], device=device)
     for c, idx in enumerate(chunks):
@@ -215,6 +233,8 @@ def decide_all(actor, std, decoder, env: TextEnv, plain: TextEnv, episodes, samp
         own = drawn[torch.as_tensor(idx, device=device)].reshape(len(idx) * samples, slots, -1)
         for name, forced in zip(("project", "project_matched"), projections(decoder, own, PROJECTION_SEED + 1 + c)):
             record(name, sample(env, c, part, think_forced=forced, think_override=every), samples)
+        for s in STD_SCALES:
+            record(f"std_x{s:g}", sample(env, c, part, scale=s), samples)
     return out
 
 

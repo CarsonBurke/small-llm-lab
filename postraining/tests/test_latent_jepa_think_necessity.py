@@ -96,9 +96,9 @@ def test_control_is_rl_decide_draw_for_draw_and_conditions_cover_every_slot(envs
     for key in ("answer", "reward", "sampled_answers", "sampled_rewards"):
         assert out["control"][key] == ref[key]
     assert set(out) == {"control", "mean", "answer_mean", "zero", "foreign", "no_think", "project", "project_matched",
-                        *(f"foreign_slot{j}" for j in range(K))}
+                        "std_x0.5", "std_x2", *(f"foreign_slot{j}" for j in range(K))}
     # Noise-free thoughts or answers leave the deterministic run (no noise) unchanged.
-    assert out["mean"]["reward"] == out["control"]["reward"] == out["answer_mean"]["reward"]
+    assert out["mean"]["reward"] == out["control"]["reward"] == out["answer_mean"]["reward"] == out["std_x2"]["reward"]
     assert all(len(o["sampled_rewards"]) == len(PROMPTS) and all(len(s) == 3 for s in o["sampled_rewards"])
                for o in out.values())
 
@@ -153,3 +153,17 @@ def test_paired_reports_each_modules_effect():
     assert out["modules"]["y"]["sampled"]["mean"] == pytest.approx(0.25)
     assert out["modules"]["x"]["questions"] == 2
     assert out["deterministic"]["lo"] <= 0.25 <= out["deterministic"]["hi"]
+
+
+def test_a_scaled_sigma_draws_the_same_noise_at_the_scaled_size(envs):
+    from postraining.latent_jepa.think_necessity import ScaledStd
+
+    _, env = envs
+    model, decoder = latent_model()
+    std = varied_std(model)
+    control = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(12), group=2)
+    ro = env.rollout(model, decoder, PROMPTS, std=ScaledStd(std, 2.0), generator=gen(12), group=2)
+    torch.testing.assert_close(ro.think_noise, control.think_noise, rtol=0, atol=0)
+    # The first thought's state is the prompt's: the same mean, twice the displacement.
+    first = thoughts(ro)[:, 0] - ro.think_means[:, 0]
+    torch.testing.assert_close(first, 2 * (thoughts(control)[:, 0] - control.think_means[:, 0]))
