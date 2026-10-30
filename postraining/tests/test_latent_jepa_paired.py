@@ -348,3 +348,115 @@ def test_probe_coefficients_are_the_training_paths():
     assert co["crn"][0] == co["crn_level"][0] == "crn" and co["iid_level"][0] == co["j15"][0] == "iid"
     full = maxrl_coefficients(q_iid, 16)
     torch.testing.assert_close(co["j15"][1], (16 * full.actor).float())
+
+
+# Root's finite identity (2026-10-29 derivation review): 3 blocks; thought X ~ Bern(sigmoid theta);
+# answer Y = 1[U < sigmoid(phi + .8 X)] with the pair's U shared; q = sigmoid(delta + .7 X - 1.1 Y + .9 X Y).
+# In the training path's mean-over-N convention the expected update is grad J_2(p),
+# J_2(p) = -(1 - p) - (1 - p)^2 / 2, per parameter: theta (thought), phi (answer), delta (decoder).
+
+
+def bern_toy(theta, phi, delta):
+    px = torch.sigmoid(theta)
+    v = torch.stack([torch.sigmoid(phi), torch.sigmoid(phi + 0.8)])  # P(Y = 1 | X = 0, 1)
+    q = torch.stack([torch.stack([torch.sigmoid(delta + 0.7 * x - 1.1 * y + 0.9 * x * y) for y in (0, 1)])
+                     for x in (0, 1)])  # q[x, y]
+    return px, v, q
+
+
+def bern_block_law(px, v):
+    """(xA, yA, xB, yB) probabilities: thoughts independent, one shared U for the answers."""
+    pxs = torch.stack([1 - px, px])
+    law = torch.zeros(2, 2, 2, 2, dtype=torch.float64)
+    for xa, xb in itertools.product((0, 1), (0, 1)):
+        va, vb = v[xa], v[xb]
+        joint = {(1, 1): torch.minimum(va, vb), (1, 0): (va - vb).clamp(min=0), (0, 1): (vb - va).clamp(min=0),
+                 (0, 0): 1 - torch.maximum(va, vb)}
+        for (ya, yb), p in joint.items():
+            law[xa, ya, xb, yb] = pxs[xa] * pxs[xb] * p
+    return law
+
+
+def bern_expected(theta, phi, delta, coefficients):
+    """E[(1/N) sum_i adv_i S_i + w_i grad q_i] per parameter (theta, phi, delta), 3 blocks enumerated,
+    with ``coefficients(q) -> (thought, answer, decoder)`` the (B,) mean-over-N advantages."""
+    px, v, q = bern_toy(theta, phi, delta)
+    law = bern_block_law(px, v).reshape(-1)
+    cells = torch.tensor(list(itertools.product((0, 1), repeat=4)))  # (16, 4) xA yA xB yB
+    outcomes = torch.cartesian_prod(*[torch.arange(16)] * 3)
+    prob = law[outcomes].prod(-1)
+    rows = cells[outcomes].view(len(prob), 6, 2)  # rows 2b, 2b + 1 per block
+    x, y = rows[..., 0], rows[..., 1]
+    qs = q[x, y]
+    thought, answer, decoder = (t.double().view(len(prob), 6) for t in coefficients(qs.reshape(-1)))
+    # Scores: d/dtheta log Bern(x; sigmoid theta) = x - px; d/dphi log Bern(y; sigmoid(phi + .8 x)) = y - v[x];
+    # d q / d delta = q (1 - q).
+    s_theta, s_phi, d_delta = x - px, y - v[x], qs * (1 - qs)
+    n = 6
+    return torch.stack([(prob[:, None] * thought * s_theta).sum() / n, (prob[:, None] * answer * s_phi).sum() / n,
+                        (prob[:, None] * decoder * d_delta).sum() / n])
+
+
+def bern_j2_gradient(theta, phi, delta, h=1e-6):
+    def j2(t, f, d):
+        px, v, q = bern_toy(torch.tensor(t, dtype=torch.float64), torch.tensor(f, dtype=torch.float64),
+                            torch.tensor(d, dtype=torch.float64))
+        p = ((1 - px) * ((1 - v[0]) * q[0, 0] + v[0] * q[0, 1]) + px * ((1 - v[1]) * q[1, 0] + v[1] * q[1, 1]))
+        return float(-(1 - p) - (1 - p) ** 2 / 2)
+
+    x = (theta, phi, delta)
+    return torch.tensor([(j2(*[a + h * (i == j) for j, a in enumerate(x)])
+                          - j2(*[a - h * (i == j) for j, a in enumerate(x)])) / (2 * h) for i in range(3)],
+                        dtype=torch.float64)
+
+
+def production(pairing="crn", trained=False):
+    """The mean-over-N coefficients: N times ``paired_maxrl_coefficients``' in float64, or (``trained``)
+    the float32 tensors the trainer reads (``paired_advantage``)."""
+    def coefficients(q):
+        co = paired_maxrl_coefficients(q, 6, pairing)
+        if not trained:
+            return 6 * co.thought, 6 * co.answer, 6 * co.decoder
+        advantage, weight = paired_advantage(co, 6, 1, 2)
+        return advantage[:, 0], advantage[:, 1], weight
+    return coefficients
+
+
+def bern_mutant(kind):
+    """The review's mutants, each in the mean-over-N convention (w = M c_b)."""
+    def coefficients(q):
+        pair = q.view(-1, 2)
+        block = maxrl_coefficients(pair.mean(-1), 3)
+        w = (3 * block.decoder).repeat_interleave(2)
+        m = block.level.repeat_interleave(2)
+        partner = pair.flip(-1).reshape(-1)
+        if kind == "own_block_weight":  # the weight reads its own block
+            w = w * (1 + pair.mean(-1)).repeat_interleave(2)
+        thought, answer = w * (q - partner), w * (q - m)
+        if kind == "sibling_answer":
+            answer = w * (q - partner)
+        if kind == "extra_half":
+            return thought / 2, answer / 2, w / 2
+        return thought, answer, w
+    return coefficients
+
+
+@pytest.mark.parametrize("theta,phi,delta", [(0.3, -0.4, -0.2), (-1.1, 0.7, 0.5)])
+def test_root_bernoulli_identity(theta, phi, delta):
+    t, f, d = (torch.tensor(a, dtype=torch.float64) for a in (theta, phi, delta))
+    # The exact gradient of J_2(p) by autograd, checked against the review's central differences.
+    leaves = [x.clone().requires_grad_(True) for x in (t, f, d)]
+    px, v, q = bern_toy(*leaves)
+    p = (1 - px) * ((1 - v[0]) * q[0, 0] + v[0] * q[0, 1]) + px * ((1 - v[1]) * q[1, 0] + v[1] * q[1, 1])
+    exact = torch.stack(torch.autograd.grad(-(1 - p) - (1 - p) ** 2 / 2, leaves))
+    torch.testing.assert_close(bern_j2_gradient(theta, phi, delta), exact, rtol=0, atol=1e-8)
+    torch.testing.assert_close(bern_expected(t, f, d, production("crn")), exact, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bern_expected(t, f, d, production("iid_level")), exact, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bern_expected(t, f, d, production("crn", trained=True)), exact, rtol=1e-6, atol=1e-9)
+    # The mutants' own reference: each mean-over-N mutant built from the same pieces matches when unmutated.
+    torch.testing.assert_close(bern_expected(t, f, d, bern_mutant("none")), exact, rtol=0, atol=1e-12)
+    for kind, component in (("own_block_weight", None), ("sibling_answer", 1), ("extra_half", None)):
+        got = bern_expected(t, f, d, bern_mutant(kind))
+        assert (got - exact).abs().max() > 1e-4, kind
+        if component is not None:  # sibling subtraction breaks only the answer's gradient
+            assert (got - exact).abs()[component] > 1e-4 and (got - exact).abs()[[0, 2]].max() < 1e-9
