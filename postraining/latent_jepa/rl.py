@@ -2087,10 +2087,6 @@ def main(argv=None):
         start = time.perf_counter()
         batch = warm["updates"]
         prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
-        baseline = None
-        if args.thought_baseline == "crossed":
-            baseline = crossed_rerun(env, actor, decoder if behavior is None else behavior, std_head, prompts, ro,
-                                     lattice, (args.seed << 32) + batch, args.group, device)
         torch.cuda.synchronize()
         collect_seconds = time.perf_counter() - start
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
@@ -2162,6 +2158,10 @@ def main(argv=None):
         start = time.perf_counter()
         batch = offset + it
         prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
+        baseline = None
+        if args.thought_baseline == "crossed":
+            baseline = crossed_rerun(env, actor, decoder if behavior is None else behavior, std_head, prompts, ro,
+                                     lattice, (args.seed << 32) + batch, args.group, device)
         if args.rollout_sample_every and it % args.rollout_sample_every == 0:
             credit = action_credit_rows(actor, std_head, value_head, shown, latent_policy) if args.arm == "latent" else None
             write_rollout_samples(run.dir, rollout_capture(it, it + 1, shown, prompts, decoder, env.corpus.slots,
