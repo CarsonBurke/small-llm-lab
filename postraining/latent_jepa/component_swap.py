@@ -39,16 +39,6 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def panel(episodes, per_module: int) -> list[int]:
-    """Each module's first ``per_module`` prompts, in the split's order."""
-    seen, keep = {}, []
-    for i, module in enumerate(episodes.modules):
-        seen[module] = seen.get(module, 0) + 1
-        if seen[module] <= per_module:
-            keep.append(i)
-    return keep
-
-
 @torch.no_grad()
 def cell(env, actor, std, decoder, episodes, index, args, device) -> dict:
     sampled, mean, spread, entropy = [], [], [], []
@@ -80,8 +70,9 @@ def main(argv=None):
     ns = argparse.Namespace(**{**vars(args), "checkpoint": "parent"})
     pre, p_actor, p_std, p_decoder, slots, _, _ = load(ns, device)
     env = TextEnv(pre.env.corpus, pre.env.max_answer, think=slots, static_kv=True)
-    episodes = env.corpus.splits["dev"]
-    index = panel(episodes, args.per_module)
+    # The benches' panel (rl.py's ``bench``).
+    episodes = env.corpus.splits["dev"].fitting_as_bytes(env.corpus.seq_len, env.slots).panel(args.per_module, 0)
+    index = list(range(len(episodes)))
     results = []
     for checkpoint in args.checkpoint:
         ns = argparse.Namespace(**{**vars(args), "checkpoint": checkpoint})
