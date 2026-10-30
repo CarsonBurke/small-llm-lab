@@ -224,10 +224,14 @@ def _hooked(model) -> bool:
 
 
 COLUMN_BUCKET = 32
-# Decoders kept per model, most recent last: the training batch's and one
-# other (a bench's), each holding its buffers (512 KB per row at the
-# current config) and its graphs' pool.
-KEPT_DECODERS = 2
+# Decoders kept per model: only the latest. Each holds its buffers (512 KB
+# per row at the current config: 0.5 GB for the training batch, 2.4 GB for
+# the largest bench chunk) through the update that follows, where the dict
+# caches' memory would have been free for reuse; a second kept decoder
+# would hold a bench's through every training iteration until the next
+# bench. A bench costs a recapture on each change of row count instead
+# (one capture per column; a few per bench).
+KEPT_DECODERS = 1
 
 
 def static_decoder(model, rows: int, columns: int) -> StaticDecoder:

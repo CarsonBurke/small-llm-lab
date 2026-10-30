@@ -130,20 +130,21 @@ def test_the_static_caches_refuse_to_run_past_their_columns():
 def test_a_decoder_is_kept_per_model_row_count_and_column_bucket():
     model, _ = model_and_decoder()
     window = model.cfg.max_len
-    assert static_decoder(model, 4, 10) is static_decoder(model, 4, window)
-    assert static_decoder(model, 4, 10).length == window
-    assert static_decoder(model, 4, 10) is not static_decoder(model, 5, 10)
+    a = static_decoder(model, 4, 10)
+    assert a.length == window and static_decoder(model, 4, window) is a
+    assert static_decoder(model, 5, 10) is not a and static_decoder(model, 5, 10).rows == 5
     assert static_decoder(model_and_decoder()[0], 4, 10) is not static_decoder(model, 4, 10)
     longer = static_decoder(model, 4, window + 1)
     assert longer.length > window and longer.length % 32 == 0 and longer is static_decoder(model, 4, longer.length)
 
 
-def test_only_the_two_most_recent_decoders_are_kept():
+def test_only_the_most_recent_decoders_are_kept():
     model, _ = model_and_decoder()
-    a, b = static_decoder(model, 2, 1), static_decoder(model, 3, 1)
-    assert static_decoder(model, 2, 1) is a  # a is now the most recent
-    static_decoder(model, 4, 1)  # drops b, the least recent
-    assert static_decoder(model, 2, 1) is a and static_decoder(model, 3, 1) is not b
+    kept = [static_decoder(model, rows, 1) for rows in range(2, 2 + D.KEPT_DECODERS)]
+    assert all(static_decoder(model, rows, 1) is d for rows, d in zip(range(2, 2 + D.KEPT_DECODERS), kept))
+    static_decoder(model, 99, 1)  # drops kept[0], the least recent
+    assert static_decoder(model, 2, 1) is not kept[0]
+    assert len(D._DECODERS[model]) == D.KEPT_DECODERS
 
 
 def test_a_dropped_decoder_is_freed_without_the_cycle_collector():
@@ -159,10 +160,9 @@ def test_a_dropped_decoder_is_freed_without_the_cycle_collector():
         ref = weakref.ref(dec)
         del dec
         assert ref() is None
-        static_decoder(model, 5, 1)
         ref = weakref.ref(static_decoder(model, 6, 1))
-        static_decoder(model, 7, 1)
-        static_decoder(model, 8, 1)  # evicts 6
+        for rows in range(7, 7 + D.KEPT_DECODERS):
+            static_decoder(model, rows, 1)  # the last evicts 6
         assert ref() is None
     finally:
         if collecting:
@@ -299,9 +299,9 @@ def test_cuda_graph_rollouts_across_evicted_decoders_match():
 
 @cuda
 def test_a_kept_decoder_replays_after_another_is_evicted():
-    """Rows X, Y, Z, Y, X, Y: Z's arrival evicts X while Y is kept, and Y's
-    graphs replay after X's are destroyed (X was captured first, so a cuBLAS
-    workspace shared across captures would have lived in X's pool)."""
+    """Rows X, Y, Z, Y, X, Y: each arrival evicts (with more than one kept,
+    a kept decoder's graphs replay after another's are destroyed: a cuBLAS
+    workspace shared across captures would have lived in the first's pool)."""
     torch.backends.cuda.matmul.allow_tf32 = False
     model, decoder = model_and_decoder(7)
     model, decoder = model.cuda(), decoder.cuda()
