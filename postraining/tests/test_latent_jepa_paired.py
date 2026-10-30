@@ -20,7 +20,8 @@ import torch
 from postraining.latent_jepa.maxrl import (maxrl_coefficients, maxrl_objective, paired_maxrl_coefficients)
 from postraining.latent_jepa.rl import latent_policy, paired_advantage, parse_args
 from postraining.tests.test_latent_jepa_rl import PROMPTS, gen, latent_model
-from postraining.tests.test_latent_jepa_think_rl import envs, varied_std  # noqa: F401 (fixture)
+from postraining.latent_jepa.text import episode_rollout
+from postraining.tests.test_latent_jepa_think_rl import K, envs, varied_std  # noqa: F401 (fixture)
 
 Z, A = 3, 3  # thought and answer support sizes
 
@@ -275,6 +276,9 @@ def test_paired_rollout_rejects_what_it_cannot_pair(envs):
         plain_env.rollout(model, decoder, PROMPTS, std=std, generator=gen(9), group=4, answer_pairs=True)
     with pytest.raises(ValueError):  # no noise
         env.rollout(model, decoder, PROMPTS, generator=gen(9), group=4, answer_pairs=True)
+    with pytest.raises(ValueError):  # a noise_at diagnostic
+        episode_rollout(model, decoder, PROMPTS, slots=K, std=std, generator=gen(9), group=4, think=True,
+                        noise_at="decode", answer_pairs=True)
     horizon = torch.tensor([3, 4, 3, 3] * len(PROMPTS))
     with pytest.raises(ValueError, match="shares its horizon"):
         env.rollout(model, decoder, PROMPTS, std=std, generator=gen(9), group=4, answer_pairs=True, horizon=horizon)
@@ -310,18 +314,25 @@ def test_probe_contrasts_recover_noise_ratios_and_flag_bias():
     assert flagged["crn"]["bias_z"] > 3
 
 
-def test_probe_verdict_needs_every_checkpoint():
+def test_probe_verdict_reads_each_group_at_every_checkpoint():
     from postraining.latent_jepa.paired_probe import verdict
 
-    def result(ratio, se, z=0.0):
-        entry = {"noise_ratio": ratio, "noise_ratio_se": se, "bias_z": z}
-        return {"checkpoint": "x", "contrast": {"all": {"crn": entry, "crn_level": dict(entry, bias_z=0.0),
-                                                         "iid": dict(entry, bias_z=0.0)}}}
+    def entry(ratio, se, z=0.0):
+        return {"noise_ratio": ratio, "noise_ratio_se": se, "bias_z": z}
 
-    assert verdict([result(0.6, 0.05), result(0.7, 0.1)])["train_crn_vs_iid_level"]
-    assert not verdict([result(0.6, 0.05), result(0.85, 0.01)])["train_crn_vs_iid_level"]
-    assert not verdict([result(0.6, 0.05), result(0.75, 0.15)])["train_crn_vs_iid_level"]
-    assert not verdict([result(0.6, 0.05, z=4.0)])["train_crn_vs_iid_level"]
+    def result(actor, decoder=(1.0, 0.1), z=0.0):
+        groups = {"actor": entry(*actor, z), "encoder": entry(0.9, 0.1), "decoder": entry(*decoder), "std": entry(1, .1)}
+        return {"checkpoint": "x", "contrast": {g: {"crn": e, "crn_level": entry(1, .1), "iid": entry(1, .1)}
+                                                for g, e in groups.items()}}
+
+    assert verdict([result((0.6, 0.05)), result((0.7, 0.1))])["train_crn_vs_iid_level"]
+    assert not verdict([result((0.6, 0.05)), result((0.85, 0.01))])["train_crn_vs_iid_level"]
+    assert not verdict([result((0.6, 0.05)), result((0.75, 0.15))])["train_crn_vs_iid_level"]
+    # A quieter actor does not excuse a significantly noisier decoder.
+    noisy = verdict([result((0.5, 0.05), decoder=(1.8, 0.2))])
+    assert noisy["crn_noisier"] and not noisy["train_crn_vs_iid_level"]
+    assert not verdict([result((0.6, 0.05), z=4.0)])["train_crn_vs_iid_level"]
+    assert not verdict([result((0.6, 0.05), z=float("nan"))])["train_crn_vs_iid_level"]
 
 
 def test_probe_coefficients_are_the_training_paths():

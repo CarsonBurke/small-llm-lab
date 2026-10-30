@@ -600,7 +600,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("a horizon run decodes no tokens: its reward is the token marginal")
     if horizon is not None and horizon.shape != (len(episodes) * group,):
         raise ValueError("horizon holds one slot count per row (prompt-major, group per prompt)")
-    if answer_pairs and not (think and noisy and group % 2 == 0):
+    if answer_pairs and not (think and noisy and group % 2 == 0 and noise_at == "both"):
         raise ValueError("paired answer noise pairs rows of an even group whose noisy thoughts are their own")
     if answer_pairs and horizon is not None and bool((horizon.view(-1, 2)[:, 0] != horizon.view(-1, 2)[:, 1]).any()):
         raise ValueError("a pair sharing its answer noise shares its horizon")

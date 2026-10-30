@@ -30,10 +30,13 @@ jackknife SE (``q_credit_probe``'s U-statistics on block means);
 ``bias`` is |E g_x - E g_ref|^2 / |E g_ref|^2 in SE units, a check that
 the identity holds on the real policy.
 
-Pre-registered reading (NOTES.md 2026-10-29): ``crn`` is worth a training
-run against ``iid_level`` only if, on the whole trained gradient at both
-checkpoints, its noise ratio is at most 0.8 and ratio + 2 SE < 1, and no J_{M-1}
-estimator's bias exceeds 3 SE. Fixed-weight noise is not learning."""
+Pre-registered reading (NOTES.md, "Pre-registration: paired MaxRL noise
+probe", 2026-10-29; ``verdict``): ``crn`` is worth a training run against
+``iid_level`` only if, at both checkpoints, its actor noise ratio is at most
+0.8 with ratio + 2 SE < 1, it is significantly noisier on no parameter group,
+and no J_{M-1} estimator shows a bias above 3 SE. ``j15``'s SNR is reported
+beside it: a crn win over iid_level that loses to j15 does not argue for
+replacing the J_{N-1} default. Fixed-weight noise is not learning."""
 
 from __future__ import annotations
 
@@ -114,7 +117,8 @@ def contrasts(gram: torch.Tensor) -> dict:
         for name in J7 + tuple(f"{n}:think" for n in J7):
             i, r = NAMES.index(name), NAMES.index(REFERENCE if ":" not in name else f"{REFERENCE}:think")
             diff = dot[i, i] + dot[r, r] - 2 * dot[i, r]
-            out[name] = {"noise_ratio": float(noise[i] / noise[r]), "bias": float(diff / dot[r, r])}
+            out[name] = {"noise_ratio": float(noise[i] / noise[r]), "bias": float(diff / dot[r, r]),
+                         "bias_sq_norm": float(diff)}
         # The thought baseline lambda q_partner + (1 - lambda) m_b on the crn run: its update is
         # crn_level + lambda (crn - crn_level), with noise V_l + 2 lambda C + lambda^2 D.
         cov = second - dot
@@ -138,19 +142,32 @@ def contrasts(gram: torch.Tensor) -> dict:
             values = np.array([rep[name][stat] for rep in reps])
             entry[f"{stat}_se"] = float(np.sqrt((k - 1) / k * ((values - values.mean()) ** 2).sum()))
         if "bias" in entry:
-            entry["bias_z"] = entry["bias"] / entry["bias_se"] if entry["bias_se"] > 0 else math.nan
+            # The raw |E g_x - E g_ref|^2 in its own SE units: no division by a |E g_ref|^2 that may not resolve.
+            se = entry["bias_sq_norm_se"]
+            entry["bias_z"] = entry["bias_sq_norm"] / se if se > 0 else math.nan
     assert ref == 0  # summary's cos_ref / ascent_ref read the first name
     return point
 
 
 def verdict(results: list[dict]) -> dict:
-    """The pre-registered reading over every checkpoint's whole trained gradient."""
-    quieter = all(r["contrast"]["all"]["crn"]["noise_ratio"] <= NOISE_MAX
-                  and r["contrast"]["all"]["crn"]["noise_ratio"] + NOISE_SE * r["contrast"]["all"]["crn"]["noise_ratio_se"] < 1
-                  for r in results)
-    biased = [(r["checkpoint"], name) for r in results for name in J7[1:]
-              if r["contrast"]["all"][name]["bias_z"] > BIAS_SE]
-    return {"crn_quieter": quieter, "biased": biased, "train_crn_vs_iid_level": quieter and not biased}
+    """The pre-registered reading, per parameter group: the optimizers normalize each group's
+    step, so a group's own noise decides its update, not its share of the summed noise. At every
+    checkpoint, ``crn`` must be quieter on the actor (whose thought credit the partner baseline
+    targets), ratio <= NOISE_MAX and ratio + NOISE_SE SE < 1, and significantly noisier on no group
+    (ratio - NOISE_SE SE > 1); no J_{M-1} estimator may show a bias z above BIAS_SE on any group,
+    and an unresolved (NaN) bias counts as failing."""
+    quieter, noisier, biased = True, [], []
+    for r in results:
+        actor = r["contrast"]["actor"]["crn"]
+        quieter &= actor["noise_ratio"] <= NOISE_MAX and actor["noise_ratio"] + NOISE_SE * actor["noise_ratio_se"] < 1
+        for group, contrast in r["contrast"].items():
+            c = contrast["crn"]
+            if c["noise_ratio"] - NOISE_SE * c["noise_ratio_se"] > 1:
+                noisier.append((r["checkpoint"], group, c["noise_ratio"]))
+            biased += [(r["checkpoint"], group, name) for name in J7[1:]
+                       if not contrast[name]["bias_z"] <= BIAS_SE]
+    return {"crn_quieter_actor": bool(quieter), "crn_noisier": noisier, "biased": biased,
+            "train_crn_vs_iid_level": bool(quieter) and not noisier and not biased}
 
 
 def probe(args, checkpoint: str, device) -> dict:
@@ -192,27 +209,28 @@ def probe(args, checkpoint: str, device) -> dict:
             q_means[run].append(float(q[run].mean()))
         gaps.append(float((q["crn"].view(-1, 2)[:, 0] - q["crn"].view(-1, 2)[:, 1]).abs().mean()))
         co = coefficients(q["iid"], q["crn"], group)
-        parts = {}
         for run, ro in runs.items():
+            # One run's replay graph at a time: its estimators' gradients, then it is freed.
             actions, means, _, valid = ro.actions()
             mu, std = latent_policy(actor, std_head, ro)
             replay_gap = max(replay_gap, float(((mu.detach() - means).norm(dim=-1)
                                                 / std.detach().square().sum(-1).sqrt())[valid].max()))
             logp = P.log_prob(actions, mu, std) * valid
             k = ro.think
+            think_sum, answer_sum = logp[:, :k].sum(-1), logp[:, k:].sum(-1)
             decoded = expected_exact_match(decoder(ro.latents).float().log_softmax(-1), ro.valid, lattice)
-            parts[run] = (logp[:, :k].sum(-1), logp[:, k:].sum(-1), decoded)
-        surrogates = []
-        for name in TOTALS:
-            run, thought, answer, dec = co[name]
-            think_sum, answer_sum, decoded = parts[run]
-            surrogates.append((name, (thought * think_sum + answer * answer_sum + dec * decoded).sum() / n))
-            surrogates.append((f"{name}:think", (thought * think_sum).sum() / n))
-        for j, (name, objective) in enumerate(surrogates):
-            grads = torch.autograd.grad(objective, trained, retain_graph=j < len(surrogates) - 1, allow_unused=True)
-            flat = torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for p, g in zip(trained, grads)])
-            blocks[b // per_block, NAMES.index(name)] += flat / per_block
-        del parts, surrogates
+            surrogates = []
+            for name in TOTALS:
+                reads, thought, answer, dec = co[name]
+                if reads == run:
+                    surrogates.append((name, (thought * think_sum + answer * answer_sum + dec * decoded).sum() / n))
+                    surrogates.append((f"{name}:think", (thought * think_sum).sum() / n))
+            for j, (name, objective) in enumerate(surrogates):
+                grads = torch.autograd.grad(objective, trained, retain_graph=j < len(surrogates) - 1,
+                                            allow_unused=True)
+                flat = torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for p, g in zip(trained, grads)])
+                blocks[b // per_block, NAMES.index(name)] += flat / per_block
+            del mu, std, logp, think_sum, answer_sum, decoded, surrogates
     seconds = time.perf_counter() - start
     if replay_gap > REPLAY_TOLERANCE:
         raise SystemExit(f"the replay drifted from the rollout ({replay_gap:.2e}): the scores are not the draws'")
