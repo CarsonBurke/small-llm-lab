@@ -7,7 +7,9 @@ think-100 share) under layouts and thought ablations of ``text.episode_rollout``
 - dose: K in 0, 8, 16, 32, 64, 100 at P = 8, the closers and answer at one position throughout;
 - position: P = 0 and 1 at K = 100, P = 0 at K = 8, moving only the positions;
 - visibility: the closers and answer attend to no thoughts, or only the first or last 8;
-- content: every thought zero, another prompt's, or the panel's mean at that slot.
+- content: every thought zero, another prompt's, or the panel's mean at that slot;
+- drift: count 100 fed open loop, with the K = 8 run's thoughts each repeated (``tile8``), or each slot's
+  own thought frozen from slot S on (``frozen{S}``).
 
 Two identities bound the reading: K = 100, P = 0 with every thought hidden is K = 0, and K = 100,
 P = 8 with every thought hidden is K = 8, P = 8 with every thought hidden. The second's difference
@@ -32,7 +34,7 @@ import torch.nn.functional as F
 from .env import load_pretrained
 from .model import compress_thought_positions, padded_mask
 from .rl import BENCH_CHUNK, BENCH_SEED_DOMAIN, DECODE_SEED_DOMAIN
-from .text import episode_rollout, think_columns
+from .text import episode_rollout, grade, parse_answer, think_columns
 from .think_necessity import derangement, nearest_tokens, policy_at
 
 SCHEMA = "latent_think_attribution/v1"
@@ -67,10 +69,40 @@ CELLS = {
     "k100_p8_zero": (100, 8, None, "zero"),
     "k100_p8_foreign": (100, 8, None, "foreign"),
     "k100_p8_panel_mean": (100, 8, None, "panel_mean"),
+    "k100_p8_first16": (100, 8, slice(0, 16), "policy"),
+    "k100_p8_first32": (100, 8, slice(0, 32), "policy"),
+    "k100_p8_first64": (100, 8, slice(0, 64), "policy"),
+    "k100_p8_spread8": (100, 8, list(range(6, 100, 12)), "policy"),
+    "k100_p8_tile8": (100, 8, None, "tile8"),
+    "k100_p8_frozen7": (100, 8, None, "frozen7"),
+    "k100_p8_frozen30": (100, 8, None, "frozen30"),
+    "k100_p8_frozen60": (100, 8, None, "frozen60"),
     "k8_p8_zero": (8, 8, None, "zero"),
     "k8_p8_foreign": (8, 8, None, "foreign"),
 }
 SAMPLED = {"policy": {}, "thought_mean": {"thought_noise": False}, "answer_mean": {"answer_noise": False}}
+
+
+def embedded_answers(vocab, tokens: list[list[int]]) -> list[str | None]:
+    """What a row's thoughts spell as an answer, read at their nearest tokens: the text after its first
+    ``<answer>``, through ``</answer>``."""
+    return [parse_answer(vocab, row[row.index(vocab.answer) + 1:]) if vocab.answer in row else None for row in tokens]
+
+
+def forced_thoughts(content: str, idx, n: int, k: int, actor, det_thoughts: dict, device) -> torch.Tensor:
+    """A batch's (rows, k, latent) fed thoughts under ``content``; ``det_thoughts`` holds each K's own."""
+    if content == "zero":
+        return torch.zeros(len(idx), k, actor.cfg.latent_dim, device=device)
+    if content == "tile8":
+        return det_thoughts[8][idx][:, torch.arange(k, device=device) * 8 // k]
+    own = det_thoughts[k]
+    if content == "foreign":
+        return own[torch.as_tensor(derangement(n, 0), device=device)[idx]]
+    if content == "panel_mean":
+        return own.mean(0, keepdim=True).expand(len(idx), -1, -1)
+    if content.startswith("frozen"):
+        return own[idx][:, torch.arange(k, device=device).clamp(max=int(content[len("frozen"):]))]
+    raise ValueError(content)
 
 
 def decide(actor, decoder, episodes, max_answer: int, cell: tuple, base_slots: int, chunk: int = 1024,
@@ -84,11 +116,7 @@ def decide(actor, decoder, episodes, max_answer: int, cell: tuple, base_slots: i
         idx = np.arange(start, min(start + chunk, n))
         forced = {}
         if content != "policy":
-            base = det_thoughts[idx] if content != "zero" else torch.zeros(len(idx), k, actor.cfg.latent_dim, device=device)
-            if content == "foreign":
-                base = det_thoughts[torch.as_tensor(derangement(n, 0), device=device)[idx]]
-            elif content == "panel_mean":
-                base = det_thoughts.mean(0, keepdim=True).expand(len(idx), -1, -1)
+            base = forced_thoughts(content, idx, n, k, actor, det_thoughts, device)
             forced = {"think_forced": base.contiguous(), "think_override": torch.ones(k, dtype=torch.bool, device=device)}
         ro = episode_rollout(actor, decoder, episodes.select(idx), slots=base_slots + k, max_answer=max_answer,
                              think=k > 0, think_positions=p if k else None,
@@ -203,7 +231,7 @@ def main(argv=None):
                 if time.perf_counter() - start > args.seconds:
                     raise SystemExit(f"over budget at {label}/{name}")
                 r, first, drawn = decide(actor, decoder, episodes, pre.env.max_answer, cell, corpus.slots,
-                                            det_thoughts=thoughts_at.get(cell[0]))
+                                            det_thoughts=thoughts_at)
                 if cell[3] == "policy" and cell[2] is None and cell[1] == (8 if cell[0] else 0) and drawn is not None:
                     thoughts_at[cell[0]] = drawn
                 results[name] = (r, first)
@@ -245,6 +273,12 @@ def main(argv=None):
                 report["attention"][f"k{k}_p{p}"] = attention_mass(actor, decoder, episodes, pre.env.max_answer, k, p, corpus.slots)
             for k, z in thoughts_at.items():
                 report["thoughts"][k] = slot_stats(actor, decoder, z)
+                said = embedded_answers(episodes.vocab, nearest_tokens(decoder, z.float()).cpu().tolist())
+                right = grade(said, episodes.answers).float().cpu().numpy()
+                control = results[f"k{k}_p8"][0]
+                report["thoughts"][k]["embedded"] = {"spelled": float(np.mean([a is not None for a in said])),
+                                                     "right": float(right.mean()),
+                                                     "right_given_emitted_wrong": float(right[control == 0].mean())}
             outcomes[label] = {name: r.tolist() for name, (r, _) in results.items()}
             if label in args.sampled:
                 report["sampled"] = {}
