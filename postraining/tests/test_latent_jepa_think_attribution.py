@@ -7,6 +7,7 @@ import torch
 
 from postraining.latent_jepa.env import TextEnv
 from postraining.latent_jepa.text import episode_rollout
+from postraining.latent_jepa.think_credit_split import split_objectives
 from postraining.tests.test_latent_jepa_rl import gen, latent_model
 from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
 
@@ -41,3 +42,9 @@ def test_visible_thoughts_change_the_answer_state(tmp_path):
     env, model, decoder, prompts = setup(tmp_path)
     a, b = run(env, model, decoder, prompts, 5, 0), run(env, model, decoder, prompts, 5, 0, hide=True)
     assert not torch.allclose(a.means[:, 0], b.means[:, 0], atol=1e-5)
+
+
+def test_the_split_objectives_sum_to_the_trained_one():
+    logprob, coefficient = torch.randn(6, 9), torch.randn(6)
+    answer, thought = split_objectives(logprob, coefficient, 4, 6)
+    assert torch.isclose(answer + thought, (coefficient[:, None] * logprob).sum() / 6)
