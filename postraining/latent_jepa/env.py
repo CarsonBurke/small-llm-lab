@@ -27,7 +27,7 @@ from torch import Tensor
 from .bench import latent_bench, panel
 from .critic import BYTES, DIGITS, AnswerCodec, sequence
 from .marginal import AnswerLattice, LatticeBuilder
-from .model import LatentConfig, LatentModel, TokenLM, rollout
+from .model import LatentConfig, LatentModel, TokenLM, compress_thought_positions, padded_layout, rollout
 from .runs import load_parent
 from .task import ANSWER, END_ANSWER, END_THINK, EOS, EQ, PLUS, Corpus, SumTask
 from .text import (Episodes, TextCorpus, episode_rollout, text_latent_bench, text_token_bench, think_columns,
@@ -57,6 +57,7 @@ class Rollout:
     think: int = 0
     think_means: Tensor | None = None  # (B, K, k)
     think_noise: Tensor | None = None
+    think_positions: int | None = None  # the positions the K thoughts share (``compress_thought_positions``)
     # The text prompts' tokens (B, P), left-padded, whose encodings are the
     # forced prompt_latents: ``forced_latents`` recomputes them.
     prompt_tokens: Tensor | None = None
@@ -87,6 +88,15 @@ class Rollout:
         plain = model.encode(torch.cat([tokens[:, :cols.start], tokens[:, cols.stop:]], 1)).float()
         plain = plain.repeat_interleave(repeat, 0)
         return torch.cat([plain[:, :cols.start], self.prompt_latents[:, cols], plain[:, cols.start:]], 1)
+
+    def layout(self, key_valid: Tensor, max_len: int) -> tuple[Tensor, Tensor]:
+        """(positions, attention mask) of a [prompt, completion] forward's
+        ``key_valid`` columns, as the free run laid them out."""
+        if not self.think or self.think_positions in (None, self.think):
+            return padded_layout(key_valid, max_len)
+        positions, mask = padded_layout(key_valid, key_valid.shape[1] + 1)
+        cols = think_columns(self.prompt_latents.shape[1], self.think)
+        return compress_thought_positions(positions, cols, self.think_positions).clamp(min=0, max=max_len - 1), mask
 
     def shared_columns(self) -> int:
         """How many leading columns of [prompt, completion] every row of a
@@ -280,15 +290,21 @@ class TextEnv:
     think_roles = roles
     default_max_branch = 4
 
-    def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False):
+    def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False,
+                 think_positions: int | None = None):
         if think < 0 or think and corpus.slots:
             raise ValueError("free thinking slots go on a corpus without forced slots")
+        self.think_positions = think if think_positions is None else think_positions
+        if not (1 <= self.think_positions <= think or self.think_positions == think == 0):
+            raise ValueError("the thoughts share between one and all of their own positions")
         self.corpus, self.vocab, self.max_answer, self.think = corpus, corpus.vocab, max_answer, think
         # Latent rollouts on static caches and CUDA graphs (``decode``): rl.py's, recorded in its contract.
         self.static_kv = static_kv
         self.slots = corpus.slots + think  # every prompt's slot count
-        self.train = self._pool(corpus.splits["train"]).fitting(corpus.seq_len, self.slots)
-        self.dev = self._pool(corpus.splits["dev"]).fitting_as_bytes(corpus.seq_len, self.slots)
+        # Fitting is a matter of positions: the pools are those of a row with the shared positions' slots.
+        held = corpus.slots + self.think_positions
+        self.train = self._pool(corpus.splits["train"]).fitting(corpus.seq_len, held)
+        self.dev = self._pool(corpus.splits["dev"]).fitting_as_bytes(corpus.seq_len, held)
         modules = np.array(self.train.modules)
         self.by_module = {m: np.flatnonzero(modules == m) for m in sorted(set(self.train.modules))}
 
@@ -302,7 +318,9 @@ class TextEnv:
         return episodes.select(np.flatnonzero(keep))
 
     def contract(self) -> dict:
-        return {"data": self.corpus.contract(), **({"think": {"slots": self.think}} if self.think else {}),
+        return {"data": self.corpus.contract(), **({"think": {"slots": self.think} | ({"positions": self.think_positions}
+                                                  if self.think_positions != self.think else {})}
+                                                 if self.think else {}),
                 "rl_pool": {"rule": "gradable, answer <= codec bytes and < max_answer tokens; train fitting, "
                                     "held-out dev fitting_as_bytes",
                             "train_size": len(self.train), "dev_size": len(self.dev), "max_answer": self.max_answer}}
@@ -328,13 +346,13 @@ class TextEnv:
         ro = episode_rollout(model, decoder, prompts, slots=self.slots, max_answer=self.max_answer,
                              noise_scale=noise_scale, generator=generator, group=group, branch_at=branch_at,
                              prefix=prefix, forced=forced, bottleneck=bottleneck, noise_at=noise_at, std=std,
-                             think=bool(self.think), decode_generator=decode_generator, horizon=horizon,
+                             think=bool(self.think), think_positions=self.think_positions, decode_generator=decode_generator, horizon=horizon,
                              think_forced=think_forced, think_override=think_override, thought_noise=thought_noise,
                              answer_noise=answer_noise, static_kv=self.static_kv, answer_pairs=answer_pairs,
                              noise_map=noise_map)
         return Rollout(prompts, ro.prompt_latents, ro.prompt_valid, ro.latents, ro.means, ro.noise, ro.tokens,
                        ro.valid, ro.rewards, ro.answers, ro.group, ro.valid.clone(), ro.think, ro.think_means,
-                       ro.think_noise, ro.prompt_tokens)
+                       ro.think_noise, self.think_positions, ro.prompt_tokens)
 
     def targets(self, prompts: Episodes, per: int = 1, device=None) -> Tensor:
         return self.encode([a for a in prompts.answers for _ in range(per)], device)
@@ -396,7 +414,8 @@ class TextEnv:
         return distances[-1] if distances[-1] <= len(text) else None
 
     def remaining_steps(self, prompts: Episodes, row: int, written: list[int], max_len: int | None = None) -> int:
-        room = (self.corpus.seq_len if max_len is None else max_len) - len(prompts.prompt(row, self.slots))
+        room = (self.corpus.seq_len if max_len is None else max_len) - len(
+            prompts.prompt(row, self.corpus.slots + self.think_positions))
         return min(self.max_answer, room) - len(written)
 
     def target_reason(self, answer, written: list[int], remaining: int) -> str | None:

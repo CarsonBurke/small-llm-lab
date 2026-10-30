@@ -272,6 +272,20 @@ def padded_mask(key_valid: Tensor) -> Tensor:
     return ((causal & key_valid[:, None, :]) | eye)[:, None]
 
 
+def compress_thought_positions(positions: Tensor, cols: slice, position_slots: int) -> Tensor:
+    """(B, T) uncapped ``positions`` with the K thinking slots at ``cols``
+    sharing ``position_slots`` positions in order, and every later column
+    moved back by the difference: a row's forced tail and answer sit at the
+    positions they hold with ``position_slots`` slots, inside the window the
+    table was trained on, however long the row thinks."""
+    k = cols.stop - cols.start
+    slot = torch.arange(k, device=positions.device)
+    shift = torch.zeros(positions.shape[1], dtype=positions.dtype, device=positions.device)
+    shift[cols.start:cols.stop] = slot - slot * position_slots // k
+    shift[cols.stop:] = k - position_slots
+    return positions - shift
+
+
 def padded_layout(key_valid: Tensor, max_len: int) -> tuple[Tensor, Tensor]:
     """(positions (B, T), attention mask) of left-padded rows: positions
     count real keys from 0 (capped at the window's last position; only

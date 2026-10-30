@@ -32,7 +32,7 @@ from torch import Tensor
 
 from . import vocab as V
 from .decode import static_decoder
-from .model import padded_mask
+from .model import compress_thought_positions, padded_mask
 from .telemetry import to_device
 
 CORPUS_SCHEMAS = {V.SCHEMA: "latent_jepa_byte_corpus/v1", V.BPE_SCHEMA: "latent_jepa_token_corpus/v1"}
@@ -502,6 +502,7 @@ def grade(answers: list[str | None], gold: list[str]) -> Tensor:
 def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answer: int = 32, noise_scale: float = 0.0,
                     generator: torch.Generator | None = None, group: int = 1, branch_at: int = 0,
                     prefix: Tensor | None = None, forced: Tensor | None = None, bottleneck: bool = False,
+                    think_positions: int | None = None,
                     noise_at: str = "both", std=None, think: bool = False,
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
@@ -623,11 +624,15 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                != [vocab.slot] * slots for p in base):
             raise ValueError("thinking prompts end in the slots and their two closing tokens")
         tokens, key_valid, positions = (x.repeat_interleave(group, 0) for x in (tokens, key_valid, positions))
+        if think_positions is not None and think_positions != slots:
+            positions = compress_thought_positions(positions, cols, think_positions)
     prompt_tokens, prompt_valid = tokens, key_valid
-    steps = _answer_steps([len(p) for p in base], model.cfg.max_len, max_answer)
+    # A row's room is counted in positions: its slots beyond the positions they share take none.
+    extra = slots - think_positions if think and think_positions is not None else 0
+    steps = _answer_steps([len(p) - extra for p in base], model.cfg.max_len, max_answer)
     # A horizon run's last step, from the host (``horizon_stop``): the loop reads no ``done``.
     stop = None if horizon is None else horizon_stop(
-        horizon.tolist(), [len(p) - 1 for p in base for _ in range(group)], model.cfg.max_len, steps)
+        horizon.tolist(), [len(p) - 1 - extra for p in base for _ in range(group)], model.cfg.max_len, steps)
     if not 0 <= branch_at < steps:
         raise ValueError("branch point must precede the last answer slot")
     free_at = branch_at

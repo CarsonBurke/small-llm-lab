@@ -325,6 +325,9 @@ def parse_args(argv=None):
     ap.add_argument("--think-slots", type=int,
                     help="free thinking slots before </think>: latent or text-token actions of the policy "
                          f"(default {DEFAULT_RECIPE['think_slots']} for the latent arm's score estimator, 0 otherwise)")
+    ap.add_argument("--think-positions", type=int,
+                    help="positions the thinking slots share in order (default: one each), so a row's tail and answer "
+                         "keep the positions of a run with this many slots (the table's window bounds a row's positions)")
     ap.add_argument("--value-lr", type=float, default=DEFAULT_RECIPE["value_lr"], help="--baseline value: the head's AdamW rate; q: its linear head's (the backbone takes "
                          "the actor's --optimizer, --actor-lr and --matrix-lr)")
     ap.add_argument("--value-hidden", type=int, default=256, help="--baseline value: the head's width")
@@ -485,6 +488,8 @@ def parse_args(argv=None):
         ap.error(f"the token arm's baselines are {', '.join(TOKEN_BASELINES)}, without --mask-score")
     if args.think_slots < 0:
         ap.error("--think-slots counts slots")
+    if args.think_positions is not None and args.arm != "latent":
+        ap.error("--think-positions lays out the latent arm's thoughts")
     if args.think_slots and (args.estimator != "score" or args.baseline in CRITIC_BASELINES or args.mask_score
                              or args.credit_region != "all"):
         ap.error("free thinking slots take the score estimator with a critic-free baseline, all actions "
@@ -606,7 +611,7 @@ def latent_policy(actor, std_head, ro: Rollout, states: bool = False):
         raise ValueError("the actor runs in eval mode (BatchNorm keeps its pretrained running statistics)")
     prompt = ro.prompt_latents if ro.prompt_tokens is None else ro.forced_latents(actor, per_group=True)
     z, key_valid, _ = sequence(prompt, ro.prompt_valid, ro.latents, ro.valid)
-    positions, mask = padded_layout(key_valid[:, :-1], actor.cfg.max_len)
+    positions, mask = ro.layout(key_valid[:, :-1], actor.cfg.max_len)
     h = shared_prefix_states(actor, z[:, :-1], positions, mask, ro.group, ro.shared_columns())
     h = ro.action_outputs(h, ro.shared_columns() - 1)
     mu = actor.mu_proj(h, None, False).float()
@@ -1737,7 +1742,7 @@ def main(argv=None):
         raise SystemExit("RL runs on DeepMind episodes (the one-pass plan)")
     if args.think_slots:
         plain_pool = len(env.train)
-        env = TextEnv(env.corpus, env.max_answer, think=args.think_slots)
+        env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")

@@ -363,3 +363,29 @@ def test_shared_prefix_policy_equals_the_full_forward_in_value_and_gradient(envs
     assert set(shared_grad) == set(full_grad) and any(n.startswith("encoder") for n in full_grad)
     for name, g in full_grad.items():
         assert torch.allclose(shared_grad[name], g, rtol=1e-3, atol=1e-3 * float(g.abs().amax()) + 1e-6), name
+
+
+def test_shared_thought_positions_keep_the_tail_and_answer_where_fewer_slots_put_them(tmp_path):
+    c = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    few, many = TextEnv(c, max_answer=6, think=2), TextEnv(c, max_answer=6, think=9, think_positions=2)
+    assert len(few.train) == len(many.train) and few.train.questions == many.train.questions
+    assert many.contract()["think"] == {"slots": 9, "positions": 2} and few.contract()["think"] == {"slots": 2}
+    model, decoder = latent_model()
+    std = varied_std(model)
+    ro = many.rollout(model, decoder, PROMPTS, std=std, generator=gen(6), group=2)
+    z, key_valid, _ = ro.sequence()
+    positions = ro.layout(key_valid[:, :-1], model.cfg.max_len)[0]
+    plain = few.rollout(model, decoder, PROMPTS, std=std, generator=gen(6), group=2)
+    plain_positions = plain.layout(plain.sequence()[1][:, :-1], model.cfg.max_len)[0]
+    cols = think_columns(ro.prompt_latents.shape[1], 9)
+    assert torch.equal(positions[:, cols.stop:], plain_positions[:, cols.start + 2:][:, :positions.shape[1] - cols.stop])
+    assert torch.equal(positions[:, :cols.start], plain_positions[:, :cols.start])
+    for row, start in zip(positions, plain_positions[:, cols.start]):
+        assert row[cols].tolist() == [int(start) + s * 2 // 9 for s in range(9)]
+    # The free run's own layout is the replay's, on static and dict caches alike.
+    for env in (many, TextEnv(c, max_answer=6, think=9, think_positions=2, static_kv=True)):
+        ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(6), group=2)
+        with torch.no_grad():
+            mu = latent_policy(model, std, ro)[0]
+        actions, means, _, valid = ro.actions()
+        assert (mu - means)[valid].abs().amax() < 1e-4
