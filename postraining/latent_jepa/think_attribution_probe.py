@@ -226,15 +226,21 @@ def main(argv=None):
                 k = {100: CONTROL, 8: "k8_p8", 0: "k0"}[trained_slots]
                 if [x["question"] for x in ref] != list(episodes.questions):
                     raise SystemExit(f"{label}: {references[label]} is another panel")
-                flips = float(np.mean([x["reward"] != float(y) for x, y in zip(ref, results[k][0])]))
-                report["reference_outcome_flips"] = flips
-                print(f"{label} reference flips {flips:.5f}", flush=True)
-                # A chaotic 100-step run flips some near-ties under another batch's rounding: an accuracy
-                # shift, not the flip count, would mean another policy.
-                shift = float(np.mean([float(y) - x["reward"] for x, y in zip(ref, results[k][0])]))
-                report["reference_accuracy_shift"] = shift
-                if abs(shift) > 0.005:
-                    raise SystemExit(f"{label}: {k} does not reproduce {references[label]} (shift {shift})")
+                saved = np.array([x["reward"] for x in ref])
+                # The bench's own call: the whole panel in one batch, over static and over dict caches. The
+                # cells' 1024-row chunks differ from it only by their padding, which ``chunked_flips`` measures.
+                flips = {"chunked_flips": float((results[k][0] != saved).mean()),
+                         "chunked_shift": float(results[k][0].mean() - saved.mean())}
+                for name, static in (("whole_static_flips", True), ("whole_eager_flips", False)):
+                    whole = episode_rollout(actor, decoder, episodes, slots=corpus.slots + trained_slots,
+                                            max_answer=pre.env.max_answer, think=trained_slots > 0,
+                                            think_positions=CELLS[k][1] if trained_slots else None, static_kv=static)
+                    flips[name] = float((whole.rewards.float().cpu().numpy() != saved).mean())
+                report["reference"] = flips
+                print(f"{label} reference {flips}", flush=True)
+                if min(flips["whole_static_flips"], flips["whole_eager_flips"]) > 0:
+                    (args.run_dir / f"reference_failure_{label}.json").write_text(json.dumps(flips))
+                    raise SystemExit(f"{label}: neither whole-panel run reproduces {references[label]}: {flips}")
             for k, p in ((0, 0), (8, 8), (100, 8), (100, 0)):
                 report["attention"][f"k{k}_p{p}"] = attention_mass(actor, decoder, episodes, pre.env.max_answer, k, p, corpus.slots)
             for k, z in thoughts_at.items():
