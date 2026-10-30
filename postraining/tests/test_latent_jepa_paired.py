@@ -303,6 +303,9 @@ def test_probe_contrasts_recover_noise_ratios_and_flag_bias():
     assert abs(point["crn"]["noise_ratio"] - 0.36) < 0.03 and point["crn"]["noise_ratio_se"] < 0.03
     assert abs(point["iid"]["noise_ratio"] - 0.81) < 0.05
     assert all(abs(point[name]["bias_z"]) < 3 for name in ("crn", "crn_level", "iid"))
+    # Independent noises: the partner/level mix is (V_l crn + V_p crn_level) / (V_p + V_l), lambda V_l / (V_p + V_l).
+    mix = point["crn_mix"]
+    assert abs(mix["lambda"] - 1 / 1.36) < 0.05 and abs(mix["noise_ratio"] - 0.36 / 1.36) < 0.03
     flagged = contrasts(synthetic_gram({"crn": 0.6}, bias="crn"))
     assert flagged["crn"]["bias_z"] > 3
 

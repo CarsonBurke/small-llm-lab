@@ -102,7 +102,9 @@ def coefficients(q_iid: torch.Tensor, q_crn: torch.Tensor, group: int) -> dict[s
 
 def contrasts(gram: torch.Tensor) -> dict:
     """From the (K, E, K, E) Gram matrix of block means: each J_{M-1} estimator's noise power
-    over the reference's and its bias, each with a delete-one-block jackknife SE."""
+    over the reference's and its bias, and ``crn_mix``: the variance-optimal thought baseline
+    lambda q_partner + (1 - lambda) m_b on the crn run (fit on the same blocks, so optimistic: a
+    design input, not a verdict), each with a delete-one-block jackknife SE."""
     ref = NAMES.index(REFERENCE)
 
     def stats(g):
@@ -113,6 +115,14 @@ def contrasts(gram: torch.Tensor) -> dict:
             i, r = NAMES.index(name), NAMES.index(REFERENCE if ":" not in name else f"{REFERENCE}:think")
             diff = dot[i, i] + dot[r, r] - 2 * dot[i, r]
             out[name] = {"noise_ratio": float(noise[i] / noise[r]), "bias": float(diff / dot[r, r])}
+        # The thought baseline lambda q_partner + (1 - lambda) m_b on the crn run: its update is
+        # crn_level + lambda (crn - crn_level), with noise V_l + 2 lambda C + lambda^2 D.
+        cov = second - dot
+        p, l, r = NAMES.index("crn"), NAMES.index("crn_level"), NAMES.index(REFERENCE)
+        d = cov[p, p] + cov[l, l] - 2 * cov[p, l]
+        c = cov[p, l] - cov[l, l]
+        lam = -c / d
+        out["crn_mix"] = {"lambda": float(lam), "noise_ratio": float((cov[l, l] + 2 * lam * c + lam ** 2 * d) / noise[r])}
         return out
 
     k = gram.shape[0]
@@ -124,10 +134,11 @@ def contrasts(gram: torch.Tensor) -> dict:
         reps.append(stats(gram[keep][:, :, keep]))
         keep[j] = True
     for name, entry in point.items():
-        for stat in ("noise_ratio", "bias"):
+        for stat in list(entry):
             values = np.array([rep[name][stat] for rep in reps])
             entry[f"{stat}_se"] = float(np.sqrt((k - 1) / k * ((values - values.mean()) ** 2).sum()))
-        entry["bias_z"] = entry["bias"] / entry["bias_se"] if entry["bias_se"] > 0 else math.nan
+        if "bias" in entry:
+            entry["bias_z"] = entry["bias"] / entry["bias_se"] if entry["bias_se"] > 0 else math.nan
     assert ref == 0  # summary's cos_ref / ascent_ref read the first name
     return point
 
@@ -240,7 +251,8 @@ def main(argv=None):
         c = r["contrast"]["all"]
         print(r["checkpoint"], {name: (round(c[name]["noise_ratio"], 3), round(c[name]["noise_ratio_se"], 3),
                                        round(c[name]["bias_z"], 2)) for name in J7[1:]},
-              {name: round(r["summary"]["all"][name]["snr_batch"], 4) for name in TOTALS}, round(r["seconds"]))
+              {name: round(r["summary"]["all"][name]["snr_batch"], 4) for name in TOTALS},
+              {k: round(v, 3) for k, v in c["crn_mix"].items()}, round(r["seconds"]))
     print(json.dumps(out["verdict"]))
 
 
