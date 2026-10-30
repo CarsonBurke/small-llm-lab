@@ -38,7 +38,6 @@ from .sigma_probe import load
 
 SCHEMA = "crossed_probe/v1"
 SEED_DOMAIN = 8 << 60
-REFERENCE = "maxrl"
 TOTALS = ("maxrl", "crossed")
 NAMES = TOTALS + tuple(f"{name}:think" for name in TOTALS)
 NOISE_MAX, NOISE_BOUND, NOISE_SE, BIAS_SE = 0.65, 0.8, 2.0, 3.0
@@ -124,7 +123,7 @@ def verdict(results: list[dict]) -> dict:
         quieter &= actor["noise_ratio"] <= NOISE_MAX and actor["noise_ratio"] + NOISE_SE * actor["noise_ratio_se"] < NOISE_BOUND
         for group, contrast in r["contrast"].items():
             c = contrast["crossed"]
-            if c["noise_ratio"] - NOISE_SE * c["noise_ratio_se"] > 1:
+            if not c["noise_ratio"] - NOISE_SE * c["noise_ratio_se"] <= 1:
                 noisier.append((r["checkpoint"], group, c["noise_ratio"]))
             if not c["bias_z"] <= BIAS_SE:
                 biased.append((r["checkpoint"], group, c["bias_z"]))
@@ -163,6 +162,7 @@ def probe(args, checkpoint: str, device) -> dict:
         lattice = env.answer_lattice(prompts, group, device)
         seed = SEED_DOMAIN + (args.seed << 32) + index
         with torch.no_grad():
+            torch.cuda.synchronize()  # the previous batch's backward work is not this rollout's
             t0 = time.perf_counter()
             ro = env.rollout(actor, decoder, prompts, std=std_head, group=group, horizon=lattice.horizon,
                              generator=torch.Generator(device=device).manual_seed(seed))
@@ -184,6 +184,10 @@ def probe(args, checkpoint: str, device) -> dict:
         if not (torch.equal(cf_noise[:, k:], noise[:, k:]) and torch.equal(cf_valid, valid)
                 and torch.equal(cf_actions[:, :k], crossed)):
             raise SystemExit("the crossed run is not the first run's answer noise after the next row's thoughts")
+        if b % per_block == 0:  # the rerun's graph-replayed means against a fresh replay, as for the first run
+            with torch.no_grad():
+                cf_replay = float((latent_policy(actor, std_head, cf)[0] - cf.actions()[1])[cf_valid].abs().max())
+            replay_gap = max(replay_gap, cf_replay)
         co = coefficients(q, baseline, group)
         rewards.append(float(q.mean()))
         cross_rewards.append(float(baseline.mean()))
