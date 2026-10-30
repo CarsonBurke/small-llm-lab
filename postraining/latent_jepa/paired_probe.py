@@ -64,7 +64,7 @@ J7 = ("iid_level", "crn", "crn_level", "iid")
 TOTALS = J7 + ("j15",)
 NAMES = TOTALS + tuple(f"{name}:think" for name in TOTALS)
 NOISE_MAX, NOISE_SE, BIAS_SE = 0.8, 2.0, 3.0
-REPLAY_TOLERANCE = 1e-4  # relative replay gap of a mean, eager fp32
+REPLAY_TOLERANCE = 1e-3  # the replayed means against the rollout's, max abs coordinate (the gates'), fail closed
 
 
 def parse_args(argv=None):
@@ -193,7 +193,7 @@ def probe(args, checkpoint: str, device) -> dict:
     per_block = args.batches // args.blocks
     blocks = torch.zeros(args.blocks, len(NAMES), sum(sizes), device=device)
     group, n = args.group, args.prompts * args.group
-    replay_gap, q_means, gaps, start = 0.0, {"iid": [], "crn": []}, [], time.perf_counter()
+    replay_gap, replay_relative, q_means, gaps, start = 0.0, 0.0, {"iid": [], "crn": []}, [], time.perf_counter()
     for b in range(args.batches):
         index = args.start + b
         prompts = env.train.select(plan.indices[index * args.prompts:(index + 1) * args.prompts])
@@ -213,8 +213,10 @@ def probe(args, checkpoint: str, device) -> dict:
             # One run's replay graph at a time: its estimators' gradients, then it is freed.
             actions, means, _, valid = ro.actions()
             mu, std = latent_policy(actor, std_head, ro)
-            replay_gap = max(replay_gap, float(((mu.detach() - means).norm(dim=-1)
-                                                / std.detach().square().sum(-1).sqrt())[valid].max()))
+            gap = (mu.detach() - means)[valid]
+            replay_gap = max(replay_gap, float(gap.abs().max()))
+            # The same gap in noise units, ||mu - mean|| / ||sigma||: how far a score moves.
+            replay_relative = max(replay_relative, float((gap.norm(dim=-1) / std.detach()[valid].norm(dim=-1)).max()))
             logp = P.log_prob(actions, mu, std) * valid
             k = ro.think
             think_sum, answer_sum = logp[:, :k].sum(-1), logp[:, k:].sum(-1)
@@ -232,14 +234,15 @@ def probe(args, checkpoint: str, device) -> dict:
                 blocks[b // per_block, NAMES.index(name)] += flat / per_block
             del mu, std, logp, think_sum, answer_sum, decoded, surrogates
     seconds = time.perf_counter() - start
-    if replay_gap > REPLAY_TOLERANCE:
+    if not replay_gap <= REPLAY_TOLERANCE:
         raise SystemExit(f"the replay drifted from the rollout ({replay_gap:.2e}): the scores are not the draws'")
     bounds = np.cumsum([0] + sizes)
     grams = {name: gram_matrix(blocks[..., lo:hi]).cpu() for name, lo, hi in zip(groups, bounds[:-1], bounds[1:])}
     grams["all"] = sum(grams.values())
     del blocks
     result = {"checkpoint": checkpoint, "checkpoint_sha256": digest, "iteration": iteration, "think_slots": slots,
-              "parameters": dict(zip(groups, sizes)), "seconds": seconds, "replay_max_relative_gap": replay_gap,
+              "parameters": dict(zip(groups, sizes)), "seconds": seconds, "replay_max_abs_gap": replay_gap,
+              "replay_max_relative_gap": replay_relative,
               "reward": {run: float(np.mean(v)) for run, v in q_means.items()},
               "crn_within_pair_q_gap": float(np.mean(gaps)), "summary": {}, "contrast": {}}
     for name, gram in grams.items():
@@ -259,8 +262,10 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     results = []
-    for checkpoint in args.checkpoint:
+    for i, checkpoint in enumerate(args.checkpoint):
         results.append(probe(args, checkpoint, device))
+        # Each checkpoint's result as it completes: a later failure keeps the earlier ones.
+        (args.out / f"checkpoint_{i}.json").write_text(json.dumps(results[-1], indent=2))
         torch.cuda.empty_cache()
     out = {"schema": SCHEMA, "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
            "plan_batches": [args.start, args.start + args.batches], "results": results, "verdict": verdict(results)}
