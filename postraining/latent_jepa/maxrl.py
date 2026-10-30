@@ -178,3 +178,28 @@ def paired_maxrl_coefficients(q: Tensor, group: int, pairing: str) -> PairedMaxR
     answer = half * (q - level)
     thought = answer if pairing == "iid_level" else half * (q - pair.flip(-1).reshape(-1))
     return PairedMaxRL(thought, answer, half, block.any_success, level)
+
+
+def cross_rows(x: Tensor, group: int) -> Tensor:
+    """(B, ...) each row replaced by the next row of its prompt's group, cyclically: every row
+    takes a thought from another row, never its own."""
+    if group < 2:
+        raise ValueError("crossing rows needs a group of 2 or more")
+    return x.view(-1, group, *x.shape[1:]).roll(-1, 1).reshape(x.shape)
+
+
+def crossed_maxrl_coefficients(q: Tensor, baseline: Tensor, group: int) -> PairedMaxRL:
+    """MaxRL on ``group`` independent rows (the J_{N-1} of ``maxrl_coefficients``, unchanged), with
+    a counterfactual thought baseline, float64.
+
+    ``baseline`` b_i = q(z_{pi(i)}, eps_i) is row i's own answer noise rerun after another row's
+    thoughts (``cross_rows``). Given every other row, row i's thought score S_i^think reads only
+    z_i, and neither c_i (the other rows' q_j) nor b_i (z_{pi(i)}, eps_i) depends on z_i, so
+    E[c_i b_i S_i^think] = 0 and c_i (q_i - b_i) S_i^think has the expectation of
+    c_i (q_i - m_i) S_i^think. b_i does read eps_i, so it may not touch the answer score, which keeps
+    MaxRL's a_i. The shared eps_i cancels from q_i - b_i without coupling any two scored rows, so
+    the answer term and the decoder term are MaxRL's own, row for row.
+    Coefficients follow the sum convention of ``maxrl_coefficients``."""
+    co = maxrl_coefficients(q, group)
+    return PairedMaxRL(co.decoder * (q.detach().double() - baseline.detach().double()), co.actor, co.decoder,
+                       co.any_success, co.level)
