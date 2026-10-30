@@ -507,7 +507,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
                     think_override: Tensor | None = None, thought_noise: bool = True,
                     answer_noise: bool = True, static_kv: bool = False,
-                    answer_pairs: bool = False) -> EpisodeRollout:
+                    answer_pairs: bool = False, noise_map=None) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -565,6 +565,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     numbers, ``maxrl.paired_maxrl_coefficients``); their thoughts are drawn
     independently, so each row is still marginally a policy draw. A horizon
     run's pair shares its horizon.
+
+    ``noise_map`` (a frozen-weight diagnostic, ``noise_geometry_probe``): (kind, mu, scale, eps) -> z
+    replaces mu + s * eps at free thoughts (kind "thought") and answer latents (kind "answer"), fresh
+    per step; ``think_means`` and ``noise`` keep mu and eps, so such a run has no replayable score.
 
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
@@ -665,6 +669,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             eps = torch.randn(rows, k, device=device, generator=generator) if noisy else \
                 torch.zeros(rows, k, device=device)
             z = mu + scale * eps if thought_noise else mu
+            if noise_map is not None:
+                z = noise_map("thought", mu, scale, eps)
             if think_override is not None and bool(think_override[s]):
                 z = think_forced[:, s].float()
             prompt_latents[:, t], think_means[:, s], think_noise[:, s] = z, mu, eps
@@ -717,6 +723,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             eps = torch.randn(rows, k, device=device, generator=generator) if noisy else \
                 torch.zeros(rows, k, device=device)
             z = mu + scale * eps if answer_noise else mu
+            if noise_map is not None:
+                z = noise_map("answer", mu, scale, eps)
             fed = mu if noise_at == "decode" else z
         latents[:, j], means[:, j], noise[:, j] = fed, mu, eps
         # Under ``feed`` free slots decode mu; per-row forced slots decode their own latent.

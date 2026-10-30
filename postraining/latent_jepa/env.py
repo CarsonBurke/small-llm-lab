@@ -316,13 +316,14 @@ class TextEnv:
                 noise_at: str = "both", std=None, decode_generator: torch.Generator | None = None,
                 horizon: Tensor | None = None, think_forced: Tensor | None = None,
                 think_override: Tensor | None = None, thought_noise: bool = True,
-                answer_noise: bool = True, answer_pairs: bool = False) -> Rollout:
+                answer_noise: bool = True, answer_pairs: bool = False, noise_map=None) -> Rollout:
         ro = episode_rollout(model, decoder, prompts, slots=self.slots, max_answer=self.max_answer,
                              noise_scale=noise_scale, generator=generator, group=group, branch_at=branch_at,
                              prefix=prefix, forced=forced, bottleneck=bottleneck, noise_at=noise_at, std=std,
                              think=bool(self.think), decode_generator=decode_generator, horizon=horizon,
                              think_forced=think_forced, think_override=think_override, thought_noise=thought_noise,
-                             answer_noise=answer_noise, static_kv=self.static_kv, answer_pairs=answer_pairs)
+                             answer_noise=answer_noise, static_kv=self.static_kv, answer_pairs=answer_pairs,
+                             noise_map=noise_map)
         return Rollout(prompts, ro.prompt_latents, ro.prompt_valid, ro.latents, ro.means, ro.noise, ro.tokens,
                        ro.valid, ro.rewards, ro.answers, ro.group, ro.valid.clone(), ro.think, ro.think_means,
                        ro.think_noise, ro.prompt_tokens)
