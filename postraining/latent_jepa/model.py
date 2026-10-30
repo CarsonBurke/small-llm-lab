@@ -286,6 +286,30 @@ def compress_thought_positions(positions: Tensor, cols: slice, position_slots: i
     return positions - shift
 
 
+def workspace_positions(positions: Tensor, cols: slice, window: int) -> Tensor:
+    """(B, T) uncapped ``positions`` of a fixed workspace: slot s holds the s mod ``window``th of the
+    ``window`` positions, so any ``window`` consecutive slots hold distinct ones, and later columns sit
+    where a ``window``-slot run holds them."""
+    k = cols.stop - cols.start
+    slot = torch.arange(k, device=positions.device)
+    shift = torch.zeros(positions.shape[1], dtype=positions.dtype, device=positions.device)
+    shift[cols.start:cols.stop] = slot - slot % window
+    shift[cols.stop:] = k - window
+    return positions - shift
+
+
+def workspace_keep(width: int, cols: slice, window: int, device) -> Tensor:
+    """(T, T) bool: which keys a query may read under a fixed workspace. Each thought reads the prompt
+    and the last ``window`` thoughts, itself included; every later query the prompt and the final
+    ``window`` thoughts, whatever the thought count."""
+    keep = torch.ones(width, width, dtype=torch.bool, device=device)
+    keep[cols.start:, cols] = False
+    for t in range(cols.start, cols.stop):
+        keep[t, max(cols.start, t - window + 1):t + 1] = True
+    keep[cols.stop:, cols.stop - window:cols.stop] = True
+    return keep
+
+
 def padded_layout(key_valid: Tensor, max_len: int) -> tuple[Tensor, Tensor]:
     """(positions (B, T), attention mask) of left-padded rows: positions
     count real keys from 0 (capped at the window's last position; only

@@ -32,7 +32,7 @@ from torch import Tensor
 
 from . import vocab as V
 from .decode import static_decoder
-from .model import compress_thought_positions, padded_mask
+from .model import compress_thought_positions, workspace_keep, workspace_positions, padded_mask
 from .telemetry import to_device
 
 CORPUS_SCHEMAS = {V.SCHEMA: "latent_jepa_byte_corpus/v1", V.BPE_SCHEMA: "latent_jepa_token_corpus/v1"}
@@ -509,7 +509,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     think_override: Tensor | None = None, thought_noise: bool = True,
                     answer_noise: bool = True, static_kv: bool = False,
                     answer_pairs: bool = False, noise_map=None,
-                    hide_thoughts: Tensor | None = None) -> EpisodeRollout:
+                    hide_thoughts: Tensor | None = None, think_window: int | None = None) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -576,6 +576,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     and answer latents attend to none of the marked thoughts' keys. All of them hidden with
     ``think_positions`` 0, which puts the closers at their zero-slot positions, is the zero-slot run.
 
+    ``think_window``: a fixed workspace (``model.workspace_keep``): free thoughts in ring positions, every
+    query reading the prompt and only the last ``think_window`` thoughts. Over dict caches, whose keys stay
+    in place behind the mask. With ``think_window`` = ``slots`` it is the plain run.
+
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
     token marginal needs (``marginal.py``: z is fed back, not the token, so
@@ -606,6 +610,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("think_override marks the slots think_forced feeds: both or neither")
     if think_override is not None and (think_override.shape != (slots,) or think_forced.shape[1] != slots):
         raise ValueError("think_override holds one flag per slot, think_forced one latent per row and slot")
+    if think_window is not None and (not think or static_kv or hide_thoughts is not None
+                                     or think_positions != think_window or not 1 <= think_window <= slots):
+        raise ValueError("a workspace of free thoughts runs over dict caches, at think_positions = think_window")
     if hide_thoughts is not None and (not think or static_kv or hide_thoughts.shape != (slots,)):
         raise ValueError("hide_thoughts marks free thinking slots, over dict caches")
     if decode_generator is not None and horizon is not None:
@@ -631,7 +638,11 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                != [vocab.slot] * slots for p in base):
             raise ValueError("thinking prompts end in the slots and their two closing tokens")
         tokens, key_valid, positions = (x.repeat_interleave(group, 0) for x in (tokens, key_valid, positions))
-        if think_positions is not None and think_positions != slots:
+        if think_window is not None:
+            positions = workspace_positions(positions, cols, think_window)
+            hide_thoughts = torch.arange(slots, device=device) < slots - think_window
+            keep = workspace_keep(width, cols, think_window, device)
+        elif think_positions is not None and think_positions != slots:
             positions = compress_thought_positions(positions, cols, think_positions)
     prompt_tokens, prompt_valid = tokens, key_valid
     # A row's room is counted in positions: its slots beyond the positions they share take none.
@@ -694,8 +705,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             if dec is not None:
                 mu, h = dec.step(z[:, None], positions[:, t:t + 1])
             else:
+                seen = key_valid[:, :t + 1] if think_window is None else key_valid[:, :t + 1] & keep[t, :t + 1]
                 mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
-                                      mask=key_valid[:, None, None, :t + 1])
+                                      mask=seen[:, None, None])
         tail = slice(cols.stop, width)
         if hide_thoughts is not None:
             key_valid = key_valid.clone()

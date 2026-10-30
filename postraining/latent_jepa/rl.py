@@ -328,6 +328,9 @@ def parse_args(argv=None):
     ap.add_argument("--think-positions", type=int,
                     help="positions the thinking slots share in order (default: one each), so a row's tail and answer "
                          "keep the positions of a run with this many slots (the table's window bounds a row's positions)")
+    ap.add_argument("--think-window", type=int,
+                    help="a fixed workspace (model.workspace_keep): every query reads the prompt and only the last "
+                         "this many thoughts, which take as many ring positions")
     ap.add_argument("--value-lr", type=float, default=DEFAULT_RECIPE["value_lr"], help="--baseline value: the head's AdamW rate; q: its linear head's (the backbone takes "
                          "the actor's --optimizer, --actor-lr and --matrix-lr)")
     ap.add_argument("--value-hidden", type=int, default=256, help="--baseline value: the head's width")
@@ -1746,7 +1749,8 @@ def main(argv=None):
         raise SystemExit("RL runs on DeepMind episodes (the one-pass plan)")
     if args.think_slots:
         plain_pool = len(env.train)
-        env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions)
+        env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
+                      think_window=args.think_window)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
