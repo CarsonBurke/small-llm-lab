@@ -508,7 +508,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
                     think_override: Tensor | None = None, thought_noise: bool = True,
                     answer_noise: bool = True, static_kv: bool = False,
-                    answer_pairs: bool = False, noise_map=None) -> EpisodeRollout:
+                    answer_pairs: bool = False, noise_map=None,
+                    hide_thoughts: Tensor | None = None) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -571,6 +572,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     replaces mu + s * eps at free thoughts (kind "thought") and answer latents (kind "answer"), fresh
     per step; ``think_means`` and ``noise`` keep mu and eps, so such a run has no replayable score.
 
+    ``hide_thoughts`` (slots,) bool (a frozen-weight diagnostic, ``think_attribution_probe``): the closers
+    and answer latents attend to none of the marked thoughts' keys. All of them hidden with
+    ``think_positions`` 0, which puts the closers at their zero-slot positions, is the zero-slot run.
+
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
     token marginal needs (``marginal.py``: z is fed back, not the token, so
@@ -601,6 +606,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("think_override marks the slots think_forced feeds: both or neither")
     if think_override is not None and (think_override.shape != (slots,) or think_forced.shape[1] != slots):
         raise ValueError("think_override holds one flag per slot, think_forced one latent per row and slot")
+    if hide_thoughts is not None and (not think or static_kv or hide_thoughts.shape != (slots,)):
+        raise ValueError("hide_thoughts marks free thinking slots, over dict caches")
     if decode_generator is not None and horizon is not None:
         raise ValueError("a horizon run decodes no tokens: its reward is the token marginal")
     if horizon is not None and horizon.shape != (len(episodes) * group,):
@@ -690,6 +697,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                 mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
                                       mask=key_valid[:, None, None, :t + 1])
         tail = slice(cols.stop, width)
+        if hide_thoughts is not None:
+            key_valid = key_valid.clone()
+            key_valid[:, cols] &= ~hide_thoughts
         if dec is not None:
             mu, h = dec.chunk(e[:, tail], positions[:, tail], padded_mask(key_valid)[:, :, tail], key_valid[:, tail])
         else:
