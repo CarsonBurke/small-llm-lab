@@ -168,3 +168,30 @@ def test_probe_verdict_and_exact_decoder():
     assert not verdict([result((0.6, 0.05), z=4.0)])["train_crossed_vs_maxrl"]
     assert not verdict([result((0.6, 0.05), z=float("nan"))])["train_crossed_vs_maxrl"]
     assert not verdict([result((0.6, 0.05), decoder=(1.5, 0.1))])["train_crossed_vs_maxrl"]
+
+
+def test_parse_args_thought_baseline_contract():
+    from postraining.latent_jepa.rl import parse_args
+
+    base = ["--run-dir", "x", "--pretrain", "y", "--arm", "latent", "--estimator", "score", "--objective", "maxrl",
+            "--baseline", "group", "--reward", "marginal", "--think-slots", "2", "--group", "4", "--plan-size", "64",
+            "--prompts", "4"]
+    assert parse_args(base + ["--thought-baseline", "crossed"]).thought_baseline == "crossed"
+    assert parse_args(base).thought_baseline == "level"
+    for bad in (["--think-slots", "0"], ["--baseline", "q"], ["--pairing", "crn"], ["--reward", "exact"]):
+        with pytest.raises(SystemExit):
+            parse_args(base + bad + ["--thought-baseline", "crossed"])
+
+
+def test_trainer_rerun_fails_closed_on_another_stream(envs, monkeypatch):
+    from postraining.latent_jepa.rl import crossed_rerun
+
+    _, env = envs
+    model, decoder = latent_model()
+    std = varied_std(model)
+    lattice = env.answer_lattice(PROMPTS, 4, torch.device("cpu"))
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(5), group=4, horizon=lattice.horizon)
+    baseline = crossed_rerun(env, model, decoder, std, PROMPTS, ro, lattice, 5, 4, torch.device("cpu"))
+    assert baseline.dtype == torch.float64 and baseline.shape == (ro.valid.shape[0],)
+    with pytest.raises(RuntimeError):
+        crossed_rerun(env, model, decoder, std, PROMPTS, ro, lattice, 6, 4, torch.device("cpu"))

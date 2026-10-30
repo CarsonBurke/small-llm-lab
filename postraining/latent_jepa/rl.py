@@ -199,7 +199,7 @@ from .critic import CODECS, Critic, critic_loss, sequence
 from .decode import DECODE_SCHEMA, EAGER_DECODE_SCHEMA
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
-from .maxrl import PAIRINGS, maxrl_coefficients, paired_maxrl_coefficients
+from .maxrl import PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients
 from .marginal import expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -429,6 +429,11 @@ def parse_args(argv=None):
                          "thoughts take the partner as baseline; iid: independent rows, the partner baseline; "
                          "iid_level: independent rows, MaxRL's level on every action (the plain J_{group/2 - 1} "
                          "control); off: J_{group - 1}")
+    ap.add_argument("--thought-baseline", choices=("level", "crossed"), default="level",
+                    help="the thought scores' baseline under MaxRL. level: MaxRL's own m_i. crossed: q(z_{i+1}, eps_i), "
+                         "each row's answer noise rerun after the next row's thoughts, with no graph "
+                         "(``maxrl.crossed_maxrl_coefficients``); the objective, scored rows, answer and decoder "
+                         "terms stay MaxRL's")
     ap.add_argument("--plan-size", type=int,
                     help="one-pass prompt plan size (default: every eligible unique held-out-disjoint question)")
     ap.add_argument("--plan-prefix", type=int,
@@ -566,6 +571,13 @@ def parse_args(argv=None):
         # The partner baseline needs each row's own thoughts; the level is the group baseline's.
         ap.error("--pairing is the latent arm's score estimator under --objective maxrl and --baseline group, "
                  "with free thinking slots and an even --group of 4 or more")
+    if args.thought_baseline == "crossed" and (
+            args.arm != "latent" or args.estimator != "score" or args.objective != "maxrl"
+            or args.baseline != "group" or args.mask_score or args.think_slots < 1 or args.pairing != "off"
+            or args.reward != "marginal"):
+        # The rerun needs each row's own thoughts and a horizon: the two runs' answer slots must match.
+        ap.error("--thought-baseline crossed is the latent arm's score estimator under --objective maxrl, --baseline "
+                 "group and --reward marginal, with free thinking slots and no --pairing")
     if args.bench_samples < REPORT_SAMPLES:
         ap.error(f"--bench-samples must be at least {REPORT_SAMPLES} (main's benchmark-report grid)")
     return args
@@ -633,6 +645,26 @@ def token_logits(lm, ro: EpisodeRollout, temperature: float, states: bool = Fals
     if states:
         return logits, torch.cat([h[:, thought], h[:, start:]], 1)
     return logits
+
+
+def crossed_rerun(env, actor, decoder, std_head, prompts, ro, lattice, seed: int, group: int, device) -> torch.Tensor:
+    """--thought-baseline crossed: (B,) q(z_{i+1}, eps_i), float64. The pool's seed rerun with every
+    row's thoughts forced to the next row's (``maxrl.cross_rows``): forcing replaces a thought
+    after its draw, so the stream, and hence each answer draw, is the pool's. Fail closed
+    otherwise."""
+    actions, _, noise, valid = ro.actions()
+    k = ro.think
+    crossed = cross_rows(actions[:, :k], group)
+    with torch.no_grad():
+        rerun = env.rollout(actor, decoder, prompts, std=std_head, group=group, horizon=lattice.horizon,
+                            generator=torch.Generator(device=device).manual_seed(seed), think_forced=crossed,
+                            think_override=torch.ones(k, dtype=torch.bool, device=device))
+        baseline = expected_exact_match(decoder(rerun.latents).float().log_softmax(-1), rerun.valid, lattice).double()
+    r_actions, _, r_noise, r_valid = rerun.actions()
+    if not (torch.equal(r_noise[:, k:], noise[:, k:]) and torch.equal(r_valid, valid)
+            and torch.equal(r_actions[:, :k], crossed)):
+        raise RuntimeError("the crossed rerun is not the pool's answer noise after the next row's thoughts")
+    return baseline
 
 
 def paired_advantage(paired, group: int, think: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1760,7 +1792,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder", "pairing")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing", "thought_baseline")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
@@ -2055,6 +2087,10 @@ def main(argv=None):
         start = time.perf_counter()
         batch = warm["updates"]
         prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
+        baseline = None
+        if args.thought_baseline == "crossed":
+            baseline = crossed_rerun(env, actor, decoder if behavior is None else behavior, std_head, prompts, ro,
+                                     lattice, (args.seed << 32) + batch, args.group, device)
         torch.cuda.synchronize()
         collect_seconds = time.perf_counter() - start
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
@@ -2136,8 +2172,9 @@ def main(argv=None):
         # MaxRL's coefficients read only the pool's success probabilities: computed (and their range
         # checked, a host read) here, while the device queue holds just the pool's telemetry.
         maxrl = maxrl_coefficients(success, args.group) if args.estimator == "score" and args.objective == "maxrl" \
-            and args.pairing == "off" else None
-        paired = paired_maxrl_coefficients(success, args.group, args.pairing) if args.pairing != "off" else None
+            and args.pairing == "off" and baseline is None else None
+        paired = paired_maxrl_coefficients(success, args.group, args.pairing) if args.pairing != "off" else \
+            crossed_maxrl_coefficients(success, baseline, args.group) if baseline is not None else None
         gold = env.gold_sequences(prompts, device) if args.estimator == "sft" else None
         advantage = None
         if args.arm == "latent":
@@ -2205,9 +2242,14 @@ def main(argv=None):
                              "maxrl/answer_coef_rms": (args.group * paired.answer).square().mean().sqrt(),
                              "maxrl/decoder_coef_mean": decoder_weight.mean(),
                              "maxrl/any_success_mean": paired.any_success.mean(),
-                             "maxrl/level_mean": paired.level.mean(),
-                             "pairing/within_pair_q_gap": (success.view(-1, 2)[:, 0] - success.view(-1, 2)[:, 1])
-                             .abs().mean()})
+                             "maxrl/level_mean": paired.level.mean()})
+                if baseline is not None:
+                    tags.update({"crossed/q_minus_baseline_sq": (success - baseline).square().mean(),
+                                 "crossed/level_minus_q_sq": (success - paired.level).square().mean(),
+                                 "crossed/baseline_mean": baseline.mean()})
+                else:
+                    tags["pairing/within_pair_q_gap"] = (success.view(-1, 2)[:, 0]
+                                                         - success.view(-1, 2)[:, 1]).abs().mean()
             elif maxrl is not None and args.baseline == "group":
                 advantage = (args.group * maxrl.actor).float()[:, None].expand_as(action_valid)
                 m, shown = action_valid & region if args.arm == "latent" else action_valid, advantage
