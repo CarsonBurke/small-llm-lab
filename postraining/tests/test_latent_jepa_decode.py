@@ -146,6 +146,29 @@ def test_only_the_two_most_recent_decoders_are_kept():
     assert static_decoder(model, 2, 1) is a and static_decoder(model, 3, 1) is not b
 
 
+def test_a_dropped_decoder_is_freed_without_the_cycle_collector():
+    """A decoder that only the collector could free would be freed at an
+    arbitrary point, possibly mid-capture, destroying its graphs there."""
+    import gc
+    import weakref
+    model, _ = model_and_decoder()
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        dec = StaticDecoder(model, 2)
+        ref = weakref.ref(dec)
+        del dec
+        assert ref() is None
+        static_decoder(model, 5, 1)
+        ref = weakref.ref(static_decoder(model, 6, 1))
+        static_decoder(model, 7, 1)
+        static_decoder(model, 8, 1)  # evicts 6
+        assert ref() is None
+    finally:
+        if collecting:
+            gc.enable()
+
+
 def test_static_decoding_is_opt_in():
     import inspect
 
@@ -258,3 +281,17 @@ def test_cuda_graphs_are_captured_again_when_the_matmul_precision_changes():
         assert all(dec.graphs[n] is not before[n] for n in before if n in dec.graphs)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = False
+
+
+@cuda
+def test_cuda_graph_rollouts_across_evicted_decoders_match():
+    """Three row counts in turn (more than the decoders kept): every
+    eviction destroys its graphs outside the next decoder's captures."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, decoder = model_and_decoder(6)
+    model, decoder = model.cuda(), decoder.cuda()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False).cuda()
+    for group in (4, 8, 2, 4, 8, 2):
+        compare(*[episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=group,
+                                  think=True, generator=torch.Generator("cuda").manual_seed(group), static_kv=static)
+                  for static in (True, False)])

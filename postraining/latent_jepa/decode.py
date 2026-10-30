@@ -39,6 +39,7 @@ every other caller keeps the dict-cache path its results were made with.
 
 from __future__ import annotations
 
+import gc
 import weakref
 from collections import OrderedDict
 
@@ -52,15 +53,18 @@ EAGER_DECODE_SCHEMA = "dict_kv_eager/v1"
 
 
 class StaticKV:
-    """One layer's view of a ``StaticDecoder``'s buffers (``Block``'s cache)."""
+    """One layer's view of a ``StaticDecoder``'s buffers (``Block``'s cache).
+    It holds its decoder weakly: a decoder must be freed by reference count
+    the moment it is dropped, never later by the cycle collector, which
+    could run mid-capture and destroy graphs there."""
 
     def __init__(self, owner: "StaticDecoder", layer: int):
-        self.owner, self.layer = owner, layer
+        self.owner_ref, self.layer = weakref.ref(owner), layer
 
     def append(self, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
         """Write the new keys/values at the next columns; return every key
         and value written so far (the dict caches' tensors, as views)."""
-        o = self.owner
+        o = self.owner_ref()
         kb, vb = o.k[self.layer], o.v[self.layer]
         end = o.filled + k.shape[2]
         if end > kb.shape[2]:
@@ -115,7 +119,7 @@ class StaticDecoder:
         self.mask[:, :n] = key_valid
         self.filled = n
         if self.graphs and self.signature != _signature(model):
-            self.graphs = {}  # something the graphs froze has changed: capture again
+            self.release()  # something the graphs froze has changed: capture again
 
     def chunk(self, latents: Tensor, positions: Tensor, mask: Tensor, key_valid: Tensor) -> tuple[Tensor, Tensor]:
         """Eager ``predict`` of several latents at the next columns, the
@@ -134,6 +138,11 @@ class StaticDecoder:
         return self.model_ref().predict(self.fed, caches=self.layers, positions=self.positions,
                                         mask=self.mask[:, None, None, :n + 1])
 
+    def release(self):
+        """Destroy the graphs now (outside any capture) and free their pool."""
+        self.graphs.clear()
+        self.pool = self.signature = None
+
     def _capture(self, n: int):
         if not self.graphs:
             self.pool, self.signature = torch.cuda.graph_pool_handle(), _signature(self.model_ref())
@@ -143,8 +152,16 @@ class StaticDecoder:
             self._body(n)  # warm up the kernels' workspaces off the graph (writes column n, as the replay will)
         torch.cuda.current_stream(self.device).wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self.pool):
-            out = self._body(n)
+        # No collection during the capture: one that freed another graph would
+        # destroy it mid-capture, which invalidates the capture.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(graph, pool=self.pool):
+                out = self._body(n)
+        finally:
+            if collecting:
+                gc.enable()
         self.graphs[n] = (graph, out)
 
     def step(self, fed: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
@@ -209,7 +226,7 @@ def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
         per[key] = StaticDecoder(model, rows, length)
     per.move_to_end(key)
     while len(per) > KEPT_DECODERS:
-        per.popitem(last=False)
+        per.popitem(last=False)[1].release()
     return per[key]
 
 
