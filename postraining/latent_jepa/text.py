@@ -32,7 +32,7 @@ from torch import Tensor
 
 from . import vocab as V
 from .decode import static_decoder
-from .model import compress_thought_positions, workspace_keep, workspace_positions, padded_mask
+from .model import compress_thought_positions, padded_mask, workspace_positions
 from .telemetry import to_device
 
 CORPUS_SCHEMAS = {V.SCHEMA: "latent_jepa_byte_corpus/v1", V.BPE_SCHEMA: "latent_jepa_token_corpus/v1"}
@@ -577,8 +577,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     ``think_positions`` 0, which puts the closers at their zero-slot positions, is the zero-slot run.
 
     ``think_window``: a fixed workspace (``model.workspace_keep``): free thoughts in ring positions, every
-    query reading the prompt and only the last ``think_window`` thoughts. Over dict caches, whose keys stay
-    in place behind the mask. With ``think_window`` = ``slots`` it is the plain run.
+    query reading the prompt and only the last ``think_window`` thoughts. Over dict caches, evicting each
+    key that leaves, so a query's cost does not grow with the thought count. With ``think_window`` = ``slots`` it is the plain run.
 
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
@@ -640,8 +640,6 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         tokens, key_valid, positions = (x.repeat_interleave(group, 0) for x in (tokens, key_valid, positions))
         if think_window is not None:
             positions = workspace_positions(positions, cols, think_window)
-            hide_thoughts = torch.arange(slots, device=device) < slots - think_window
-            keep = workspace_keep(width, cols, think_window, device)
         elif think_positions is not None and think_positions != slots:
             positions = compress_thought_positions(positions, cols, think_positions)
     prompt_tokens, prompt_valid = tokens, key_valid
@@ -705,18 +703,27 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             if dec is not None:
                 mu, h = dec.step(z[:, None], positions[:, t:t + 1])
             else:
-                seen = key_valid[:, :t + 1] if think_window is None else key_valid[:, :t + 1] & keep[t, :t + 1]
+                live = t + 1 if think_window is None else cols.start + min(s + 1, think_window)
                 mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
-                                      mask=seen[:, None, None])
+                                      mask=key_valid[:, None, None, :live])
+                if think_window is not None and think_window - 1 <= s < slots - 1:
+                    # The oldest thought leaves the workspace: no later query reads its key.
+                    for cache in caches:
+                        cache["k"], cache["v"] = (torch.cat([x[:, :, :cols.start], x[:, :, cols.start + 1:]], 2)
+                                                  for x in (cache["k"], cache["v"]))
         tail = slice(cols.stop, width)
         if hide_thoughts is not None:
             key_valid = key_valid.clone()
             key_valid[:, cols] &= ~hide_thoughts
+        tail_rows = tail
+        if think_window is not None:
+            key_valid = torch.cat([key_valid[:, :cols.start + think_window], key_valid[:, cols.stop:]], 1)
+            tail_rows = slice(cols.start + think_window, key_valid.shape[1])
         if dec is not None:
             mu, h = dec.chunk(e[:, tail], positions[:, tail], padded_mask(key_valid)[:, :, tail], key_valid[:, tail])
         else:
             mu, h = model.predict(e[:, tail], caches=caches, positions=positions[:, tail],
-                                  mask=padded_mask(key_valid)[:, :, tail])
+                                  mask=padded_mask(key_valid)[:, :, tail_rows])
         group, branch_at = 1, -1  # already expanded: the answer loop never branches
     mu, h = mu[:, -1].float(), h[:, -1]
     latents, means, noise = (torch.zeros(rows, steps, k, device=device) for _ in range(3))
