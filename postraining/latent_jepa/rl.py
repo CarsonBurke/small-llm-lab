@@ -658,7 +658,7 @@ def crossed_rerun(env, actor, decoder, std_head, prompts, ro, lattice, seed: int
     with torch.no_grad():
         rerun = env.rollout(actor, decoder, prompts, std=std_head, group=group, horizon=lattice.horizon,
                             generator=torch.Generator(device=device).manual_seed(seed), think_forced=crossed,
-                            think_override=torch.ones(k, dtype=torch.bool, device=device))
+                            think_override=torch.ones(k, dtype=torch.bool))  # read per slot: on the host, no sync
         baseline = expected_exact_match(decoder(rerun.latents).float().log_softmax(-1), rerun.valid, lattice).double()
     r_actions, _, r_noise, r_valid = rerun.actions()
     if not (torch.equal(r_noise[:, k:], noise[:, k:]) and torch.equal(r_valid, valid)
