@@ -295,3 +295,19 @@ def test_cuda_graph_rollouts_across_evicted_decoders_match():
         compare(*[episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=group,
                                   think=True, generator=torch.Generator("cuda").manual_seed(group), static_kv=static)
                   for static in (True, False)])
+
+
+@cuda
+def test_a_kept_decoder_replays_after_another_is_evicted():
+    """Rows X, Y, Z, Y, X, Y: Z's arrival evicts X while Y is kept, and Y's
+    graphs replay after X's are destroyed (X was captured first, so a cuBLAS
+    workspace shared across captures would have lived in X's pool)."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, decoder = model_and_decoder(7)
+    model, decoder = model.cuda(), decoder.cuda()
+    std = P.ThoughtStd(model.cfg.dim, model.cfg.latent_dim, 0.5).requires_grad_(False).cuda()
+    for group in (64, 32, 16, 32, 64, 32):
+        compare(*[episode_rollout(model, decoder, _episodes(), slots=3, max_answer=6, std=std, group=group,
+                                  think=True, generator=torch.Generator("cuda").manual_seed(group), static_kv=static)
+                  for static in (True, False)])
+        torch.cuda.synchronize()

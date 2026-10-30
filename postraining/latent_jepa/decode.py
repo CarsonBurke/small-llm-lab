@@ -44,6 +44,7 @@ import weakref
 from collections import OrderedDict
 
 import torch
+import torch.utils.deterministic
 from torch import Tensor
 
 # The rollout's execution contract: recorded with the run, so a change of
@@ -97,7 +98,7 @@ class StaticDecoder:
         self.fed = torch.zeros(rows, 1, cfg.latent_dim, dtype=p.dtype, device=p.device)
         self.positions = torch.zeros(rows, 1, dtype=torch.long, device=p.device)
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, tuple[Tensor, Tensor]]] = {}
-        self.pool = self.signature = None
+        self.pool = self.signature = self.side = None
 
     # -- state -------------------------------------------------------------
     def load(self, caches: list[dict], key_valid: Tensor):
@@ -144,32 +145,46 @@ class StaticDecoder:
         self.pool = self.signature = None
 
     def _capture(self, n: int):
-        if not self.graphs:
-            self.pool, self.signature = torch.cuda.graph_pool_handle(), _signature(self.model_ref())
-        side = torch.cuda.Stream(self.device)
-        side.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(side):
-            self._body(n)  # warm up the kernels' workspaces off the graph (writes column n, as the replay will)
-        torch.cuda.current_stream(self.device).wait_stream(side)
-        graph = torch.cuda.CUDAGraph()
-        # No collection during the capture: one that freed another graph would
-        # destroy it mid-capture, which invalidates the capture.
-        collecting = gc.isenabled()
-        gc.disable()
-        try:
-            with torch.cuda.graph(graph, pool=self.pool):
-                out = self._body(n)
-        finally:
-            if collecting:
-                gc.enable()
+        with torch.cuda.device(self.device):
+            if not self.graphs:
+                self.pool, self.signature = torch.cuda.graph_pool_handle(), _signature(self.model_ref())
+            if self.side is None:
+                self.side = torch.cuda.Stream(self.device)
+            current = torch.cuda.current_stream(self.device)
+            self.side.wait_stream(current)
+            try:
+                with torch.cuda.stream(self.side):
+                    self._body(n)  # warm up the kernels off the graph (writes column n, as the replay will)
+            finally:
+                current.wait_stream(self.side)
+            graph = torch.cuda.CUDAGraph()
+            # cuBLAS keeps one workspace per (handle, stream), allocated by the
+            # first GEMM on that stream: inside a capture, in that capture's
+            # pool, where every later capture on the stream would find it and
+            # record its address, and destroying any graph frees it (``reset``
+            # clears the capture stream's workspaces). Cleared before and
+            # after, each capture allocates its own workspace in its own pool,
+            # which lives exactly as long as the graphs that use it (inductor's
+            # ``clear_cublas_manager``). No collection during the capture
+            # either: one that freed another graph would destroy it there.
+            collecting = gc.isenabled()
+            gc.disable()
+            torch._C._cuda_clearCublasWorkspaces()
+            try:
+                with torch.cuda.graph(graph, pool=self.pool):
+                    out = self._body(n)
+            finally:
+                torch._C._cuda_clearCublasWorkspaces()
+                if collecting:
+                    gc.enable()
         self.graphs[n] = (graph, out)
 
     def step(self, fed: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
         """``predict`` of one latent (rows, 1, k) at ``positions`` (rows, 1),
         attending to every key so far and itself: (mu, h), each (rows, 1,
-        ...). On CUDA a graph replay; its outputs are the graph's buffers,
-        overwritten when this column's graph replays again (copy what must
-        outlive the rollout's step)."""
+        ...). On CUDA a graph replay; its outputs are the graph's buffers in
+        the decoder's shared pool, which the next step's replay (any
+        column's) may overwrite: consume or copy them before the next step."""
         n = self.filled
         if n >= self.length:
             raise ValueError("the rollout ran past the decoder's columns")
@@ -188,10 +203,15 @@ class StaticDecoder:
 
 def _signature(model) -> tuple:
     """What a capture freezes from the host: every tensor address the graph
-    reads, and the settings that choose its kernels."""
+    reads, and the settings that choose its kernels (matmul precision and
+    reductions, BLAS library, SDPA backends, determinism)."""
+    m, b = torch.backends.cuda.matmul, torch.backends.cuda
     return (tuple(t.data_ptr() for t in (*model.parameters(), *model.buffers())),
-            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32,
-            torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled())
+            m.allow_tf32, m.allow_fp16_reduced_precision_reduction, m.allow_bf16_reduced_precision_reduction,
+            torch.backends.cudnn.allow_tf32, torch.get_float32_matmul_precision(), str(b.preferred_blas_library()),
+            b.flash_sdp_enabled(), b.mem_efficient_sdp_enabled(), b.math_sdp_enabled(), b.cudnn_sdp_enabled(),
+            torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+            torch.utils.deterministic.fill_uninitialized_memory)
 
 
 def _hooked(model) -> bool:
