@@ -389,3 +389,21 @@ def test_shared_thought_positions_keep_the_tail_and_answer_where_fewer_slots_put
             mu = latent_policy(model, std, ro)[0]
         actions, means, _, valid = ro.actions()
         assert (mu - means)[valid].abs().amax() < 1e-4
+
+
+def test_answer_credit_drops_exactly_the_thoughts_scores(envs):
+    _, env = envs
+    model, decoder = latent_model()
+    std = fixed_std(model)
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(8), group=2)
+    ro.rewards = torch.tensor([1.0, 0, 1, 1, 0, 1])
+    train_only(model, ACTOR_MODULES["latent"])
+    old = tuple(y + 0.01 for y in latent_policy(model, std, ro))  # a nonzero ratio on every action
+    valid = ro.actions()[3]
+    answer = (torch.arange(valid.shape[1]) >= ro.think).expand_as(valid)
+
+    def objective(region):
+        return float(latent_terms(model, std, None, decoder, ro, old, None, "score", region)["objective"])
+
+    assert objective(answer) + objective(~answer) == pytest.approx(objective(torch.ones_like(valid)), abs=1e-5)
+    assert objective(~answer) != 0

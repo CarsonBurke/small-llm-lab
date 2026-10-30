@@ -371,7 +371,9 @@ def parse_args(argv=None):
     ap.add_argument("--train-decoder", action=argparse.BooleanOptionalAction,
                     help="latent arm: train the prototypes by the exact gradient of E[R | z] (--reward marginal; "
                          "default: on for the latent arm's score estimator under it)")
-    ap.add_argument("--credit-region", choices=("all", "think"), default="all")
+    ap.add_argument("--credit-region", choices=("all", "think", "answer"), default="all",
+                    help="the actions whose scores the actor objective credits; answer drops the thoughts' (a measured "
+                         "ablation: at think-100 they are 96-99%% of the actor gradient's noise, MLQ 15689)")
     ap.add_argument("--iters", type=int,
                     help="optimizer iterations (default: one pass over the plan, a partial last batch included)")
     ap.add_argument("--prompts", type=int, default=DEFAULT_RECIPE["prompts"])
@@ -457,7 +459,7 @@ def parse_args(argv=None):
     # every other arm and estimator keeps the defaults it ran with. An
     # explicit flag always overrides.
     latent_score = args.arm == "latent" and args.estimator == "score"
-    ablation = args.mask_score or args.baseline in CRITIC_BASELINES or args.credit_region != "all"
+    ablation = args.mask_score or args.baseline in CRITIC_BASELINES or args.credit_region == "think"
     recipe = DEFAULT_RECIPE | ABLATION_CONTRACT if latent_score and ablation else DEFAULT_RECIPE
     if args.objective is None:
         args.objective = recipe["objective"] if args.estimator == "score" else "expected"
@@ -491,9 +493,11 @@ def parse_args(argv=None):
     if args.think_positions is not None and args.arm != "latent":
         ap.error("--think-positions lays out the latent arm's thoughts")
     if args.think_slots and (args.estimator != "score" or args.baseline in CRITIC_BASELINES or args.mask_score
-                             or args.credit_region != "all"):
-        ap.error("free thinking slots take the score estimator with a critic-free baseline, all actions "
-                 "credited (the hindsight critic and the gold support read the answer channel only)")
+                             or args.credit_region == "think"):
+        ap.error("free thinking slots take the score estimator with a critic-free baseline, all actions or the "
+                 "answer's credited (the hindsight critic and the gold support read the answer channel only)")
+    if args.credit_region == "answer" and not args.think_slots:
+        ap.error("--credit-region answer drops the free thoughts' scores: it needs --think-slots")
     if args.q_credit != "control_variate" and args.baseline != "q":
         ap.error("--q-credit qualifies --baseline q")
     if args.q_target == "stein" and (args.baseline != "q" or args.arm != "latent" or args.reward != "marginal"):
@@ -1747,8 +1751,8 @@ def main(argv=None):
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
     env.static_kv = args.arm == "latent"  # latent rollouts on static caches and CUDA graphs (``decode``)
-    if args.credit_region == "think" and args.arm == "token":
-        raise SystemExit("--credit-region think is a latent-arm option")
+    if args.credit_region != "all" and args.arm == "token":
+        raise SystemExit("--credit-region is a latent-arm option")
     parents = {"pretrain": pre.digest}
     decoder, critic, critic_samples, gate_pass = None, None, 0, None
     initial_std = args.initial_std
@@ -2205,6 +2209,9 @@ def main(argv=None):
             target = env.targets(prompts, args.group, device) if args.estimator == "pathwise" or critic else None
             action_valid = ro.actions()[3]
             region = ro.region if args.credit_region == "think" else torch.ones_like(action_valid)
+            if args.credit_region == "answer":
+                region = torch.arange(action_valid.shape[1], device=action_valid.device) >= ro.think
+                region = region.expand_as(action_valid)
             support = None
             if args.estimator in CRITIC_ESTIMATORS and args.support_mask == "exact" or args.mask_score:
                 support = env.gold_support(ro)
