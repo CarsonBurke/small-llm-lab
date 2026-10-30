@@ -199,7 +199,7 @@ from .critic import CODECS, Critic, critic_loss, sequence
 from .decode import DECODE_SCHEMA, EAGER_DECODE_SCHEMA
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
-from .maxrl import maxrl_coefficients
+from .maxrl import PAIRINGS, maxrl_coefficients, paired_maxrl_coefficients
 from .marginal import expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -422,6 +422,13 @@ def parse_args(argv=None):
                          "(final.pt's) with 'culled' N, and no bench if the std band stopped the run first. Output "
                          "only, so outside the contract: a resume may change the list, but a milestone it has passed "
                          "must exist")
+    ap.add_argument("--pairing", choices=("off",) + PAIRINGS, default="off",
+                    help="MaxRL on each prompt's group as group / 2 independent blocks of two rows, scored by the "
+                         "block's mean E[R | z]: J_{group/2 - 1} instead of J_{group - 1} "
+                         "(``maxrl.paired_maxrl_coefficients``). crn: a pair shares its answer noise and each row's "
+                         "thoughts take the partner as baseline; iid: independent rows, the partner baseline; "
+                         "iid_level: independent rows, MaxRL's level on every action (the plain J_{group/2 - 1} "
+                         "control); off: J_{group - 1}")
     ap.add_argument("--plan-size", type=int,
                     help="one-pass prompt plan size (default: every eligible unique held-out-disjoint question)")
     ap.add_argument("--plan-prefix", type=int,
@@ -553,6 +560,12 @@ def parse_args(argv=None):
         ap.error("--clip-low and --clip-high qualify --surrogate clipped")
     if not 0 < args.clip_low < 1 or args.clip_high <= 0:
         ap.error("--clip-low must lie in (0, 1) and --clip-high be positive")
+    if args.pairing != "off" and (
+            args.arm != "latent" or args.estimator != "score" or args.objective != "maxrl"
+            or args.baseline != "group" or args.mask_score or args.think_slots < 1 or args.group < 4 or args.group % 2):
+        # The partner baseline needs each row's own thoughts; the level is the group baseline's.
+        ap.error("--pairing is the latent arm's score estimator under --objective maxrl and --baseline group, "
+                 "with free thinking slots and an even --group of 4 or more")
     if args.bench_samples < REPORT_SAMPLES:
         ap.error(f"--bench-samples must be at least {REPORT_SAMPLES} (main's benchmark-report grid)")
     return args
@@ -620,6 +633,16 @@ def token_logits(lm, ro: EpisodeRollout, temperature: float, states: bool = Fals
     if states:
         return logits, torch.cat([h[:, thought], h[:, start:]], 1)
     return logits
+
+
+def paired_advantage(paired, group: int, think: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``--pairing``'s (B, width) per-action advantage, the ``think``
+    thought columns first, and (B,) decoder weight, in Algorithm 1's sum
+    convention under ``trajectory_mean``'s row mean: N times each row's
+    coefficient (``maxrl.paired_maxrl_coefficients``)."""
+    thought = (group * paired.thought).float()[:, None].expand(-1, think)
+    answer = (group * paired.answer).float()[:, None].expand(-1, width - think)
+    return torch.cat([thought, answer], 1), (group * paired.decoder).float()
 
 
 def group_advantage(rewards: torch.Tensor, group: int) -> torch.Tensor:
@@ -1737,7 +1760,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
@@ -1965,7 +1988,8 @@ def main(argv=None):
         with torch.no_grad():
             if args.arm == "latent":
                 ro = env.rollout(actor, decoder, prompts, std=std_head, generator=data, group=args.group,
-                                 horizon=None if lattice is None else lattice.horizon)
+                                 horizon=None if lattice is None else lattice.horizon,
+                                 answer_pairs=args.pairing == "crn")
             else:
                 ro = env.token_rollout(actor, prompts, temperature=args.temperature, generator=data, group=args.group)
         # Under --reward marginal the pool tags and samples read each latent's argmax up to its first
@@ -2112,7 +2136,8 @@ def main(argv=None):
         # MaxRL's coefficients read only the pool's success probabilities: computed (and their range
         # checked, a host read) here, while the device queue holds just the pool's telemetry.
         maxrl = maxrl_coefficients(success, args.group) if args.estimator == "score" and args.objective == "maxrl" \
-            else None
+            and args.pairing == "off" else None
+        paired = paired_maxrl_coefficients(success, args.group, args.pairing) if args.pairing != "off" else None
         gold = env.gold_sequences(prompts, device) if args.estimator == "sft" else None
         advantage = None
         if args.arm == "latent":
@@ -2171,7 +2196,19 @@ def main(argv=None):
                              "maxrl/any_success_mean": maxrl.any_success.mean(),
                              "maxrl/level_mean": maxrl.level.mean(),
                              "maxrl/zero_actor_group_fraction": (per_group.abs().amax(1) < 1e-12).double().mean()})
-            if maxrl is not None and args.baseline == "group":
+            if paired is not None:
+                # The blocks' coefficients in the same sum convention (N times each row's): the thoughts'
+                # columns take the thought coefficient, the answer's the answer coefficient.
+                advantage, decoder_weight = paired_advantage(paired, args.group, ro.think, action_valid.shape[1])
+                m, shown = action_valid & region, advantage
+                tags.update({"maxrl/thought_coef_rms": (args.group * paired.thought).square().mean().sqrt(),
+                             "maxrl/answer_coef_rms": (args.group * paired.answer).square().mean().sqrt(),
+                             "maxrl/decoder_coef_mean": decoder_weight.mean(),
+                             "maxrl/any_success_mean": paired.any_success.mean(),
+                             "maxrl/level_mean": paired.level.mean(),
+                             "pairing/within_pair_q_gap": (success.view(-1, 2)[:, 0] - success.view(-1, 2)[:, 1])
+                             .abs().mean()})
+            elif maxrl is not None and args.baseline == "group":
                 advantage = (args.group * maxrl.actor).float()[:, None].expand_as(action_valid)
                 m, shown = action_valid & region if args.arm == "latent" else action_valid, advantage
             elif args.baseline == "value":

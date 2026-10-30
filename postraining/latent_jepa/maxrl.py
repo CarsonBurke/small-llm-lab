@@ -109,3 +109,72 @@ def maxrl_coefficients(q: Tensor, group: int) -> MaxRL:
     decoder = integral - p0_without / group
     level = (1 - p0_without) / (group * decoder)
     return MaxRL(actor.reshape(-1), decoder.reshape(-1), any_success[:, 0], level.reshape(-1))
+
+
+def maxrl_objective(q: Tensor, group: int) -> Tensor:
+    """(G,) each group's F(q) = E_r[H_K - 1(K > 0) / N], float64, the
+    objective whose derivatives in q are the decoder coefficients c_i
+    (module docstring), from rows' success probabilities ``q`` (B,) in
+    prompt-major groups of ``group``: K's Poisson-binomial distribution by
+    the exact recursion over rows."""
+    q = q.double().view(-1, group).clamp(0.0, 1.0)
+    pmf = torch.zeros(q.shape[0], group + 1, dtype=torch.float64, device=q.device)
+    pmf[:, 0] = 1.0
+    for i in range(group):
+        p = q[:, i:i + 1]
+        pmf = torch.cat([pmf[:, :1] * (1 - p), pmf[:, 1:] * (1 - p) + pmf[:, :-1] * p], 1)
+    k = torch.arange(group + 1, dtype=torch.float64, device=q.device)
+    harmonic = torch.cat([k.new_zeros(1), (1 / k[1:]).cumsum(0)])
+    return (pmf * (harmonic - (k > 0).double() / group)).sum(-1)
+
+
+PAIRINGS = ("crn", "iid", "iid_level")
+
+
+class PairedMaxRL(NamedTuple):
+    thought: Tensor  # (B,) coefficient of row i's thought score
+    answer: Tensor  # (B,) coefficient of row i's answer score
+    decoder: Tensor  # (B,) coefficient of row i's grad q_i
+    any_success: Tensor  # (G,) P(K > 0 | z) over the blocks
+    level: Tensor  # (B,) the block's m_b, from the other blocks
+
+
+def paired_maxrl_coefficients(q: Tensor, group: int, pairing: str) -> PairedMaxRL:
+    """MaxRL on a group of ``group`` = 2M rows as M independent blocks of two
+    (rows 2b and 2b + 1 of each prompt), float64.
+
+    Each block is scored by its mean qbar_b = (q_A + q_B) / 2. Both rows are
+    draws of the policy, so E qbar_b = p, and the blocks are independent.
+    F_M (``maxrl_objective`` at group M) is multilinear, so
+    E F_M(qbar) = F_M(p, ..., p): the target is J_{M-1}, not the J_{N-1} of
+    N independent rows. Its gradient is sum_b c_b grad E qbar_b, with
+    c_b = dF_M / dqbar_b a function of the other blocks only
+    (``maxrl_coefficients`` at group M). Since each row is marginally a
+    policy draw, (1 / 2) sum over the pair of
+      c_b (q_i - b_i) S_i + c_b grad q_i
+    is unbiased for that gradient for any b_i independent of row i's score
+    S_i given the other blocks.
+    - The answer score takes MaxRL's level b_i = m_b: under ``crn`` the pair
+      shares its answer noise, so the partner's q_j is not independent of
+      row i's answer actions.
+    - The thought score takes the partner's q_j under ``crn`` and ``iid``:
+      the two rows' thoughts are drawn independently, and q_j reads only the
+      partner's thoughts and the (shared) answer noise, which row i's thought
+      score does not read. The pair's thought term is then
+      (c_b / 2) (q_A - q_B) (S_A - S_B), where the shared noise cancels from
+      q_A - q_B. ``iid_level`` takes m_b there too (the plain J_{M-1} control).
+    Coefficients follow ``maxrl_coefficients``' sum convention: a group's
+    gradient is sum_i (thought_i S_i^think + answer_i S_i^answer
+    + decoder_i grad q_i)."""
+    if pairing not in PAIRINGS:
+        raise ValueError(f"pairing is one of {PAIRINGS}")
+    if group < 4 or group % 2:
+        raise ValueError("paired MaxRL compares blocks of two: an even group of 4 or more")
+    q = q.detach().double()
+    pair = q.view(-1, 2)
+    block = maxrl_coefficients(pair.mean(-1), group // 2)
+    half = (block.decoder / 2).repeat_interleave(2)
+    level = block.level.repeat_interleave(2)
+    answer = half * (q - level)
+    thought = answer if pairing == "iid_level" else half * (q - pair.flip(-1).reshape(-1))
+    return PairedMaxRL(thought, answer, half, block.any_success, level)

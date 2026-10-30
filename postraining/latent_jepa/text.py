@@ -506,7 +506,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
                     think_override: Tensor | None = None, thought_noise: bool = True,
-                    answer_noise: bool = True, static_kv: bool = False) -> EpisodeRollout:
+                    answer_noise: bool = True, static_kv: bool = False,
+                    answer_pairs: bool = False) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -559,6 +560,12 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     eager result) instead of growing dict caches. Opt-in, for rl.py
     (``TextEnv.static_kv``); a branch point past step 0 keeps dict caches.
 
+    ``answer_pairs`` (free thinking, an even ``group``): rows 2b and 2b + 1
+    of each prompt share every answer step's Gaussian draw (common random
+    numbers, ``maxrl.paired_maxrl_coefficients``); their thoughts are drawn
+    independently, so each row is still marginally a policy draw. A horizon
+    run's pair shares its horizon.
+
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
     token marginal needs (``marginal.py``: z is fed back, not the token, so
@@ -593,6 +600,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("a horizon run decodes no tokens: its reward is the token marginal")
     if horizon is not None and horizon.shape != (len(episodes) * group,):
         raise ValueError("horizon holds one slot count per row (prompt-major, group per prompt)")
+    if answer_pairs and not (think and noisy and group % 2 == 0):
+        raise ValueError("paired answer noise pairs rows of an even group whose noisy thoughts are their own")
+    if answer_pairs and horizon is not None and bool((horizon.view(-1, 2)[:, 0] != horizon.view(-1, 2)[:, 1]).any()):
+        raise ValueError("a pair sharing its answer noise shares its horizon")
     if forced is not None and (prefix is None or group != 1 or branch_at):
         raise ValueError("per-row forcing takes a prefix, group 1 and no branch point")
     if prefix is not None and forced is None:
@@ -697,6 +708,10 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         elif prefix is not None and j < branch_at:
             eps = torch.zeros(rows, k, device=device)
             z = prefix[:, j].float()
+            fed = z
+        elif answer_pairs:
+            eps = torch.randn(rows // 2, k, device=device, generator=generator).repeat_interleave(2, 0)
+            z = mu + scale * eps if answer_noise else mu
             fed = z
         else:
             eps = torch.randn(rows, k, device=device, generator=generator) if noisy else \
