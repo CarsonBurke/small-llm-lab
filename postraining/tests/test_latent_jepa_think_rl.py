@@ -13,7 +13,8 @@ import torch
 from postraining.latent_jepa import policy as P
 from postraining.latent_jepa import vocab as V
 from postraining.latent_jepa.env import TextEnv
-from postraining.latent_jepa.model import TokenLM
+from postraining.latent_jepa.critic import sequence
+from postraining.latent_jepa.model import TokenLM, padded_layout
 from postraining.latent_jepa.rl import (ACTOR_MODULES, REPORT_SAMPLES, attempt_view, bench_attempts, decide,
                                         group_advantage, latent_policy, latent_terms, parse_args, report_problems,
                                         rollout_capture, think_ids, token_actions, token_logits, token_terms,
@@ -329,3 +330,36 @@ def test_bench_report_shows_one_problem_per_module_with_complete_outcomes(envs, 
     page = paths["report"].read_text()
     assert page.count('class="projection"') == 3 * REPORT_SAMPLES
     assert all("<li>" not in s for s in stream_html(page))
+
+
+@pytest.mark.parametrize("env_index", (0, 1))
+def test_shared_prefix_policy_equals_the_full_forward_in_value_and_gradient(envs, env_index):
+    env = envs[env_index]
+    model, decoder = latent_model()
+    std = varied_std(model)
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(6), group=3)
+    assert ro.shared_columns() > 1
+
+    def full():
+        z, key_valid, _ = sequence(ro.forced_latents(model), ro.prompt_valid, ro.latents, ro.valid)
+        positions, mask = padded_layout(key_valid[:, :-1], model.cfg.max_len)
+        mu, h = model.predict(z[:, :-1], positions=positions, mask=mask, track=False)
+        return ro.action_outputs(mu).float(), std(ro.action_outputs(h)), ro.action_outputs(h)
+
+    def gradients(run):
+        model.zero_grad()
+        std.zero_grad()
+        mu, sigma, h = run()
+        # Every row weighted differently, so a row's gradient cannot hide behind another's.
+        weight = torch.arange(1, mu.shape[0] + 1, dtype=mu.dtype)[:, None, None]
+        ((mu + sigma).square() * weight).sum().backward()
+        return (mu.detach(), sigma.detach(), h.detach()), {
+            n: p.grad.clone() for n, p in (*model.named_parameters(), *std.named_parameters()) if p.grad is not None}
+
+    shared_out, shared_grad = gradients(lambda: latent_policy(model, std, ro, states=True))
+    full_out, full_grad = gradients(full)
+    for a, b in zip(shared_out, full_out):
+        assert torch.allclose(a, b, atol=2e-5)
+    assert set(shared_grad) == set(full_grad) and any(n.startswith("encoder") for n in full_grad)
+    for name, g in full_grad.items():
+        assert torch.allclose(shared_grad[name], g, rtol=1e-3, atol=1e-3 * float(g.abs().amax()) + 1e-6), name

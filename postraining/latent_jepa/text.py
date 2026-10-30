@@ -643,7 +643,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     columns = tokens.shape[1] + steps - 1  # the prompt's, then every answer step's but the last
     dec = None
     if think:
-        plain = model.encode(torch.cat([tokens[:, :cols.start], tokens[:, cols.stop:]], 1))
+        # A group's rows hold one prompt: encode it and run its head once, for the group.
+        plain = model.encode(torch.cat([tokens[:: group, :cols.start], tokens[:: group, cols.stop:]], 1))
+        plain = plain.repeat_interleave(group, 0)
         e = torch.cat([plain[:, :cols.start], plain.new_zeros(plain.shape[0], slots, plain.shape[-1]),
                        plain[:, cols.start:]], 1)
     else:
@@ -658,8 +660,11 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         rows = batch * group
         think_means, think_noise = (torch.zeros(rows, slots, k, device=device) for _ in range(2))
         head = cols.start
-        mu, h = model.predict(e[:, :head], caches=caches, positions=positions[:, :head],
-                              mask=padded_mask(key_valid[:, :head]))
+        mu, h = model.predict(e[:: group, :head], caches=caches, positions=positions[:: group, :head],
+                              mask=padded_mask(key_valid[:: group, :head]))
+        mu, h = mu[:, -1:].repeat_interleave(group, 0), h[:, -1:].repeat_interleave(group, 0)
+        for cache in caches:
+            cache["k"], cache["v"] = cache["k"].repeat_interleave(group, 0), cache["v"].repeat_interleave(group, 0)
         if static:
             dec = static_decoder(model, rows, columns)
             dec.load(caches, key_valid[:, :head])

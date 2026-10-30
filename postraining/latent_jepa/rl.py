@@ -604,12 +604,30 @@ def latent_policy(actor, std_head, ro: Rollout, states: bool = False):
     them."""
     if actor.training:
         raise ValueError("the actor runs in eval mode (BatchNorm keeps its pretrained running statistics)")
-    prompt = ro.prompt_latents if ro.prompt_tokens is None else ro.forced_latents(actor)
+    prompt = ro.prompt_latents if ro.prompt_tokens is None else ro.forced_latents(actor, per_group=True)
     z, key_valid, _ = sequence(prompt, ro.prompt_valid, ro.latents, ro.valid)
     positions, mask = padded_layout(key_valid[:, :-1], actor.cfg.max_len)
-    mu, h = actor.predict(z[:, :-1], positions=positions, mask=mask, track=False)
-    h, mu = ro.action_outputs(h), ro.action_outputs(mu).float()
+    h = shared_prefix_states(actor, z[:, :-1], positions, mask, ro.group, ro.shared_columns())
+    h = ro.action_outputs(h, ro.shared_columns() - 1)
+    mu = actor.mu_proj(h, None, False).float()
     return (mu, std_head(h), h) if states else (mu, std_head(h))
+
+
+def shared_prefix_states(actor, z, positions, mask, group: int, head: int) -> torch.Tensor:
+    """Predictor states of ``z`` (B, T, k) from column ``head - 1`` on (the
+    last column of the shared prefix, then every later one), running the
+    ``head`` columns a group's rows hold identically once per group: causal,
+    they read no later column, so their keys and values serve every row of
+    the group. Equal, with an equal gradient, to the full forward's states."""
+    caches = actor.new_caches()
+    first = actor.predictor(actor.predictor_in(z[::group, :head]), 0, caches, positions[::group, :head],
+                            mask[::group, :, :head, :head])[:, -1:].repeat_interleave(group, 0)
+    if z.shape[1] == head:
+        return first
+    for cache in caches:
+        cache["k"], cache["v"] = cache["k"].repeat_interleave(group, 0), cache["v"].repeat_interleave(group, 0)
+    rest = actor.predictor(actor.predictor_in(z[:, head:]), 0, caches, positions[:, head:], mask[:, :, head:])
+    return torch.cat([first, rest], 1)
 
 
 def token_actions(ro: EpisodeRollout) -> tuple[torch.Tensor, torch.Tensor]:

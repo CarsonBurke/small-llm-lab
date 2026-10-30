@@ -88,16 +88,24 @@ class Rollout:
         plain = plain.repeat_interleave(repeat, 0)
         return torch.cat([plain[:, :cols.start], self.prompt_latents[:, cols], plain[:, cols.start:]], 1)
 
-    def action_outputs(self, x: Tensor) -> Tensor:
+    def shared_columns(self) -> int:
+        """How many leading columns of [prompt, completion] every row of a
+        group holds identically: the forced prompt, up to the first thought."""
+        width = self.prompt_latents.shape[1]
+        return think_columns(width, self.think).start if self.think else width
+
+    def action_outputs(self, x: Tensor, first: int = 0) -> Tensor:
         """(B, K + A, ...) the outputs of a teacher-forced [prompt,
         completion][:, :-1] forward (B, P + A - 1, ...) that predict each of
         ``actions``: the one column before each free thought, then every
-        completion slot's. Each reads the prompt and earlier actions only."""
-        start = self.prompt_latents.shape[1] - 1
+        completion slot's. Each reads the prompt and earlier actions only.
+        ``x`` may omit the forward's first ``first`` columns, none of them
+        an output of an action."""
+        start = self.prompt_latents.shape[1] - 1 - first
         if not self.think:
             return x[:, start:]
         cols = think_columns(self.prompt_latents.shape[1], self.think)
-        return torch.cat([x[:, cols.start - 1 : cols.stop - 1], x[:, start:]], 1)
+        return torch.cat([x[:, cols.start - 1 - first : cols.stop - 1 - first], x[:, start:]], 1)
 
     def actions(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Every policy action in order, (B, K + A, k) latents, means and
