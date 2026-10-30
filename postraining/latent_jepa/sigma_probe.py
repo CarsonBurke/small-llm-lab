@@ -86,7 +86,7 @@ def load(args, device):
     std.load_state_dict(state["thought_std"])
     if state["decoder"] is not None:
         decoder.load_state_dict(state["decoder"])
-    return pre, actor, std, decoder.eval().requires_grad_(False), contract["think"]["slots"], digest, int(state["iter"])
+    return pre, actor, std, decoder.eval().requires_grad_(False), contract.get("think", {"slots": 0})["slots"], digest, int(state["iter"])
 
 
 def surrogates(std_head, ro, d, a, c, valid, latent_policy, actor):

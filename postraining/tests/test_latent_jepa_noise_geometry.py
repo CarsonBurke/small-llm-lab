@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from postraining.latent_jepa.noise_geometry_probe import prototype_basis, structured, tangent, to_radius
+from postraining.latent_jepa.noise_geometry_probe import noise_cells, prototype_basis, structured, tangent, to_radius
 from postraining.tests.test_latent_jepa_rl import PROMPTS, gen, latent_model
 from postraining.tests.test_latent_jepa_think_rl import envs, varied_std  # noqa: F401 (fixture)
 
@@ -52,3 +52,18 @@ def test_rollout_hook_reproduces_the_policy_and_sees_every_step(envs):
     hooked = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2, noise_map=identity)
     assert seen == {"thought", "answer"}
     assert torch.equal(hooked.latents, plain.latents) and torch.equal(hooked.actions()[0], plain.actions()[0])
+
+
+def test_every_cell_runs_through_a_rollout_with_and_without_thoughts(envs):
+    plain, think = envs
+    model, decoder = latent_model()
+    std = varied_std(model)
+    prototypes = decoder.prototypes.detach().float()
+    for env, radius in ((plain, {"answer": 1.0}), (think, {"thought": 1.0, "answer": 1.0})):
+        cells = noise_cells(prototypes, radius, rank=2)
+        assert ("sphere_thought" in cells) == ("thought" in radius)
+        base = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2)
+        for name, noise_map in cells.items():
+            ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2, noise_map=noise_map)
+            assert torch.isfinite(ro.actions()[0]).all(), name
+            assert name == "isotropic" or not torch.equal(ro.actions()[0], base.actions()[0]), name

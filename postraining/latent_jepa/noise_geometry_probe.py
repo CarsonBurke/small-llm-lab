@@ -78,11 +78,14 @@ def noise_cells(prototypes, radius: dict, rank: int = 4):
     def boost(gain):
         return lambda kind, mu, scale, eps: structured(mu, scale, eps, prototype_basis(mu, prototypes, rank), gain)
 
-    return {"isotropic": iso, "tangent": tangent, "keep_mu_norm": keep_mu_norm, "sphere_both": sphere,
+    cells = {"isotropic": iso, "tangent": lambda kind, mu, scale, eps: tangent(mu, scale, eps), "keep_mu_norm": keep_mu_norm, "sphere_both": sphere,
             "sphere_thought": only("thought", sphere), "sphere_answer": only("answer", sphere),
             "answer_in_token_span_x3": only("answer", boost(3.0)),
             "answer_off_token_span": only("answer", boost(0.0)),
             "no_answer_noise": lambda kind, mu, scale, eps: mu if kind == "answer" else mu + scale * eps}
+    if "thought" not in radius:
+        del cells["sphere_thought"]
+    return cells
 
 
 def fisher(mu, prototypes):
@@ -120,15 +123,16 @@ def probe(args, checkpoint, device) -> dict:
         q = expected_exact_match(decoder(ro.latents).float().log_softmax(-1), ro.valid, lattice).double()
         return ro, q.view(-1, args.group)
 
-    stats = {"thought": [], "answer": []}
-    flips, margins, confidence, traces, ranks, kept = [], [], [], [], [], {"thought": [], "answer": []}
+    kinds = ("thought", "answer") if slots else ("answer",)
+    stats = {kind: [] for kind in kinds}
+    flips, margins, confidence, traces, ranks, kept = [], [], [], [], [], {kind: [] for kind in kinds}
     for b, prompts in enumerate(batches):
         ro, _ = run(prompts, b)
         actions, means, noise, valid = ro.actions()
         mask = valid.clone()
         mask[:, ro.think:] = valid[:, ro.think:]
         t, a = slice(None, ro.think), slice(ro.think, None)
-        for kind, part in (("thought", t), ("answer", a)):
+        for kind, part in zip(("thought", "answer")[-len(kinds):], (t, a)[-len(kinds):]):
             on = mask[:, part]
             mu, z = means[:, part][on], actions[:, part][on]
             stats[kind].append(torch.stack([rms(mu).square().mean(), rms(z).square().mean(), rms(z - mu).square().mean(),
@@ -164,7 +168,7 @@ def probe(args, checkpoint, device) -> dict:
                           "fisher_trace_median": float(trace.median()),
                           "fisher_effective_rank_median": float(torch.cat(ranks).median()),
                           "noise_logit_var_median": float(trace.median() * sigma2)}
-    radius = {kind: summary[kind]["mu_norm"] for kind in ("thought", "answer")}
+    radius = {kind: summary[kind]["mu_norm"] for kind in kinds}
     cells = {}
     base = None
     for name, noise_map in noise_cells(prototypes, radius).items():
