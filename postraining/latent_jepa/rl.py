@@ -1918,7 +1918,7 @@ def main(argv=None):
         start = time.perf_counter()
         actor.eval()
         corpus = env.corpus
-        episodes = corpus.splits[split].fitting_as_bytes(corpus.seq_len, env.slots).panel(
+        episodes = corpus.splits[split].fitting_as_bytes(corpus.seq_len, corpus.slots + env.think_positions).panel(
             args.outcome_per_module, 0)
         decided = decide(args.arm, actor, decoder, std_head, env, episodes, args.bench_samples,
                          BENCH_SEED_DOMAIN + (args.seed << 32), args.temperature, args.reward == "marginal",
