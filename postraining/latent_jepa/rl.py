@@ -201,7 +201,7 @@ from .gated_reader import GatedEnv, add_gates, frozen_writer, load_policy
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients
-from .marginal import expected_exact_match
+from .marginal import direct_q, expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
 from .q_target import TARGETS as Q_TARGETS, q_loss
@@ -307,6 +307,9 @@ def parse_args(argv=None):
     ap.add_argument("--pretrain", type=Path, required=True)
     ap.add_argument("--arm", choices=tuple(ESTIMATORS), required=True)
     ap.add_argument("--estimator", required=True)
+    ap.add_argument("--actor-gradient", choices=("score", "direct"), default="score",
+                    help="direct: the actor follows MaxRL's direct answer gradient instead of the score term "
+                         "(``latent_terms``), with --objective maxrl and --reward marginal")
     ap.add_argument("--decoder", type=Path, help="decoder stage final.pt (inverse-anchor checkpoints only)")
     ap.add_argument("--critic", type=Path, help="gate final.pt (the critic estimators and baselines)")
     ap.add_argument("--ungated-critic", action="store_true",
@@ -502,6 +505,9 @@ def parse_args(argv=None):
                  "with them")
     if args.arm == "token" and (args.baseline not in TOKEN_BASELINES or args.mask_score):
         ap.error(f"the token arm's baselines are {', '.join(TOKEN_BASELINES)}, without --mask-score")
+    if args.actor_gradient == "direct" and (args.arm != "latent" or args.estimator != "score"
+                                            or args.objective != "maxrl" or args.reward != "marginal"):
+        ap.error("--actor-gradient direct needs the latent arm's score estimator, --objective maxrl and --reward marginal")
     if args.think_slots < 0:
         ap.error("--think-slots counts slots")
     if args.think_positions is not None and args.arm != "latent":
@@ -1029,7 +1035,7 @@ def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Te
 
 def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, estimator, region, gold=None,
                  support=None, expected=None, advantage=None, behavior=None, clip=None, lattice=None,
-                 decoder_weight=None) -> dict:
+                 decoder_weight=None, direct_actor=False) -> dict:
     """``objective`` (minimized) and ``kl`` = mean per-latent
     KL(N(mu_old, sigma_old) || N(mu_new, sigma_new)) over valid latents (with
     its mean and scale parts), plus the decoded flip rate of the mean latent
@@ -1048,7 +1054,9 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
     decoders. ``clip`` (epsilon_low,
     epsilon_high): the score surrogate is main's clip-higher PPO objective
     (``score_objective``), and ``log_ratio`` is returned for the
-    diagnostics."""
+    diagnostics. ``direct_actor``: the actor's score term is replaced by the direct term of MaxRL's reparameterized
+    gradient, c_i grad q_i at the rollout's noise, through each answer action's mean only, at the behavior prototypes.
+    It omits a slot's effect through later slots and leaves sigma to no gradient (``direct_walk_probe``)."""
     if behavior is not None and (estimator != "score" or lattice is None):
         raise ValueError("the sampled decoder trains under the score estimator, on its gold lattices")
     with torch.set_grad_enabled(estimator != "sft"):  # sft's objective is the gold pass; its KL here is a reading
@@ -1072,7 +1080,11 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
         log_ratio = P.log_prob(actions, mu, std) - P.log_prob(actions, old_mu, old_std)
         if advantage is None:
             advantage = group_advantage(ro.rewards, ro.group)[:, None]
-        objective = score_objective(log_ratio, advantage, m, clip)
+        if direct_actor:
+            live = direct_q(mu, std.detach(), ro, decoder if behavior is None else behavior, lattice)
+            objective = -(decoder_weight.detach() * live.float()).mean()
+        else:
+            objective = score_objective(log_ratio, advantage, m, clip)
         if behavior is not None:
             decode_logp, decode_kl, _ = decode_terms(decoder, behavior, ro)
             decoded = expected_exact_match(decode_logp, ro.valid, lattice)
@@ -1868,7 +1880,7 @@ def main(argv=None):
                     "optimizer", "matrix_lr",
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
-                    "baseline", "objective", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
+                    "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
                     "train_decoder", "pairing", "thought_baseline", "plan_start")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.optimizer == "normuon":
@@ -2277,7 +2289,8 @@ def main(argv=None):
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
-                                    support, None, advantage, behavior, clip, lattice, decoder_weight)
+                                    support, None, advantage, behavior, clip, lattice, decoder_weight,
+                                    args.actor_gradient == "direct")
         else:
             action_valid = token_actions(ro)[1]
             with torch.no_grad():

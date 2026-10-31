@@ -7,7 +7,7 @@ import torch
 from postraining.latent_jepa.direct_walk_probe import direct_q
 from postraining.latent_jepa.env import TextEnv
 from postraining.latent_jepa.marginal import expected_exact_match
-from postraining.latent_jepa.rl import latent_policy
+from postraining.latent_jepa.rl import latent_policy, latent_terms
 from postraining.tests.test_latent_jepa_rl import PROMPTS, fixed_std, gen, latent_model
 from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
 
@@ -43,3 +43,31 @@ def test_a_replay_that_is_not_the_rollout_fails_closed(tmp_path):
         assert "differ" in str(e)
     else:
         raise AssertionError("expected a failure")
+
+
+def test_direct_actor_trains_the_mean_and_the_prototypes_take_only_the_decoded_term(tmp_path):
+    import copy
+
+    model, std, decoder, ro, lattice = rollout(tmp_path, 0)
+    model.requires_grad_(True), std.requires_grad_(True), decoder.requires_grad_(True)
+    behavior = copy.deepcopy(decoder).requires_grad_(False)
+    with torch.no_grad():
+        old = latent_policy(model, std, ro)
+    weight = torch.ones(ro.valid.shape[0])
+    terms = latent_terms(model, std, None, decoder, ro, old, None, "score", torch.ones_like(ro.valid[:, :]), behavior=behavior,
+                         lattice=lattice, advantage=torch.zeros(ro.valid.shape[0], 1), decoder_weight=weight, direct_actor=True)
+    params = list(model.mu_proj.parameters()) + list(std.parameters()) + list(decoder.parameters())
+    grads = torch.autograd.grad(terms["objective"], params, allow_unused=True)
+    mu_grads = grads[:len(list(model.mu_proj.parameters()))]
+    std_grads = grads[len(mu_grads):len(mu_grads) + len(list(std.parameters()))]
+    assert any(g is not None and g.abs().sum() > 0 for g in mu_grads)
+    assert all(g is None or (g == 0).all() for g in std_grads)
+    # With the actor term zero-weighted the same prototypes' gradient is unchanged: the actor's path stops at behavior.
+    plain = latent_terms(model, std, None, decoder, ro, old, None, "score", torch.ones_like(ro.valid[:, :]), behavior=behavior,
+                         lattice=lattice, advantage=torch.zeros(ro.valid.shape[0], 1), decoder_weight=weight)
+    d_a = torch.autograd.grad(latent_terms(model, std, None, decoder, ro, old, None, "score", torch.ones_like(ro.valid[:, :]), behavior=behavior,
+                                           lattice=lattice, advantage=torch.zeros(ro.valid.shape[0], 1), decoder_weight=weight, direct_actor=True)["objective"],
+                              list(decoder.parameters()), allow_unused=True)
+    d_b = torch.autograd.grad(plain["objective"], list(decoder.parameters()), allow_unused=True)
+    for a, b in zip(d_a, d_b):
+        assert (a is None and b is None) or torch.equal(a, b)
