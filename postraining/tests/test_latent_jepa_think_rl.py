@@ -444,3 +444,11 @@ def test_sft_after_more_thoughts_than_gold_columns(tmp_path):
     terms = latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)
     assert terms["objective"] > 0 and terms["objective"].requires_grad
     assert not terms["kl"].requires_grad  # one graph per update: the policy pass is only read
+
+
+def test_gold_after_thoughts_does_not_rebuild_the_pools(envs, monkeypatch):
+    _, env = envs
+    plain = envs[0].gold_sequences(PROMPTS, "cpu")
+    monkeypatch.setattr(TextEnv, "_pool", lambda *a: (_ for _ in ()).throw(AssertionError("rebuilt per iteration")))
+    for a, b in zip(env.gold_after_thoughts(PROMPTS, 1, "cpu"), plain):
+        assert torch.equal(a, b)

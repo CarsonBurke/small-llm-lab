@@ -475,6 +475,9 @@ class TextEnv:
         in a rollout, answers right-padded."""
         if self.think:
             raise ValueError("gold sequences have no reference thoughts")
+        return self._gold_rows(prompts, device)
+
+    def _gold_rows(self, prompts: Episodes, device) -> tuple[Tensor, Tensor, Tensor]:
         prompts_ids = [prompts.prompt(i, self.corpus.slots) for i in range(len(prompts))]
         answers = self.gold_tokens(prompts)
         p, a = max(map(len, prompts_ids)), max(map(len, answers))
@@ -492,8 +495,7 @@ class TextEnv:
     def gold_after_thoughts(self, prompts: Episodes, per: int, device) -> tuple[Tensor, Tensor, Tensor]:
         """``gold_sequences`` of a thinking run's rows: the slotless prompt then the gold answer, each
         prompt ``per`` times; ``latent_terms`` splices each row's recorded thoughts before the closers."""
-        plain = TextEnv(self.corpus, self.max_answer)
-        return tuple(x.repeat_interleave(per, 0) for x in plain.gold_sequences(prompts, device))
+        return tuple(x.repeat_interleave(per, 0) for x in self._gold_rows(prompts, device))
 
     def encode(self, answers: list, device) -> Tensor:
         return BYTES.encode([None if a is None else list(a.encode("utf-8")) for a in answers], device)
