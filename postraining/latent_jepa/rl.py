@@ -1028,7 +1028,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
     diagnostics."""
     if behavior is not None and (estimator != "score" or lattice is None):
         raise ValueError("the sampled decoder trains under the score estimator, on its gold lattices")
-    mu, std = latent_policy(actor, std_head, ro)
+    with torch.set_grad_enabled(estimator != "sft"):  # sft's objective is the gold pass; its KL here is a reading
+        mu, std = latent_policy(actor, std_head, ro)
     old_mu, old_std = old
     actions, _, _, valid = ro.actions()
     m = valid & region

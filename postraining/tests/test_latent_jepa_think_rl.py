@@ -436,8 +436,11 @@ def test_sft_after_more_thoughts_than_gold_columns(tmp_path):
     std = fixed_std(model)
     ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(8), group=2)
     train_only(model, ACTOR_MODULES["latent"])
-    old = latent_policy(model, std, ro)
+    with torch.no_grad():
+        old = latent_policy(model, std, ro)
     valid = ro.actions()[3]
     gold = env.gold_after_thoughts(PROMPTS, 2, valid.device)
     assert gold[0].shape[1] < 40
-    assert latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)["objective"] > 0
+    terms = latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)
+    assert terms["objective"] > 0 and terms["objective"].requires_grad
+    assert not terms["kl"].requires_grad  # one graph per update: the policy pass is only read
