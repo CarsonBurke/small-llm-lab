@@ -336,6 +336,9 @@ def parse_args(argv=None):
     ap.add_argument("--thought-writer", type=Path,
                     help="free thoughts from this frozen checkpoint, read through zero-initial gates; the update "
                          "credits the answer (``gated_reader``), with --think-positions 0")
+    ap.add_argument("--noise-free-thoughts", action="store_true",
+                    help="each thought is its mean, run once per prompt and shared by the group's rows; the actions "
+                         "are the answers', so it needs --credit-region answer")
     ap.add_argument("--think-window", type=int,
                     help="a fixed workspace (model.workspace_keep): every query reads the prompt and only the last "
                          "this many thoughts, which take as many ring positions")
@@ -510,6 +513,9 @@ def parse_args(argv=None):
     if args.thought_writer is not None and (not args.think_slots or args.think_positions != 0 or args.think_window is not None
                                             or args.credit_region != "answer" or args.estimator != "score"):
         ap.error("--thought-writer needs --think-slots, --think-positions 0, --credit-region answer and the score estimator")
+    if args.noise_free_thoughts and (not args.think_slots or args.credit_region != "answer" or args.thought_writer is not None
+                                     or args.think_window is not None or args.estimator != "score"):
+        ap.error("--noise-free-thoughts needs --think-slots, --credit-region answer, the score estimator and no writer or window")
     if args.think_positions == 0 and args.thought_writer is None:
         ap.error("--think-positions 0 is --thought-writer's layout")
     if (args.init_from is not None or args.plan_start) and args.arm != "latent":
@@ -1782,7 +1788,7 @@ def main(argv=None):
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
         env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
-                      think_window=args.think_window)
+                      think_window=args.think_window, thought_noise=not args.noise_free_thoughts)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")

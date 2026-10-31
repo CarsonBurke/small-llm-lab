@@ -234,7 +234,7 @@ COLUMN_BUCKET = 32
 KEPT_DECODERS = 1
 
 
-def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
+def static_decoder(model, rows: int, columns: int, kept: int = KEPT_DECODERS) -> StaticDecoder:
     """The model's ``StaticDecoder`` for ``rows`` rows and a rollout that
     writes up to ``columns`` key columns, kept with the model. Rows are
     left-padded to the batch's longest prompt and each row stops at its
@@ -249,7 +249,7 @@ def static_decoder(model, rows: int, columns: int) -> StaticDecoder:
     if key not in per:
         per[key] = StaticDecoder(model, rows, length)
     per.move_to_end(key)
-    while len(per) > KEPT_DECODERS:
+    while len(per) > kept:  # 2 for a rollout with shared thoughts: a per-prompt and a per-row decoder
         per.popitem(last=False)[1].release()
     return per[key]
 

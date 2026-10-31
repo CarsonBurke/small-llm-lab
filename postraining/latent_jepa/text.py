@@ -31,7 +31,7 @@ import torch
 from torch import Tensor
 
 from . import vocab as V
-from .decode import static_decoder
+from .decode import KEPT_DECODERS, static_decoder
 from .model import compress_thought_positions, padded_mask, workspace_positions
 from .telemetry import to_device
 
@@ -509,7 +509,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     think_override: Tensor | None = None, thought_noise: bool = True,
                     answer_noise: bool = True, static_kv: bool = False,
                     answer_pairs: bool = False, noise_map=None,
-                    hide_thoughts: Tensor | None = None, think_window: int | None = None) -> EpisodeRollout:
+                    hide_thoughts: Tensor | None = None, think_window: int | None = None,
+                    shared_thoughts: bool = False) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -610,6 +611,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("think_override marks the slots think_forced feeds: both or neither")
     if think_override is not None and (think_override.shape != (slots,) or think_forced.shape[1] != slots):
         raise ValueError("think_override holds one flag per slot, think_forced one latent per row and slot")
+    if shared_thoughts and (thought_noise or think_override is not None or noise_map is not None or think_window is not None):
+        raise ValueError("shared thoughts are a group's noise-free thoughts, run once for its prompt")
     if think_window is not None and (not think or static_kv or hide_thoughts is not None
                                      or think_positions != think_window or not 1 <= think_window <= slots):
         raise ValueError("a workspace of free thoughts runs over dict caches, at think_positions = think_window")
@@ -685,34 +688,46 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         head = cols.start
         mu, h = model.predict(e[:: group, :head], caches=caches, positions=positions[:: group, :head],
                               mask=padded_mask(key_valid[:: group, :head]))
-        mu, h = mu[:, -1:].repeat_interleave(group, 0), h[:, -1:].repeat_interleave(group, 0)
+        # Shared thoughts: the whole thinking run stays per prompt and expands at its end.
+        share = group if shared_thoughts else 1
+        expand = group // share
+        mu, h = mu[:, -1:].repeat_interleave(expand, 0), h[:, -1:].repeat_interleave(expand, 0)
         for cache in caches:
-            cache["k"], cache["v"] = cache["k"].repeat_interleave(group, 0), cache["v"].repeat_interleave(group, 0)
+            cache["k"], cache["v"] = cache["k"].repeat_interleave(expand, 0), cache["v"].repeat_interleave(expand, 0)
         if static:
-            dec = static_decoder(model, rows, columns)
-            dec.load(caches, key_valid[:, :head])
+            dec = static_decoder(model, rows // share, columns, kept=2 if shared_thoughts else KEPT_DECODERS)
+            dec.load(caches, key_valid[:: share, :head])
         for s, t in enumerate(range(cols.start, cols.stop)):
             mu, h = mu[:, -1].float(), h[:, -1]
             scale = noise_scale if std is None else std(h)
-            eps = torch.randn(rows, k, device=device, generator=generator) if noisy else \
-                torch.zeros(rows, k, device=device)
+            eps = torch.randn(rows, k, device=device, generator=generator) if noisy and not shared_thoughts else \
+                torch.zeros(rows // share, k, device=device)
             z = mu + scale * eps if thought_noise else mu
             if noise_map is not None:
                 z = noise_map("thought", mu, scale, eps)
             if think_override is not None and bool(think_override[s]):
                 z = think_forced[:, s].float()
-            prompt_latents[:, t], think_means[:, s], think_noise[:, s] = z, mu, eps
+            prompt_latents[:, t], think_means[:, s] = z.repeat_interleave(share, 0), mu.repeat_interleave(share, 0)
+            think_noise[:, s] = eps.repeat_interleave(share, 0)
             if dec is not None:
-                mu, h = dec.step(z[:, None], positions[:, t:t + 1])
+                mu, h = dec.step(z[:, None], positions[:: share, t:t + 1])
             else:
                 live = t + 1 if think_window is None else cols.start + min(s + 1, think_window)
-                mu, h = model.predict(z[:, None], caches=caches, positions=positions[:, t:t + 1],
-                                      mask=key_valid[:, None, None, :live])
+                mu, h = model.predict(z[:, None], caches=caches, positions=positions[:: share, t:t + 1],
+                                      mask=key_valid[:: share, None, None, :live])
                 if think_window is not None and think_window - 1 <= s < slots - 1:
                     # The oldest thought leaves the workspace: no later query reads its key.
                     for cache in caches:
                         cache["k"], cache["v"] = (torch.cat([x[:, :, :cols.start], x[:, :, cols.start + 1:]], 2)
                                                   for x in (cache["k"], cache["v"]))
+        if shared_thoughts:
+            if dec is not None:
+                caches = [{"k": kb[:, :, :dec.filled], "v": vb[:, :, :dec.filled]} for kb, vb in zip(dec.k, dec.v)]
+            for cache in caches:
+                cache["k"], cache["v"] = cache["k"].repeat_interleave(share, 0), cache["v"].repeat_interleave(share, 0)
+            if dec is not None:
+                dec = static_decoder(model, rows, columns, kept=2)
+                dec.load(caches, key_valid[:, :cols.stop])
         tail = slice(cols.stop, width)
         if hide_thoughts is not None:
             key_valid = key_valid.clone()

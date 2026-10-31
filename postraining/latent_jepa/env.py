@@ -297,11 +297,14 @@ class TextEnv:
     gated = False
 
     def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False,
-                 think_positions: int | None = None, think_window: int | None = None):
+                 think_positions: int | None = None, think_window: int | None = None, thought_noise: bool = True):
         if think_window is not None and (think_positions not in (None, think_window) or not 1 <= think_window <= think):
             raise ValueError("a workspace holds between one and all thoughts, in as many positions")
         think_positions = think_window if think_window is not None else think_positions
         self.think_window = think_window
+        if not thought_noise and (not think or think_window is not None):
+            raise ValueError("noise-free thoughts are full-history free thoughts")
+        self.thought_noise = thought_noise
         if think < 0 or think and corpus.slots:
             raise ValueError("free thinking slots go on a corpus without forced slots")
         self.think_positions = think if think_positions is None else think_positions
@@ -328,7 +331,7 @@ class TextEnv:
         return episodes.select(np.flatnonzero(keep))
 
     def contract(self) -> dict:
-        return {"data": self.corpus.contract(), **({"think": {"slots": self.think} | ({"positions": self.think_positions}
+        return {"data": self.corpus.contract(), **({"think": {"slots": self.think} | ({} if self.thought_noise else {"noise": "off"}) | ({"positions": self.think_positions}
                                                   if self.think_positions != self.think else {}) | ({"window": self.think_window} if self.think_window else {})}
                                                  if self.think else {}),
                 "rl_pool": {"rule": "gradable, answer <= codec bytes and < max_answer tokens; train fitting, "
@@ -357,7 +360,9 @@ class TextEnv:
                              noise_scale=noise_scale, generator=generator, group=group, branch_at=branch_at,
                              prefix=prefix, forced=forced, bottleneck=bottleneck, noise_at=noise_at, std=std,
                              think=bool(self.think), think_positions=self.think_positions, decode_generator=decode_generator, horizon=horizon,
-                             think_forced=think_forced, think_override=think_override, thought_noise=thought_noise,
+                             think_forced=think_forced, think_override=think_override,
+                             thought_noise=thought_noise and self.thought_noise,
+                             shared_thoughts=not self.thought_noise and group > 1,
                              answer_noise=answer_noise, static_kv=self.static_kv and self.think_window is None, answer_pairs=answer_pairs,
                              think_window=self.think_window,
                              noise_map=noise_map)

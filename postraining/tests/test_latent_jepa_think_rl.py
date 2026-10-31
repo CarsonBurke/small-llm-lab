@@ -452,3 +452,34 @@ def test_gold_after_thoughts_does_not_rebuild_the_pools(envs, monkeypatch):
     monkeypatch.setattr(TextEnv, "_pool", lambda *a: (_ for _ in ()).throw(AssertionError("rebuilt per iteration")))
     for a, b in zip(env.gold_after_thoughts(PROMPTS, 1, "cpu"), plain):
         assert torch.equal(a, b)
+
+
+def test_shared_thoughts_equal_each_rows_own_noise_free_thoughts():
+    """Thoughts run once per prompt, then expand: the same thoughts and answers as every row running its own."""
+    from postraining.latent_jepa.text import episode_rollout
+
+    model, decoder = latent_model()
+    model.eval()
+    args = dict(slots=6, max_answer=6, think=True, think_positions=2, std=fixed_std(model), group=4, answer_noise=False)
+    with torch.no_grad():
+        own = episode_rollout(model, decoder, PROMPTS, thought_noise=False, generator=gen(1), **args)
+        shared = episode_rollout(model, decoder, PROMPTS, thought_noise=False, shared_thoughts=True, generator=gen(1), **args)
+    assert torch.allclose(own.prompt_latents, shared.prompt_latents, atol=1e-5)
+    assert torch.allclose(own.think_means, shared.think_means, atol=1e-5)
+    assert torch.equal(own.tokens, shared.tokens) and torch.equal(own.rewards, shared.rewards)
+    assert not shared.think_noise.any()
+
+
+def test_noise_free_env_shares_thoughts_and_records_it(tmp_path):
+    from postraining.latent_jepa.env import TextEnv
+    from postraining.latent_jepa.text import think_columns
+    from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
+
+    model, decoder = latent_model()
+    model.eval()
+    env = TextEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=6, think_positions=2, thought_noise=False)
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS, std=fixed_std(model), group=4, generator=gen(2))
+    cols = think_columns(ro.prompt_latents.shape[1], ro.think)
+    assert torch.equal(ro.prompt_latents[0, cols], ro.prompt_latents[3, cols])
+    assert env.contract()["think"]["noise"] == "off"
