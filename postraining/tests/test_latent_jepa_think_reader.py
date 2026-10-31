@@ -37,3 +37,14 @@ def test_hiding_and_foreign_thoughts_change_the_read(tmp_path):
         own = forced_answers(model, decoder, ro, gold, {})[0]
         assert not torch.equal(own, forced_answers(model, decoder, ro, gold, {"hide": True})[0])
         assert not torch.equal(own, forced_answers(model, decoder, ro, gold, {"roll": True})[0])
+
+
+def test_more_thoughts_than_gold_columns(tmp_path):
+    model, decoder = latent_model()
+    model.eval()
+    env = TextEnv(corpus(fake_corpus(tmp_path / "s"), slots=0), max_answer=6, think=40, think_positions=2)
+    with torch.inference_mode():
+        ro = env.rollout(model, decoder, PROMPTS)
+        gold = env.gold_after_thoughts(PROMPTS, 1, "cpu")
+        assert gold[0].shape[1] < 40
+        assert torch.isfinite(forced_answers(model, decoder, ro, gold, {})[0]).all()

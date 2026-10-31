@@ -1062,14 +1062,14 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
             # The gold answer after the row's own recorded thoughts, detached: the answer queries learn
             # to read the whole history they will run with, and nothing differentiates through a thought.
             cols = think_columns(ro.prompt_latents.shape[1], ro.think)
-            taken = torch.ones_like(key_valid[:, :ro.think])
+            taken = key_valid.new_ones(key_valid.shape[0], ro.think)
 
             def splice(x, fill):
                 return torch.cat([x[:, :cols.start], fill, x[:, cols.start:]], 1)
 
             e = splice(e, ro.prompt_latents[:, cols].detach().to(e.dtype))
             key_valid = splice(key_valid, taken)
-            tokens = splice(tokens, torch.zeros_like(tokens[:, :ro.think]))
+            tokens = splice(tokens, tokens.new_zeros(tokens.shape[0], ro.think))
             targets = splice(targets, torch.zeros_like(taken))
             positions, mask = ro.layout(key_valid[:, :-1], actor.cfg.max_len)
         else:

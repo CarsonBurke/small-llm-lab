@@ -428,3 +428,16 @@ def test_sft_after_thoughts_reads_the_replayed_layout_and_stops_at_thoughts(envs
     ro.prompt_latents[:, cols] = ro.prompt_latents[:, cols].roll(1, 0)
     other = latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)
     assert abs(float(terms["objective"]) - float(other["objective"])) > 1e-6
+
+
+def test_sft_after_more_thoughts_than_gold_columns(tmp_path):
+    env = TextEnv(corpus(fake_corpus(tmp_path / "w"), slots=0), max_answer=6, think=40, think_positions=2)
+    model, decoder = latent_model()
+    std = fixed_std(model)
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(8), group=2)
+    train_only(model, ACTOR_MODULES["latent"])
+    old = latent_policy(model, std, ro)
+    valid = ro.actions()[3]
+    gold = env.gold_after_thoughts(PROMPTS, 2, valid.device)
+    assert gold[0].shape[1] < 40
+    assert latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)["objective"] > 0

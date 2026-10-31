@@ -42,10 +42,10 @@ def forced_answers(actor, decoder, ro, gold, cell: dict) -> tuple[torch.Tensor, 
     def splice(x, fill):
         return torch.cat([x[:, :cols.start], fill, x[:, cols.start:]], 1)
 
-    taken = torch.ones_like(key_valid[:, :ro.think])
+    taken = key_valid.new_ones(key_valid.shape[0], ro.think)
     e = splice(actor.encode(tokens), thoughts.to(actor.encode(tokens[:, :1]).dtype))
     key_valid = splice(key_valid, taken)
-    tokens = splice(tokens, torch.zeros_like(tokens[:, :ro.think]))
+    tokens = splice(tokens, tokens.new_zeros(tokens.shape[0], ro.think))
     targets = splice(targets, torch.zeros_like(taken))
     positions, mask = ro.layout(key_valid[:, :-1], actor.cfg.max_len)
     handles = []
