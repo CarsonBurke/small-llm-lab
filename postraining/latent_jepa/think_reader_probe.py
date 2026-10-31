@@ -120,6 +120,7 @@ def main(argv=None):
     ap.add_argument("--checkpoint", action="append", required=True)
     ap.add_argument("--think-slots", type=int, default=100)
     ap.add_argument("--positions", type=int, default=8)
+    ap.add_argument("--own-thought-rows", action="store_true")
     ap.add_argument("--initial-std", type=float, default=0.1)
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--split", action="append", default=None, choices=("dev", "sealed"))
@@ -130,7 +131,7 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False
     pre = load_pretrained(args.pretrain, device, arm="latent")
     corpus, max_answer = pre.env.corpus, pre.env.max_answer
-    env = TextEnv(corpus, max_answer, think=args.think_slots, think_positions=args.positions)
+    env = TextEnv(corpus, max_answer, think=args.think_slots, think_positions=args.positions, own_thought_rows=args.own_thought_rows)
     panels = {split: corpus.splits[split].fitting_as_bytes(corpus.seq_len, corpus.slots + args.positions).panel(256, 0) for split in args.split}
     summary = {"schema": SCHEMA, "prompts": {k: len(v) for k, v in panels.items()}, "think": args.think_slots, "positions": args.positions, "checkpoints": {}}
     for label, path, split in ((*c.split("=", 1), split) for c in args.checkpoint for split in args.split):

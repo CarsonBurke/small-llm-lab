@@ -32,7 +32,7 @@ from torch import Tensor
 
 from . import vocab as V
 from .decode import KEPT_DECODERS, static_decoder
-from .model import compress_thought_positions, padded_mask, workspace_positions
+from .model import compress_thought_positions, own_thought_positions, padded_mask, workspace_positions
 from .telemetry import to_device
 
 CORPUS_SCHEMAS = {V.SCHEMA: "latent_jepa_byte_corpus/v1", V.BPE_SCHEMA: "latent_jepa_token_corpus/v1"}
@@ -502,7 +502,7 @@ def grade(answers: list[str | None], gold: list[str]) -> Tensor:
 def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answer: int = 32, noise_scale: float = 0.0,
                     generator: torch.Generator | None = None, group: int = 1, branch_at: int = 0,
                     prefix: Tensor | None = None, forced: Tensor | None = None, bottleneck: bool = False,
-                    think_positions: int | None = None,
+                    think_positions: int | None = None, own_thought_rows: bool = False,
                     noise_at: str = "both", std=None, think: bool = False,
                     decode_generator: torch.Generator | None = None,
                     horizon: Tensor | None = None, think_forced: Tensor | None = None,
@@ -577,6 +577,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     and answer latents attend to none of the marked thoughts' keys. All of them hidden with
     ``think_positions`` 0, which puts the closers at their zero-slot positions, is the zero-slot run.
 
+    ``own_thought_rows``: each thought at its own table row (``model.own_thought_positions``);
+    ``think_positions`` then says only where the later columns sit.
+
     ``think_window``: a fixed workspace (``model.workspace_keep``): free thoughts in ring positions, every
     query reading the prompt and only the last ``think_window`` thoughts. Over dict caches, evicting each
     key that leaves, so a query's cost does not grow with the thought count. With ``think_window`` = ``slots`` it is the plain run.
@@ -647,6 +650,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             positions = workspace_positions(positions, cols, think_window)
         elif think_positions is not None and think_positions != slots:
             positions = compress_thought_positions(positions, cols, think_positions)
+        if own_thought_rows:
+            positions = own_thought_positions(positions, cols, model.cfg.max_len)
     prompt_tokens, prompt_valid = tokens, key_valid
     # A row's room is counted in positions: its slots beyond the positions they share take none.
     extra = slots - think_positions if think and think_positions is not None else 0

@@ -127,6 +127,8 @@ def policy_at(pre, label: str, path: str, args, device):
     contract = state["contract"]
     if contract["stage"] != "rl" or contract["arm"] != "latent" or contract["parents"]["pretrain"] != pre.digest:
         raise SystemExit(f"{label}: not a latent RL checkpoint of --pretrain")
+    if contract.get("think", {}).get("thought_rows") == "own":
+        actor.predictor.add_thought_rows(contract["think"]["slots"])
     actor.load_state_dict(state["actor"])
     std = P.ThoughtStd(base.cfg.dim, base.cfg.latent_dim, contract["policy"]["initial_std"]).to(device)
     std.load_state_dict(state["thought_std"])

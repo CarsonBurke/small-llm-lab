@@ -332,6 +332,10 @@ def parse_args(argv=None):
     ap.add_argument("--think-positions", type=int,
                     help="positions the thinking slots share in order (default: one each), so a row's tail and answer "
                          "keep the positions of a run with this many slots (the table's window bounds a row's positions)")
+    ap.add_argument("--own-thought-rows", action="store_true",
+                    help="each thinking slot has its own predictor position row past the text's, started as a copy "
+                         "of an evenly spaced text row; --think-positions then only places the later columns, and "
+                         "0 puts them at their zero-slot positions")
     ap.add_argument("--init-from", type=Path, help="start from this latent RL checkpoint's actor, decoder and std "
                                                    "(weights only: a fresh optimizer)")
     ap.add_argument("--plan-start", type=int, default=0, help="the plan batch iteration 0 reads, so a run started "
@@ -522,7 +526,10 @@ def parse_args(argv=None):
     if args.noise_free_thoughts and (not args.think_slots or args.credit_region != "answer" or args.thought_writer is not None
                                      or args.think_window is not None or args.estimator != "score"):
         ap.error("--noise-free-thoughts needs --think-slots, --credit-region answer, the score estimator and no writer or window")
-    if args.think_positions == 0 and args.thought_writer is None:
+    if args.own_thought_rows and (not args.think_slots or args.thought_writer is not None or args.think_window is not None
+                                  or args.think_positions is None):
+        ap.error("--own-thought-rows needs --think-slots and --think-positions, and no writer or window")
+    if args.think_positions == 0 and args.thought_writer is None and not args.own_thought_rows:
         ap.error("--think-positions 0 is --thought-writer's layout")
     if (args.init_from is not None or args.plan_start) and args.arm != "latent":
         ap.error("--init-from and --plan-start continue a latent checkpoint")
@@ -1800,7 +1807,8 @@ def main(argv=None):
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
         env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
-                      think_window=args.think_window, thought_noise=not args.noise_free_thoughts)
+                      think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
+                      own_thought_rows=args.own_thought_rows)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
@@ -1844,6 +1852,8 @@ def main(argv=None):
     if args.init_from is not None:
         parents["init"] = sha256_file(args.init_from)
         load_policy(args.init_from, actor, decoder, std_head, device)
+    if args.own_thought_rows:
+        actor.predictor.add_thought_rows(args.think_slots)
     if args.thought_writer is not None:
         parents["thought_writer"] = sha256_file(args.thought_writer)
         env = GatedEnv(env.corpus, env.max_answer, args.think_slots,

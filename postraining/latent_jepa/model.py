@@ -260,6 +260,16 @@ class Transformer(nn.Module):
             x = block(x, None if caches is None else caches[i], self.causal, mask)
         return self.norm(x)
 
+    def add_thought_rows(self, slots: int) -> None:
+        """One table row per thinking slot past the text's ``max_len``. Each starts as a copy of a text
+        row, spread evenly over the trained curve without its special row 0, so neighbouring thoughts
+        differ as neighbouring text positions do, on the scale the blocks were trained to read."""
+        rows = self.pos.shape[0]
+        if not 1 <= slots < rows:
+            raise ValueError("thought rows are spread over distinct rows of the text table")
+        picks = torch.linspace(1, rows - 1, slots, device=self.pos.device).round().long()
+        self.pos = nn.Parameter(torch.cat([self.pos.data, self.pos.data[picks]]), requires_grad=self.pos.requires_grad)
+
     def read_after(self, cols: slice | None) -> None:
         for block in self.blocks:
             block.reads_after = cols
@@ -312,6 +322,15 @@ def compress_thought_positions(positions: Tensor, cols: slice, position_slots: i
     shift[cols.start:cols.stop] = slot - slot * position_slots // k
     shift[cols.stop:] = k - position_slots
     return positions - shift
+
+
+def own_thought_positions(positions: Tensor, cols: slice, max_len: int) -> Tensor:
+    """(B, T) layout with slot s at its own row, ``max_len`` + s (``Transformer.add_thought_rows``), the
+    same row in every row of the batch. Text keeps the positions it was given."""
+    k = cols.stop - cols.start
+    positions = positions.clone()
+    positions[:, cols] = max_len + torch.arange(k, device=positions.device)
+    return positions
 
 
 def workspace_positions(positions: Tensor, cols: slice, window: int) -> Tensor:
