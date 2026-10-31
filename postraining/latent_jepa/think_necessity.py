@@ -71,6 +71,7 @@ import torch
 from . import policy as P
 from .env import TextEnv, load_pretrained
 from .gate import load_grader
+from .gated_reader import add_gates
 from .rl import BENCH_CHUNK, BENCH_SEED_DOMAIN, DECODE_SEED_DOMAIN, bench_metrics
 from .runs import sha256_file
 
@@ -129,6 +130,8 @@ def policy_at(pre, label: str, path: str, args, device):
         raise SystemExit(f"{label}: not a latent RL checkpoint of --pretrain")
     if contract.get("think", {}).get("thought_rows") == "own":
         actor.predictor.add_thought_rows(contract["think"]["slots"])
+        if contract["think"].get("gated"):
+            add_gates(actor)
     actor.load_state_dict(state["actor"])
     std = P.ThoughtStd(base.cfg.dim, base.cfg.latent_dim, contract["policy"]["initial_std"]).to(device)
     std.load_state_dict(state["thought_std"])

@@ -336,6 +336,9 @@ def parse_args(argv=None):
                     help="each thinking slot has its own predictor position row past the text's, started as a copy "
                          "of an evenly spaced text row; --think-positions then only places the later columns, and "
                          "0 puts them at their zero-slot positions")
+    ap.add_argument("--gated-thoughts", action="store_true",
+                    help="the actor writes its own thoughts and its later queries read them through zero gates "
+                         "(``gated_reader.add_gates``), so with --think-positions 0 step 0 is the K=0 policy")
     ap.add_argument("--thought-row-init", choices=("spread", "near"), default="spread",
                     help="near: each row starts at the shared layout's row for a mean-length prompt, plus .02 noise")
     ap.add_argument("--init-from", type=Path, help="start from this latent RL checkpoint's actor, decoder and std "
@@ -531,6 +534,8 @@ def parse_args(argv=None):
     if args.own_thought_rows and (not args.think_slots or args.thought_writer is not None or args.think_window is not None
                                   or args.think_positions is None):
         ap.error("--own-thought-rows needs --think-slots and --think-positions, and no writer or window")
+    if args.gated_thoughts and (not args.own_thought_rows or args.think_positions != 0):
+        ap.error("--gated-thoughts needs --own-thought-rows and --think-positions 0")
     if args.think_positions == 0 and args.thought_writer is None and not args.own_thought_rows:
         ap.error("--think-positions 0 is --thought-writer's layout")
     if (args.init_from is not None or args.plan_start) and args.arm != "latent":
@@ -1857,6 +1862,9 @@ def main(argv=None):
     if args.own_thought_rows:
         actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
                                          else (env.thought_row_start(), 8))
+    if args.gated_thoughts:
+        add_gates(actor)
+        env.static_kv = False  # dict caches carry the gated attention
     if args.thought_writer is not None:
         parents["thought_writer"] = sha256_file(args.thought_writer)
         env = GatedEnv(env.corpus, env.max_answer, args.think_slots,
@@ -1898,6 +1906,7 @@ def main(argv=None):
                                          if args.surrogate == "clipped" else {})}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
+        contract["think"]["gated"] = args.gated_thoughts
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
         contract["rl"]["matrix_momentum"] = {"schema": MATRIX_MOMENTUM_SCHEMA, "start": args.matrix_momentum_start,

@@ -27,6 +27,7 @@ from .text import episode_rollout, think_columns
 from .think_attribution_probe import paired
 from .think_causal_probe import Intervene
 from .think_interface_probe import donors
+from .gated_reader import add_gates
 from .think_necessity import policy_at
 
 SCHEMA = "latent_think_reader/v2"
@@ -121,6 +122,7 @@ def main(argv=None):
     ap.add_argument("--think-slots", type=int, default=100)
     ap.add_argument("--positions", type=int, default=8)
     ap.add_argument("--own-thought-rows", action="store_true")
+    ap.add_argument("--gated-thoughts", action="store_true")
     ap.add_argument("--thought-row-init", choices=("spread", "near"), default="spread")
     ap.add_argument("--initial-std", type=float, default=0.1)
     ap.add_argument("--chunk", type=int, default=1024)
@@ -142,6 +144,8 @@ def main(argv=None):
         if args.own_thought_rows and actor.predictor.pos.shape[0] == actor.cfg.max_len:
             actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
                                              else (env.thought_row_start(), 8))  # a checkpoint from before the rows
+            if args.gated_thoughts:
+                add_gates(actor)
         rng = np.random.default_rng(0)
         out = {name: [] for name in FORCED}
         ce = {name: [] for name in FORCED}

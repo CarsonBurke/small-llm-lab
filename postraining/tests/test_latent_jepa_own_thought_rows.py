@@ -146,3 +146,35 @@ def test_replay_gap_probe_is_small_on_a_correct_replay_and_large_on_a_wrong_layo
         ro.own_thought_rows = False
         wrong = gaps(ro, mu, sigma, replay64(model64, ro))
     assert wrong["replay32_vs_replay64"]["max"] > read["replay32_vs_replay64"]["max"] * 10
+
+
+def test_self_gated_thoughts_start_as_k0_and_the_gates_read_the_actors_own_thoughts(tmp_path):
+    from postraining.latent_jepa.gated_reader import add_gates
+    model, decoder, std, own, c = build(tmp_path, 0, thought_noise=False)
+    with torch.inference_mode():
+        plain = TextEnv(c, max_answer=6).rollout(model, decoder, PROMPTS)
+    model.predictor.add_thought_rows(K)
+    add_gates(model)
+    model.requires_grad_(False)
+    with torch.inference_mode():
+        closed = own.rollout(model, decoder, PROMPTS)
+    assert closed.answers == plain.answers and torch.allclose(closed.means, plain.means, atol=1e-4)
+    assert closed.prompt_latents[:, -2 - K:-2].abs().sum() > 0
+    ro = own.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2)
+    with torch.no_grad():
+        mu, _ = latent_policy(model, std, ro)
+    assert torch.allclose(mu[:, K:][ro.valid], ro.means[ro.valid], atol=1e-3)
+    assert torch.allclose(mu[:, :K], ro.think_means, atol=1e-3)
+    blocks = model.predictor.blocks
+    for block in blocks:
+        block.gate_b.requires_grad_(True)
+        block.gate_w.requires_grad_(True)
+    mu, _ = latent_policy(model, std, ro)
+    mu[:, K:][ro.valid].sum().backward()
+    assert all(b.gate_b.grad.abs().sum() > 0 and b.gate_w.grad.abs().sum() > 0 for b in blocks)
+    with torch.inference_mode():
+        for block in blocks:
+            block.gate_b.fill_(.5)
+        opened = own.rollout(model, decoder, PROMPTS)
+    assert not torch.allclose(opened.means, plain.means, atol=1e-3)
+    assert torch.equal(opened.prompt_latents[:, -2 - K:-2], closed.prompt_latents[:, -2 - K:-2])
