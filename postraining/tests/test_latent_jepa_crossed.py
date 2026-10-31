@@ -147,12 +147,12 @@ def test_probe_verdict_and_exact_decoder():
 
     g = torch.Generator().manual_seed(3)
     shared = torch.randn(24, 4000, generator=g, dtype=torch.float64)
-    stack = torch.stack([shared + 0.05, 0.6 * shared + 0.05, shared, 0.3 * shared], 1)
+    stack = torch.stack([shared + 0.05, 0.6 * shared + 0.05, shared, 0.3 * shared, 0.2 * shared], 1)
     assert stack.shape[1] == len(NAMES)
     point = contrasts(gram_matrix(stack))
     assert abs(point["crossed"]["noise_ratio"] - 0.36) < 1e-6
     # Identical estimators (the decoder's) are no bias, not 0 / 0.
-    same = contrasts(gram_matrix(torch.stack([shared, shared, shared, shared], 1)))
+    same = contrasts(gram_matrix(torch.stack([shared, shared, shared, shared, shared], 1)))
     assert same["crossed"]["bias_z"] == 0.0 and same["crossed"]["noise_ratio"] == 1.0
 
     def entry(ratio, se, z=0.0):

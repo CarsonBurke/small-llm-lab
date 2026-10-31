@@ -35,11 +35,14 @@ from .maxrl import cross_rows, crossed_maxrl_coefficients
 from .q_credit_probe import gram_matrix, summary, u_statistics
 from .sft_onepass import make_plan
 from .sigma_probe import load
+from .step_walk import StepWalk, walk_report
 
 SCHEMA = "crossed_probe/v1"
 SEED_DOMAIN = 8 << 60
 TOTALS = ("maxrl", "crossed")
-NAMES = TOTALS + tuple(f"{name}:think" for name in TOTALS)
+NAMES = TOTALS + tuple(f"{name}:think" for name in TOTALS) + ("answer",)
+WALKS = ("maxrl", "crossed", "answer")
+KL_BATCHES = 4
 NOISE_MAX, NOISE_BOUND, NOISE_SE, BIAS_SE = 0.65, 0.8, 2.0, 3.0
 REPLAY_TOLERANCE = 1e-3  # the gates': replayed means against the rollout's, max abs coordinate
 
@@ -57,6 +60,8 @@ def parse_args(argv=None):
     ap.add_argument("--prompts", type=int, default=64)
     ap.add_argument("--group", type=int, default=16)
     ap.add_argument("--think-slots", type=int, default=8, help="the parent's (RL checkpoints carry theirs)")
+    ap.add_argument("--think-positions", type=int, help="positions the thoughts share")
+    ap.add_argument("--walk-lr", type=float, help="walk NorMuon at this lr over the first half of the batches, scored on the second")
     ap.add_argument("--initial-std", type=float, default=0.1, help="the parent's")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
@@ -131,12 +136,38 @@ def verdict(results: list[dict]) -> dict:
             "train_crossed_vs_maxrl": bool(quieter) and not noisier and not biased}
 
 
+@torch.no_grad()
+def step_kl(args, env, plan, actor, std_head, decoder, walk: StepWalk, device) -> dict:
+    """Mean per-action KL of the policy at the walk's end from its start, on held rows."""
+    from .rl import latent_policy
+
+    total = {"think": 0.0, "answer": 0.0}
+    kept = [p.detach().clone() for p in walk.start]
+    for b in range(KL_BATCHES):
+        index = args.start + args.batches + b
+        prompts = env.train.select(plan.indices[index * args.prompts:(index + 1) * args.prompts])
+        ro = env.rollout(actor, decoder, prompts, std=std_head, group=args.group,
+                         generator=torch.Generator(device=device).manual_seed(SEED_DOMAIN + (args.seed << 32) + index))
+        valid, k = ro.actions()[3], ro.think
+        mu0, std0 = latent_policy(actor, std_head, ro)
+        for p, s in zip(walk.start, walk.shadow):
+            p.copy_(s)
+        mu1, std1 = latent_policy(actor, std_head, ro)
+        for p, c in zip(walk.start, kept):
+            p.copy_(c)
+        mean, scale = P.kl(mu0, std0, mu1, std1)
+        kl = mean + scale
+        total["think"] += float(kl[:, :k].mean()) / KL_BATCHES
+        total["answer"] += float(kl[:, k:][valid[:, k:]].mean()) / KL_BATCHES
+    return total
+
+
 def probe(args, checkpoint: str, device) -> dict:
     from .rl import ACTOR_MODULES, ENCODER_MODULES, latent_policy, policy_parameters
 
     ns = argparse.Namespace(**{**vars(args), "checkpoint": checkpoint})
     pre, actor, std_head, decoder, slots, digest, iteration = load(ns, device)
-    env = TextEnv(pre.env.corpus, pre.env.max_answer, think=slots, static_kv=True)
+    env = TextEnv(pre.env.corpus, pre.env.max_answer, think=slots, think_positions=args.think_positions, static_kv=True)
     plan = make_plan(env.train, [env.corpus.splits[s] for s in ("dev", "sealed")], subset=None,
                      seed=args.plan_seed, prefix=args.plan_prefix)
     if (args.start + args.batches) * args.prompts > len(plan.indices):
@@ -146,13 +177,36 @@ def probe(args, checkpoint: str, device) -> dict:
     for p in std_params:
         p.requires_grad_(True)
     own = [p for name in ACTOR_MODULES["latent"] for p in getattr(actor, name).parameters()]
-    groups = {"actor": own, "encoder": [p for name in ENCODER_MODULES for p in getattr(actor, name).parameters()],
+    # The actor's parts, each with its own moments; "actor" is their sum.
+    parts = {"predictor_in": list(actor.predictor_in.parameters()), "mu_proj": list(actor.mu_proj.parameters()),
+             **{f"L{i}": list(b.parameters()) for i, b in enumerate(actor.predictor.blocks)}}
+    parts["pos_norm"] = [actor.predictor.pos, *actor.predictor.norm.parameters()]
+    assert sum(map(len, parts.values())) == len(own)
+    groups = {**parts, "encoder": [p for name in ENCODER_MODULES for p in getattr(actor, name).parameters()],
               "decoder": extra["decoder"], "std": std_params}
     trained = [p for ps in groups.values() for p in ps]
     assert len({id(p) for p in trained}) == len(trained) == len(params) + len(std_params)
     sizes = [sum(p.numel() for p in ps) for ps in groups.values()]
     per_block = args.batches // args.blocks
     blocks = torch.zeros(args.blocks, len(NAMES), sum(sizes), device=device)
+    walks, walk_index, walk_slices, walk_modules = {}, [], [], {}
+    if args.walk_lr is not None:
+        from .optim import split_parameters
+        from .rl import WEIGHT_DECAY
+        matrices, splits, _ = split_parameters(actor, actor.interface_layers())
+        place, at = {}, 0
+        for p in trained:
+            place[id(p)] = (len(place), slice(at, at + p.numel()))
+            at += p.numel()
+        matrices = [p for p in matrices if id(p) in {id(q) for q in own}]
+        walk_index = [place[id(p)][0] for p in matrices]
+        walk_slices = [place[id(p)][1] for p in matrices]
+        for name, ps in parts.items():
+            members = [i for i, p in enumerate(matrices) if any(p is q for q in ps)]
+            if members:
+                walk_modules[name] = members
+        walk_modules["actor"] = list(range(len(matrices)))
+        walks = {name: StepWalk(matrices, splits, args.walk_lr, WEIGHT_DECAY) for name in WALKS}
     group, n = args.group, args.prompts * args.group
     replay_gap, rewards, cross_rewards, gaps, level_gaps = 0.0, [], [], [], []
     rollout_seconds, cross_seconds, start = 0.0, 0.0, time.perf_counter()
@@ -204,10 +258,13 @@ def probe(args, checkpoint: str, device) -> dict:
             thought, answer, dec = co[name]
             surrogates.append((name, (thought * think_sum + answer * answer_sum + dec * decoded).sum() / n))
             surrogates.append((f"{name}:think", (thought * think_sum).sum() / n))
+        surrogates.append(("answer", (co["maxrl"][1] * answer_sum + co["maxrl"][2] * decoded).sum() / n))
         for j, (name, objective) in enumerate(surrogates):
             grads = torch.autograd.grad(objective, trained, retain_graph=j < len(surrogates) - 1, allow_unused=True)
             flat = torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for p, g in zip(trained, grads)])
             blocks[b // per_block, NAMES.index(name)] += flat / per_block
+            if name in walks and b < args.batches // 2:
+                walks[name].ascend([(torch.zeros_like(trained[i]) if grads[i] is None else grads[i]) for i in walk_index])
         del mu, std, logp, think_sum, answer_sum, decoded, surrogates
     seconds = time.perf_counter() - start
     if not replay_gap <= REPLAY_TOLERANCE:
@@ -215,13 +272,22 @@ def probe(args, checkpoint: str, device) -> dict:
     bounds = np.cumsum([0] + sizes)
     grams = {name: gram_matrix(blocks[..., lo:hi]).cpu() for name, lo, hi in zip(groups, bounds[:-1], bounds[1:])}
     grams["all"] = sum(grams.values())
+    grams["actor"] = sum(grams[name] for name in parts)
+    walk = {}
+    if walks:
+        held = blocks[args.blocks // 2:]
+        for name, w in walks.items():
+            delta = w.displacement()
+            walk[name] = {"against": {ref: walk_report(delta, walk_modules, held[:, NAMES.index(ref)], walk_slices, args.walk_lr, w.steps)
+                                      for ref in WALKS},
+                          "kl": step_kl(args, env, plan, actor, std_head, decoder, w, device)}
     del blocks
     result = {"checkpoint": checkpoint, "checkpoint_sha256": digest, "iteration": iteration, "think_slots": slots,
               "parameters": dict(zip(groups, sizes)), "seconds": seconds, "replay_max_abs_gap": replay_gap,
               "rollout_seconds": rollout_seconds, "cross_rollout_seconds": cross_seconds,
               "reward": float(np.mean(rewards)), "crossed_reward": float(np.mean(cross_rewards)),
               "q_minus_baseline_sq": float(np.mean(gaps)), "within_group_q_var": float(np.mean(level_gaps)),
-              "summary": {}, "contrast": {}}
+              "walk": walk, "summary": {}, "contrast": {}}
     for name, gram in grams.items():
         result["summary"][name] = summary(*u_statistics(gram), NAMES)
         for entry in result["summary"][name].values():
