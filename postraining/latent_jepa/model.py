@@ -262,12 +262,12 @@ class Transformer(nn.Module):
 
     def add_thought_rows(self, slots: int) -> None:
         """One table row per thinking slot past the text's ``max_len``. Each starts as a copy of a text
-        row, spread evenly over the trained curve without its special row 0, so neighbouring thoughts
-        differ as neighbouring text positions do, on the scale the blocks were trained to read."""
+        row, spread evenly over the trained curve without its end rows (row 0 and the row the layout clamps
+        to are outliers), so neighbouring thoughts differ about as neighbouring text positions do."""
         rows = self.pos.shape[0]
-        if not 1 <= slots < rows:
+        if not 1 <= slots <= rows - 2:
             raise ValueError("thought rows are spread over distinct rows of the text table")
-        picks = torch.linspace(1, rows - 1, slots, device=self.pos.device).round().long()
+        picks = torch.linspace(1, rows - 2, slots, device=self.pos.device).round().long()
         self.pos = nn.Parameter(torch.cat([self.pos.data, self.pos.data[picks]]), requires_grad=self.pos.requires_grad)
 
     def read_after(self, cols: slice | None) -> None:

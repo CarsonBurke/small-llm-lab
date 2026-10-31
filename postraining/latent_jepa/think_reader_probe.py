@@ -138,6 +138,8 @@ def main(argv=None):
         episodes = panels[split]
         foreign = donors(np.array(episodes.modules))
         actor, std, decoder, _, _, iteration, digest = policy_at(pre, label, path, args, device)
+        if args.own_thought_rows and actor.predictor.pos.shape[0] == actor.cfg.max_len:
+            actor.predictor.add_thought_rows(args.think_slots)  # a checkpoint from before the rows: step 0
         rng = np.random.default_rng(0)
         out = {name: [] for name in FORCED}
         ce = {name: [] for name in FORCED}

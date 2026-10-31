@@ -32,10 +32,10 @@ def test_rows_copy_spaced_text_rows_and_leave_the_text_table():
     assert t.pos.shape == (228, 4) and t.pos.requires_grad
     assert torch.equal(t.pos.data[:128], text)
     rows = t.pos.data[128:]
-    assert torch.equal(rows[0], text[1]) and torch.equal(rows[-1], text[127])
+    assert torch.equal(rows[0], text[1]) and torch.equal(rows[-1], text[126])
     assert torch.unique(rows, dim=0).shape[0] == 100
     with pytest.raises(ValueError):
-        Transformer(4, 2, 1, 8).add_thought_rows(8)
+        Transformer(4, 2, 1, 8).add_thought_rows(7)
 
 
 def test_layout_gives_each_thought_its_row_and_the_tail_the_shared_layouts_positions(tmp_path):
