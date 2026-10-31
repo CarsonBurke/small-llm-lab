@@ -56,3 +56,21 @@ def test_every_free_cell_runs_under_free_thoughts(tmp_path):
     with torch.inference_mode():
         fed = env.rollout(model, decoder, PROMPTS, noise_map=prototype_fed(decoder))
     assert torch.equal(fed.prompt_latents, ro.prompt_latents)
+
+
+def test_stream_stats_and_perturbation_on_a_real_rollout(tmp_path):
+    from postraining.latent_jepa.env import TextEnv
+    from postraining.latent_jepa.think_reader_probe import perturbed_thoughts, stream_stats
+    from postraining.tests.test_latent_jepa_rl import PROMPTS, fixed_std, gen, latent_model
+    from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
+
+    model, decoder = latent_model()
+    model.eval()
+    env = TextEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=10, think_positions=2)
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS)
+        stats = stream_stats(model, ro)
+        off = env.rollout(model, decoder, PROMPTS, noise_map=perturbed_thoughts(0.1), std=fixed_std(model), generator=gen(0))
+    assert len(stats["step_distance_by_fifth"]) == 5 and len(stats["layers"]) == len(model.predictor.blocks)
+    assert 1 <= stats["distinct_of_slots"] <= 10
+    assert not torch.equal(off.prompt_latents, ro.prompt_latents)
