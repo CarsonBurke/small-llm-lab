@@ -281,7 +281,8 @@ def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) ->
 def direct_q(mu: torch.Tensor, sigma: torch.Tensor, ro, decoder, lattice) -> torch.Tensor:
     """(B,) q differentiable in the answer's (mu, sigma) at the rollout's own noise, every input to the replay held."""
     z = mu[:, ro.think:] + sigma[:, ro.think:] * ro.noise
-    gap = float(((z.detach() - ro.latents) * ro.valid[..., None]).abs().max())
-    if gap > 1e-3:
-        raise ValueError(f"the replayed answer latents differ from the rollout's by {gap}")
+    if torch.is_grad_enabled():  # the update's; a no_grad reading after the step sits at moved weights
+        gap = float(((z.detach() - ro.latents) * ro.valid[..., None]).abs().max())
+        if gap > 1e-3:
+            raise ValueError(f"the replayed answer latents differ from the rollout's by {gap}")
     return expected_exact_match(decoder(z).float().log_softmax(-1), ro.valid, lattice)

@@ -43,6 +43,8 @@ def test_a_replay_that_is_not_the_rollout_fails_closed(tmp_path):
         assert "differ" in str(e)
     else:
         raise AssertionError("expected a failure")
+    with torch.no_grad():  # the reading after an update, at moved weights
+        direct_q(mu.detach() + 1, sigma.detach(), ro, decoder, lattice)
 
 
 def test_direct_actor_trains_the_mean_and_the_prototypes_take_only_the_decoded_term(tmp_path):
