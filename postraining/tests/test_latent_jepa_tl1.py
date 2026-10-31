@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from postraining.latent_jepa.tl1_probe import replay_map
+from postraining.latent_jepa.tl1_probe import permuted, replay_map
 
 
 def test_blend_zero_is_the_row_and_blend_one_is_fresh():
@@ -27,3 +27,9 @@ def test_prefix_keeps_only_the_first_slots_and_answers_their_own_noise():
     noise = replay_map(y, prefix=1)
     assert noise("thought", mu, scale, eps).item() == 1 and noise("thought", mu, scale, eps).item() == 5
     assert noise("answer", mu, scale, eps).item() == 5
+
+
+def test_permuted_shuffles_within_each_prompt():
+    w = torch.arange(40.0).view(2, 20)
+    out = permuted(w, torch.Generator().manual_seed(0))
+    assert (out.sort(1).values == w).all() and (out != w).any()

@@ -1,7 +1,9 @@
 """TL1: does TL0's winner-replay value live on a region or on exact noise (CUDA; queue through mlq)?
 
 Frozen a100, per-prompt oracles. Each row keeps its original weight and replays a blend of its thought noise with fresh
-noise, or its noise in the first slots only, under fresh answer noise. A law can reach a region; it can't reach points
+noise (e the fresh amplitude, correlation with the row sqrt(1 - e^2)), or its noise in the first slots only, under
+fresh answer noise. Every read has a null: the same rows and replay under the weights permuted within the prompt, so
+equal concentration and no selection. A law can reach a region; it can't reach points
 in 6400 dimensions out of 128 samples. Reading rule: NOTES.md 2026-10-30."""
 
 from __future__ import annotations
@@ -25,9 +27,14 @@ from .tl0_probe import GROUP, POSITIONS, ROWS, THINK, thought_map, weighted_valu
 
 SCHEMA = "latent_tl1/v1"
 SEED_DOMAIN = 0x711 << 40
-BLENDS = (0.1, 0.3, 0.6)
+BLENDS = (0.3, 0.6, 0.8, 0.95)
 PREFIXES = (8, 20)
 LAMBDAS = (2.0, 4.0, 8.0)
+
+
+def permuted(w: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    """(P, G) weights shuffled within each prompt: the same concentration, no relation to the rows."""
+    return w.gather(1, torch.rand(w.shape, generator=generator, device=w.device).argsort(1))
 
 
 def replay_map(y: torch.Tensor, blend: float = 0.0, prefix: int | None = None):
@@ -73,7 +80,9 @@ def main(argv=None):
     first = args.start * 64
     replays = ["R"] + [f"blend_{e}" for e in BLENDS] + [f"prefix_{n}" for n in PREFIXES]
     gaussians = [f"G_{x}" for x in LAMBDAS]
+    gaussians += [f"{name}_null" for name in gaussians]
     weighted = {c: [] for c in replays}
+    nulls = {c: [] for c in replays}
     means = {c: [] for c in ["A0", *replays, *gaussians]}
     Fs = {c: [] for c in means}
 
@@ -93,28 +102,40 @@ def main(argv=None):
             ro, q = run(prompts, "A0", seed)
             y = ro.think_noise
             w = tilt_weights(q)
+            shuffled = permuted(w, torch.Generator(device=device).manual_seed(seed + 30))
             cells = {"R": replay_map(y), **{f"blend_{e}": replay_map(y, blend=e) for e in BLENDS},
                      **{f"prefix_{n}": replay_map(y, prefix=n) for n in PREFIXES}}
             for i, (name, noise_map) in enumerate(cells.items()):
                 _, replayed = run(prompts, name, seed + 1 + i, noise_map=noise_map)
                 weighted[name].append(weighted_value(replayed, w).cpu())
-            delta = weighted_laws(y.view(args.prompts, ROWS, THINK, -1), w)[0]
+                nulls[name].append(weighted_value(replayed, shuffled).cpu())
+            flat = y.view(args.prompts, ROWS, THINK, -1)
+            delta, delta_null = weighted_laws(flat, w)[0], weighted_laws(flat, shuffled)[0]
             for i, lam in enumerate(LAMBDAS):
                 run(prompts, f"G_{lam}", seed + 10 + i, noise_map=thought_map(delta=delta, group=ROWS, lam=lam))
+                run(prompts, f"G_{lam}_null", seed + 20 + i, noise_map=thought_map(delta=delta_null, group=ROWS, lam=lam))
     rng = np.random.default_rng(0)
     base = torch.cat(means["A0"]).numpy()
     baseF = torch.cat(Fs["A0"]).numpy()
     summary = {"schema": SCHEMA, "sha256": digest, "iteration": iteration, "prompts": len(base), "p": float(base.mean()),
-               "plan_start": args.start, "J_minus_p": {}, "mean_minus_p": {}, "gaussian": {}}
+               "plan_start": args.start, "J_minus_null": {}, "null_minus_p": {}, "J_minus_p": {}, "mean_minus_p": {}, "gaussian": {}, "gaussian_minus_null": {}}
     arrays = {"A0": base}
     for name in replays:
         j = torch.cat(weighted[name]).numpy()
         arrays[f"J_{name}"] = j
+        null = torch.cat(nulls[name]).numpy()
+        arrays[f"null_{name}"] = null
+        summary["J_minus_null"][name] = paired(j, null, rng)
+        summary["null_minus_p"][name] = paired(null, base, rng)
         summary["J_minus_p"][name] = paired(j, base, rng)
         summary["mean_minus_p"][name] = paired(torch.cat(means[name]).numpy(), base, rng)
     for name in gaussians:
         x, f = torch.cat(means[name]).numpy(), torch.cat(Fs[name]).numpy()
         summary["gaussian"][name] = {"q": paired(x, base, rng), "F": paired(f, baseF, rng)}
+    for lam in LAMBDAS:
+        x, f = torch.cat(means[f"G_{lam}"]).numpy(), torch.cat(Fs[f"G_{lam}"]).numpy()
+        xn, fn = torch.cat(means[f"G_{lam}_null"]).numpy(), torch.cat(Fs[f"G_{lam}_null"]).numpy()
+        summary["gaussian_minus_null"][f"G_{lam}"] = {"q": paired(x, xn, rng), "F": paired(f, fn, rng)}
     summary["seconds"] = time.perf_counter() - started
     summary["peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2**30
     np.savez_compressed(args.out / "per_prompt.npz", **arrays)
