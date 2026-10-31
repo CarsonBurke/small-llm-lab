@@ -4,6 +4,7 @@ closed-loop thoughts per prompt:
 - teacher-forced competence: the gold answer after the row's thoughts, CE and exact match, with the thoughts
   visible, hidden from the queries after them (all, one layer, head L0_h2), or another row's;
 - self-fed inference: the free run, as the benches read it, thoughts visible or hidden;
+- self-fed inference at K=0, the same weights with no thoughts at all;
 - encoder-fed inference: the free run with decoded tokens re-encoded, so the gap to self-fed is the reader's
   dependence on fed-back z rather than the encoder's latents.
 
@@ -21,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from .env import TextEnv, load_pretrained
-from .text import think_columns
+from .text import episode_rollout, think_columns
 from .think_attribution_probe import paired
 from .think_causal_probe import Intervene
 from .think_necessity import policy_at
@@ -96,7 +97,7 @@ def main(argv=None):
         rng = np.random.default_rng(0)
         out = {name: [] for name in FORCED}
         ce = {name: [] for name in FORCED}
-        free = {"self_fed": [], "self_fed_hide_all": [], "encoder_fed": []}
+        free = {"self_fed": [], "self_fed_hide_all": [], "encoder_fed": [], "k0": []}
         with torch.inference_mode():
             for start in range(0, len(episodes), args.chunk):
                 part = episodes.select(np.arange(start, min(start + args.chunk, len(episodes))))
@@ -109,6 +110,7 @@ def main(argv=None):
                 finally:
                     hooks.close()
                 free["encoder_fed"].append(env.rollout(actor, decoder, part, bottleneck=True).rewards.float().cpu())
+                free["k0"].append(episode_rollout(actor, decoder, part, slots=corpus.slots, max_answer=max_answer).rewards.float().cpu())
                 gold = env.gold_after_thoughts(part, 1, device)
                 for name, cell in FORCED.items():
                     c, x = forced_answers(actor, decoder, ro, gold, cell)
