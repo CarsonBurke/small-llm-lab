@@ -17,7 +17,7 @@ import torch
 from . import policy as P
 from .env import load_pretrained
 from .gated_reader import GatedEnv, add_gates, frozen_writer
-from .marginal import load_grader
+from .gate import load_grader
 from .think_attribution_probe import paired
 from .think_interface_probe import donors
 

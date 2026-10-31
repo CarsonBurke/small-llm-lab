@@ -76,3 +76,17 @@ def test_writer_flags_need_their_contract():
                 "--thought-writer w --think-slots 100 --think-positions 0", "--think-slots 100 --think-positions 0"):
         with pytest.raises(SystemExit):
             parse_args(base + bad.split())
+
+
+def test_foreign_scan_reads_a_donors_thoughts_and_gates_set(tmp_path):
+    from postraining.latent_jepa.think_gate_scan import ForeignEnv, set_gates
+
+    model, decoder, _, _, env = build(tmp_path)
+    add_gates(model)
+    foreign = ForeignEnv(env.corpus, 6, K, env.writer)
+    with torch.inference_mode():
+        set_gates(model, 0.5, (0,))
+        assert float(model.predictor.blocks[0].gate_b[0]) == 0.5 and float(model.predictor.blocks[-1].gate_b[0]) == 0.0
+        a = env.rollout(model, decoder, PROMPTS)
+        b = foreign.rollout(model, decoder, PROMPTS)
+    assert a.prompt_latents.shape == b.prompt_latents.shape

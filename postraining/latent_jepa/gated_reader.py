@@ -54,15 +54,17 @@ class GatedEnv(TextEnv):
     def static_kv(self, value: bool) -> None:
         pass
 
-    def rollout(self, model, decoder, prompts: Episodes, *, std=None, generator: torch.Generator | None = None,
-                group: int = 1, **kwargs):
+    def rollout_thoughts(self, prompts: Episodes, *, std=None, generator: torch.Generator | None = None, group: int = 1):
         actor, dec, writer_std = self.writer
         with torch.no_grad():
             written = episode_rollout(actor, dec, prompts, slots=self.slots, max_answer=1, think=True,
                                       think_positions=WRITER_POSITIONS, std=None if std is None else writer_std,
                                       generator=generator, group=group, static_kv=True)
-        cols = think_columns(written.prompt_latents.shape[1], self.think)
-        forced = written.prompt_latents[:, cols]
+        return written.prompt_latents[:, think_columns(written.prompt_latents.shape[1], self.think)]
+
+    def rollout(self, model, decoder, prompts: Episodes, *, std=None, generator: torch.Generator | None = None,
+                group: int = 1, **kwargs):
+        forced = self.rollout_thoughts(prompts, std=std, generator=generator, group=group)
         every = torch.ones(self.think, dtype=torch.bool, device=forced.device)
         return super().rollout(model, decoder, prompts, std=std, generator=generator, group=group,
                                think_forced=forced, think_override=every, **kwargs)
