@@ -38,6 +38,19 @@ def test_rows_copy_spaced_text_rows_and_leave_the_text_table():
         Transformer(4, 2, 1, 8).add_thought_rows(7)
 
 
+def test_near_rows_start_at_the_shared_layouts_rows_and_differ():
+    from postraining.latent_jepa.model import Transformer
+    t = Transformer(4, 2, 1, 128)
+    text = t.pos.data.clone()
+    t.add_thought_rows(100, (20, 8))
+    rows = t.pos.data[128:]
+    picks = 20 + torch.arange(100) * 8 // 100
+    assert (rows - text[picks]).abs().max() < .1 and torch.unique(rows, dim=0).shape[0] == 100
+    assert torch.equal(t.pos.data[:128], text)
+    with pytest.raises(ValueError):
+        Transformer(4, 2, 1, 128).add_thought_rows(100, (125, 8))
+
+
 def test_layout_gives_each_thought_its_row_and_the_tail_the_shared_layouts_positions(tmp_path):
     model, decoder, std, own, c = build(tmp_path, 2)
     model.predictor.add_thought_rows(K)

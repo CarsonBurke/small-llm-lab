@@ -337,6 +337,10 @@ class TextEnv:
         keep = episodes.gradable & fits & (episodes.answer_ids.lengths + 1 <= self.max_answer)
         return episodes.select(np.flatnonzero(keep))
 
+    def thought_row_start(self) -> int:
+        """The first thought's column position at the train pool's mean prompt length."""
+        return round(float(self.train.question_ids.lengths.mean())) + 2  # after <eot> and <think>
+
     def contract(self) -> dict:
         return {"data": self.corpus.contract(), **({"think": {"slots": self.think} | ({} if self.thought_noise else {"noise": "off"}) | ({"positions": self.think_positions}
                                                   if self.think_positions != self.think else {}) | ({"window": self.think_window} if self.think_window else {}) | ({"thought_rows": "own"} if self.own_thought_rows else {})}

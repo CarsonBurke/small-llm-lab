@@ -260,15 +260,28 @@ class Transformer(nn.Module):
             x = block(x, None if caches is None else caches[i], self.causal, mask)
         return self.norm(x)
 
-    def add_thought_rows(self, slots: int) -> None:
+    def add_thought_rows(self, slots: int, near: tuple[int, int] | None = None) -> None:
         """One table row per thinking slot past the text's ``max_len``. Each starts as a copy of a text
         row, spread evenly over the trained curve without its end rows (row 0 and the row the layout clamps
-        to are outliers), so neighbouring thoughts differ about as neighbouring text positions do."""
+        to are outliers), so neighbouring thoughts differ about as neighbouring text positions do.
+
+        ``near`` (start, shared): each instead starts at the row it would share among ``shared`` rows from
+        ``start``, the shared layout at a typical prompt, with the fresh rows' own noise to tell them apart."""
         rows = self.pos.shape[0]
         if not 1 <= slots <= rows - 2:
             raise ValueError("thought rows are spread over distinct rows of the text table")
-        picks = torch.linspace(1, rows - 2, slots, device=self.pos.device).round().long()
-        self.pos = nn.Parameter(torch.cat([self.pos.data, self.pos.data[picks]]), requires_grad=self.pos.requires_grad)
+        if near is None:
+            picks = torch.linspace(1, rows - 2, slots, device=self.pos.device).round().long()
+            added = self.pos.data[picks]
+        else:
+            start, shared = near
+            if not (shared >= 1 and 0 <= start and start + shared <= rows):
+                raise ValueError("the shared rows lie in the text table")
+            picks = start + torch.arange(slots, device=self.pos.device) * shared // slots
+            generator = torch.Generator(device=self.pos.device).manual_seed(0)
+            added = self.pos.data[picks] + .02 * torch.randn(slots, self.pos.shape[1], device=self.pos.device,
+                                                             dtype=self.pos.dtype, generator=generator)
+        self.pos = nn.Parameter(torch.cat([self.pos.data, added]), requires_grad=self.pos.requires_grad)
 
     def read_after(self, cols: slice | None) -> None:
         for block in self.blocks:

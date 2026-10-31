@@ -121,6 +121,7 @@ def main(argv=None):
     ap.add_argument("--think-slots", type=int, default=100)
     ap.add_argument("--positions", type=int, default=8)
     ap.add_argument("--own-thought-rows", action="store_true")
+    ap.add_argument("--thought-row-init", choices=("spread", "near"), default="spread")
     ap.add_argument("--initial-std", type=float, default=0.1)
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--split", action="append", default=None, choices=("dev", "sealed"))
@@ -139,7 +140,8 @@ def main(argv=None):
         foreign = donors(np.array(episodes.modules))
         actor, std, decoder, _, _, iteration, digest = policy_at(pre, label, path, args, device)
         if args.own_thought_rows and actor.predictor.pos.shape[0] == actor.cfg.max_len:
-            actor.predictor.add_thought_rows(args.think_slots)  # a checkpoint from before the rows: step 0
+            actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
+                                             else (env.thought_row_start(), 8))  # a checkpoint from before the rows
         rng = np.random.default_rng(0)
         out = {name: [] for name in FORCED}
         ce = {name: [] for name in FORCED}

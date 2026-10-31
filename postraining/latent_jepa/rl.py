@@ -336,6 +336,8 @@ def parse_args(argv=None):
                     help="each thinking slot has its own predictor position row past the text's, started as a copy "
                          "of an evenly spaced text row; --think-positions then only places the later columns, and "
                          "0 puts them at their zero-slot positions")
+    ap.add_argument("--thought-row-init", choices=("spread", "near"), default="spread",
+                    help="near: each row starts at the shared layout's row for a mean-length prompt, plus .02 noise")
     ap.add_argument("--init-from", type=Path, help="start from this latent RL checkpoint's actor, decoder and std "
                                                    "(weights only: a fresh optimizer)")
     ap.add_argument("--plan-start", type=int, default=0, help="the plan batch iteration 0 reads, so a run started "
@@ -1853,7 +1855,8 @@ def main(argv=None):
         parents["init"] = sha256_file(args.init_from)
         load_policy(args.init_from, actor, decoder, std_head, device)
     if args.own_thought_rows:
-        actor.predictor.add_thought_rows(args.think_slots)
+        actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
+                                         else (env.thought_row_start(), 8))
     if args.thought_writer is not None:
         parents["thought_writer"] = sha256_file(args.thought_writer)
         env = GatedEnv(env.corpus, env.max_answer, args.think_slots,
@@ -1893,6 +1896,8 @@ def main(argv=None):
                     "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
                     "train_decoder", "pairing", "thought_baseline", "plan_start")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
+    if args.own_thought_rows:
+        contract["think"]["thought_row_init"] = args.thought_row_init
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
         contract["rl"]["matrix_momentum"] = {"schema": MATRIX_MOMENTUM_SCHEMA, "start": args.matrix_momentum_start,
