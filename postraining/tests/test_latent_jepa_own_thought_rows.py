@@ -192,3 +192,17 @@ def test_opened_gates_read_only_the_thoughts_a_mask_leaves_visible(tmp_path):
         hidden = episode_rollout(model, decoder, PROMPTS, slots=K, max_answer=6, think=True, think_positions=0,
                                  own_thought_rows=True, hide_thoughts=torch.ones(K, dtype=torch.bool))
     assert torch.allclose(hidden.means, plain.means, atol=1e-4) and not hidden.means.isnan().any()
+
+
+def test_gates_take_their_own_adam_rate(tmp_path):
+    from postraining.latent_jepa.gated_reader import add_gates
+    from postraining.latent_jepa.rl import actor_optimizers
+    model, *_ = build(tmp_path, 0)
+    model.predictor.add_thought_rows(K)
+    add_gates(model)
+    gates = tuple(p for block in model.predictor.blocks for p in (block.gate_w, block.gate_b))
+    adam, matrix = actor_optimizers(model, list(model.predictor.parameters()), [], optimizer="normuon", actor_lr=1e-5,
+                                    std_lr=1e-3, matrix_lr=1e-4, fused=False, gate_params=gates, gate_lr=1e-4)
+    assert [g["lr"] for g in adam.param_groups] == [1e-5, 1e-4]
+    assert {id(p) for p in adam.param_groups[1]["params"]} == {id(p) for p in gates}
+    assert id(model.predictor.pos) in {id(p) for p in adam.param_groups[0]["params"]}

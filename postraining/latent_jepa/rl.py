@@ -339,6 +339,8 @@ def parse_args(argv=None):
     ap.add_argument("--gated-thoughts", action="store_true",
                     help="the actor writes its own thoughts and its later queries read them through zero gates "
                          "(``gated_reader.add_gates``), so with --think-positions 0 step 0 is the K=0 policy")
+    ap.add_argument("--gate-lr", type=float, default=1e-4,
+                    help="--gated-thoughts: the gates' AdamW rate, the rate of the matrices they scale")
     ap.add_argument("--thought-row-init", choices=("spread", "near"), default="spread",
                     help="near: each row starts at the shared layout's row for a mean-length prompt, plus .02 noise")
     ap.add_argument("--init-from", type=Path, help="start from this latent RL checkpoint's actor, decoder and std "
@@ -1326,7 +1328,8 @@ def policy_parameters(arm: str, actor, decoder, train_encoder: bool = False,
 
 
 def actor_optimizers(actor, params: list, std_params: list, *, optimizer: str, actor_lr: float,
-                     std_lr: float, matrix_lr: float | None = None, fused: bool = True):
+                     std_lr: float, matrix_lr: float | None = None, fused: bool = True,
+                     gate_params: tuple = (), gate_lr: float | None = None):
     """Route only RL-owned parameters using pretraining's matrix geometry.
 
     The Adam optimizer keeps actor and std groups at their independent rates;
@@ -1348,9 +1351,12 @@ def actor_optimizers(actor, params: list, std_params: list, *, optimizer: str, a
                                  weight_decay=WEIGHT_DECAY, splits=splits)
     elif optimizer != "adamw":
         raise ValueError(f"unknown actor optimizer: {optimizer}")
-    groups = [{"params": adam_params, "lr": actor_lr}]
+    gates = {id(p) for p in gate_params}
+    groups = [{"params": [p for p in adam_params if id(p) not in gates], "lr": actor_lr}]
     if std_params:
         groups.append({"params": std_params, "lr": std_lr})
+    if gate_params:
+        groups.append({"params": list(gate_params), "lr": gate_lr})
     return torch.optim.AdamW(groups, weight_decay=WEIGHT_DECAY, fused=fused), matrix_opt
 
 
@@ -1907,6 +1913,8 @@ def main(argv=None):
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts
+        if args.gated_thoughts:
+            contract["think"]["gate_lr"] = args.gate_lr
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
         contract["rl"]["matrix_momentum"] = {"schema": MATRIX_MOMENTUM_SCHEMA, "start": args.matrix_momentum_start,
@@ -1944,9 +1952,11 @@ def main(argv=None):
     initial_norms = {name: sum(p.float().square().sum() for p in group) for name, group in initial_params.items()}
     std_params = list(std_head.parameters()) if std_head is not None else []
     trainable = params + std_params
+    gate_blocks = [(block.gate_w, block.gate_b) for block in actor.predictor.blocks] if args.gated_thoughts else []
+    gate_params = [p for pair in gate_blocks for p in pair]
     actor_opt, matrix_opt = actor_optimizers(
         actor, params, std_params, optimizer=args.optimizer, actor_lr=args.actor_lr,
-        std_lr=args.std_lr, matrix_lr=args.matrix_lr)
+        std_lr=args.std_lr, matrix_lr=args.matrix_lr, gate_params=tuple(gate_params), gate_lr=args.gate_lr)
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.critic_lr, weight_decay=0.0, fused=True) if critic else None
     value_opt = value_matrix_opt = None
     if args.baseline == "value":
@@ -2550,7 +2560,11 @@ def main(argv=None):
                 moved = sum((p - p0).float().square().sum() for p, p0 in zip(group, initial_params[name]))
                 tags[f"update/{name}_displacement"] = (moved / initial_norms[name]).sqrt()
         snr = adam_snrs(actor_opt, {"optim/adam_snr": params} | (
-            {"optim/std_adam_snr": std_params} if args.arm == "latent" else {}))
+            {"optim/std_adam_snr": std_params} if args.arm == "latent" else {}) | {
+            f"gate/adam_snr_L{i}": list(pair) for i, pair in enumerate(gate_blocks)})
+        for i, (w, b) in enumerate(gate_blocks):
+            tags[f"gate/b_mean_abs_L{i}"], tags[f"gate/w_mean_abs_L{i}"] = b.abs().mean().detach(), w.abs().mean().detach()
+            tags[f"gate/adam_snr_L{i}"] = snr[f"gate/adam_snr_L{i}"]
         tags.update({f"kl/post_update_{action}_pre_step": kl, "behavior/decoded_flip_fraction": after["flip_rate"],
                      "loss/policy_after": after["objective"].detach(), "optim/lr": lr, "trust/epochs": epochs,
                      "trust/retries": retries, "trust/undone": undone, "optim/adam_snr": snr["optim/adam_snr"]})
