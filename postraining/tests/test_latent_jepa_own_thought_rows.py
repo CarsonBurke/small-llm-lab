@@ -206,3 +206,30 @@ def test_gates_take_their_own_adam_rate(tmp_path):
     assert [g["lr"] for g in adam.param_groups] == [1e-5, 1e-4]
     assert {id(p) for p in adam.param_groups[1]["params"]} == {id(p) for p in gates}
     assert id(model.predictor.pos) in {id(p) for p in adam.param_groups[0]["params"]}
+
+
+@pytest.mark.parametrize("name", ["iso", "sparse", "rand", "proto", "proto_sparse"])
+def test_thought_credit_families_noise_only_their_part_and_replay(tmp_path, name):
+    from postraining.latent_jepa.thought_credit_probe import family_law, family_noise, thought_log_prob
+    c = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    model, decoder = latent_model()
+    model.eval().requires_grad_(False)
+    std = fixed_std(model)
+    slots = 6
+    env = TextEnv(c, max_answer=6, think=slots, think_positions=2)
+    basis, active = family_law(name, slots, model.cfg.latent_dim, decoder.prototypes.detach().float())
+    if basis is not None:
+        assert torch.allclose(basis.T @ basis, torch.eye(basis.shape[1]), atol=1e-4)
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2, answer_noise=False,
+                         noise_map=family_noise(basis, active))
+        mu, sigma = latent_policy(model, std, ro)
+    delta = ro.actions()[0][:, :slots] - mu[:, :slots]
+    assert (~active).sum() == 0 or delta[:, ~active].abs().max() < 1e-3
+    assert delta[:, active].abs().max() > 1e-2
+    if basis is not None:
+        assert ((delta - (delta @ basis) @ basis.T).abs().max()) < 1e-3
+    assert torch.allclose(mu[:, slots:][ro.valid], ro.latents[ro.valid], atol=1e-3)
+    live = mu[:, :slots].clone().requires_grad_(True)
+    thought_log_prob(ro.actions()[0][:, :slots], live, sigma[:, :slots], basis, active).sum().backward()
+    assert live.grad[:, active].abs().sum() > 0 and live.grad[:, ~active].abs().sum() == 0
