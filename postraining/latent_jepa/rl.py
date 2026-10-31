@@ -2296,6 +2296,7 @@ def main(argv=None):
             # The replay of the policy that drew the batch: zero up to kernel nondeterminism.
             tags["debug/rollout_replay_mean_gap"] = masked_mean(
                 (old[0] - ro.actions()[1]).norm(dim=-1) / old[1].square().sum(-1).sqrt(), action_valid)
+            tags["debug/rollout_replay_max_gap"] = ((old[0] - ro.actions()[1]).abs() / old[1])[action_valid].max()
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,

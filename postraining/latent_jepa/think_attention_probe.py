@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .env import TextEnv
 from .env import TextEnv, load_pretrained
 from .text import think_columns
 from .think_necessity import policy_at

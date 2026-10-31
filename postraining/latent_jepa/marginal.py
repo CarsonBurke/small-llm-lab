@@ -282,7 +282,8 @@ def direct_q(mu: torch.Tensor, sigma: torch.Tensor, ro, decoder, lattice) -> tor
     """(B,) q differentiable in the answer's (mu, sigma) at the rollout's own noise, every input to the replay held."""
     z = mu[:, ro.think:] + sigma[:, ro.think:] * ro.noise
     if torch.is_grad_enabled():  # the update's; a no_grad reading after the step sits at moved weights
-        gap = float(((z.detach() - ro.latents) * ro.valid[..., None]).abs().max())
-        if gap > 1e-3:
-            raise ValueError(f"the replayed answer latents differ from the rollout's by {gap}")
+        # In noise scales: 15785 reached .017 with its mean replay gap at 5e-5; a wrong replay is of order 1.
+        gap = float(((z.detach() - ro.latents) / sigma[:, ro.think:] * ro.valid[..., None]).abs().max())
+        if gap > .1:
+            raise ValueError(f"the replayed answer latents differ from the rollout's by {gap} noise scales")
     return expected_exact_match(decoder(z).float().log_softmax(-1), ro.valid, lattice)
