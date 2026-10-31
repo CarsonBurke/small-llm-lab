@@ -38,7 +38,7 @@ HIDDEN = 512
 EPOCHS = 30
 SURFACE_HASH = 256
 CANDIDATE_COUNTS = (1, 3, 7, 15)  # samples beside the mean candidate
-COST_PROMPTS = 256
+COST_PROMPTS = 64  # a training batch, so the 16-sample cell is the rollout a training step pays
 COST_REPEATS = 3
 
 
@@ -223,7 +223,8 @@ def main(argv=None):
                   {k: round(v["accuracy"], 4) for k, v in report["selectors"].items()}, flush=True)
             (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
 
-        cost_prompts = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, corpus.slots + args.positions).panel(256, 0).select(np.arange(COST_PROMPTS))
+        cost_prompts = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, corpus.slots + args.positions).panel(256, 0)
+        cost_prompts = cost_prompts.select(np.linspace(0, len(cost_prompts) - 1, COST_PROMPTS).astype(int))
         summary["cost"] = {"think0": rollout_costs(env, actor, std_head, decoder, decode_sample, cost_prompts, device)}
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
         print("cost", json.dumps(summary["cost"]), flush=True)
