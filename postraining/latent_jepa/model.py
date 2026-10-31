@@ -194,12 +194,15 @@ class Block(nn.Module):
         first = max(cols.stop - past, 0)  # the first query after the thoughts
         if first >= t:
             return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        b = q.shape[0]
-        base = mask.expand(b, 1, t, k.shape[2]).clone()
+        full = mask.expand(q.shape[0], q.shape[1], t, k.shape[2])
+        base = full.clone()
         base[:, :, first:, cols.start:cols.stop] = False
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=base)
         after = q[:, :, first:]
-        thoughts = F.scaled_dot_product_attention(after, k[:, :, cols.start:cols.stop], v[:, :, cols.start:cols.stop])
+        reads = full[:, :, first:, cols.start:cols.stop]  # a diagnostic's hidden thoughts, and padded queries: none
+        seen = reads.any(-1, keepdim=True)
+        thoughts = seen * F.scaled_dot_product_attention(after, k[:, :, cols.start:cols.stop], v[:, :, cols.start:cols.stop],
+                                                         attn_mask=reads | ~seen)
         g = (after * self.gate_w[None, :, None]).sum(-1, keepdim=True) + self.gate_b[None, :, None, None]
         return torch.cat([out[:, :, :first], out[:, :, first:] + g * thoughts], 2)
 

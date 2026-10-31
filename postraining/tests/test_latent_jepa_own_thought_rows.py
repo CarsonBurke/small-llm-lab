@@ -178,3 +178,17 @@ def test_self_gated_thoughts_start_as_k0_and_the_gates_read_the_actors_own_thoug
         opened = own.rollout(model, decoder, PROMPTS)
     assert not torch.allclose(opened.means, plain.means, atol=1e-3)
     assert torch.equal(opened.prompt_latents[:, -2 - K:-2], closed.prompt_latents[:, -2 - K:-2])
+
+
+def test_opened_gates_read_only_the_thoughts_a_mask_leaves_visible(tmp_path):
+    from postraining.latent_jepa.gated_reader import add_gates
+    model, decoder, std, own, c = build(tmp_path, 0, thought_noise=False)
+    with torch.inference_mode():
+        plain = episode_rollout(model, decoder, PROMPTS, slots=0, max_answer=6)
+        model.predictor.add_thought_rows(K)
+        add_gates(model)
+        for block in model.predictor.blocks:
+            block.gate_b.fill_(.5)
+        hidden = episode_rollout(model, decoder, PROMPTS, slots=K, max_answer=6, think=True, think_positions=0,
+                                 own_thought_rows=True, hide_thoughts=torch.ones(K, dtype=torch.bool))
+    assert torch.allclose(hidden.means, plain.means, atol=1e-4) and not hidden.means.isnan().any()
