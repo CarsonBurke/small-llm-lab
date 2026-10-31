@@ -116,3 +116,20 @@ def test_slot_attention_is_the_masked_attention_of_the_last_prompt_column(tmp_pa
     assert (mass >= 0).all() and (mass.sum(-1) <= 1 + 1e-5).all() and (mass.sum(-1) > 0).all()
     read = summarize(mass)
     assert len(read) == blocks and 1 <= read[0]["row_effective_slots"] <= K and 0 <= read[0]["row_panel_tv"] <= 1
+
+
+def test_replay_gap_probe_is_small_on_a_correct_replay_and_large_on_a_wrong_layout(tmp_path):
+    import copy
+
+    from postraining.latent_jepa.replay_gap_probe import gaps, replay64
+    model, decoder, std, own, _ = build(tmp_path, 2, thought_noise=False)
+    model.predictor.add_thought_rows(K)
+    model64 = copy.deepcopy(model).double()
+    with torch.no_grad():
+        ro = own.rollout(model, decoder, PROMPTS, std=std, generator=gen(3), group=2)
+        mu, sigma = latent_policy(model, std, ro)
+        read = gaps(ro, mu, sigma, replay64(model64, ro))
+        assert max(v["max"] for v in read.values()) < .05
+        ro.own_thought_rows = False
+        wrong = gaps(ro, mu, sigma, replay64(model64, ro))
+    assert wrong["replay32_vs_replay64"]["max"] > read["replay32_vs_replay64"]["max"] * 10
