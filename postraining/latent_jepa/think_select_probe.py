@@ -37,7 +37,7 @@ SAMPLES = 16
 HIDDEN = 512
 EPOCHS = 30
 SURFACE_HASH = 256
-CANDIDATE_COUNTS = (1, 3, 7, 15)  # samples beside the mean candidate
+CANDIDATE_COUNTS = (1, 3, 5, 7, 15)  # samples beside the mean candidate
 COST_PROMPTS = 64  # a training batch, so the 16-sample cell is the rollout a training step pays
 COST_REPEATS = 3
 
