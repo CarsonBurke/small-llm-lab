@@ -489,6 +489,12 @@ class TextEnv:
         targets[:, : p - 1] = False
         return tokens.to(device), key_valid.to(device), targets.to(device)
 
+    def gold_after_thoughts(self, prompts: Episodes, per: int, device) -> tuple[Tensor, Tensor, Tensor]:
+        """``gold_sequences`` of a thinking run's rows: the slotless prompt then the gold answer, each
+        prompt ``per`` times; ``latent_terms`` splices each row's recorded thoughts before the closers."""
+        plain = TextEnv(self.corpus, self.max_answer)
+        return tuple(x.repeat_interleave(per, 0) for x in plain.gold_sequences(prompts, device))
+
     def encode(self, answers: list, device) -> Tensor:
         return BYTES.encode([None if a is None else list(a.encode("utf-8")) for a in answers], device)
 

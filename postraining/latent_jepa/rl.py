@@ -495,9 +495,9 @@ def parse_args(argv=None):
         ap.error("--think-slots counts slots")
     if args.think_positions is not None and args.arm != "latent":
         ap.error("--think-positions lays out the latent arm's thoughts")
-    if args.think_slots and (args.estimator != "score" or args.baseline in CRITIC_BASELINES or args.mask_score
+    if args.think_slots and (args.estimator == "pathwise" or args.baseline in CRITIC_BASELINES or args.mask_score
                              or args.credit_region == "think"):
-        ap.error("free thinking slots take the score estimator with a critic-free baseline, all actions or the "
+        ap.error("free thinking slots take the score or sft estimator with a critic-free baseline, all actions or the "
                  "answer's credited (the hindsight critic and the gold support read the answer channel only)")
     if args.credit_region == "answer" and not args.think_slots:
         ap.error("--credit-region answer drops the free thoughts' scores: it needs --think-slots")
@@ -1058,10 +1058,24 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
         tokens, key_valid, targets = gold
         with torch.no_grad():
             e = actor.encode(tokens)
-        positions, mask = padded_layout(key_valid[:, :-1], actor.cfg.max_len)
+        if ro.think:
+            # The gold answer after the row's own recorded thoughts, detached: the answer queries learn
+            # to read the whole history they will run with, and nothing differentiates through a thought.
+            cols = think_columns(ro.prompt_latents.shape[1], ro.think)
+            taken = torch.ones_like(key_valid[:, :ro.think])
+
+            def splice(x, fill):
+                return torch.cat([x[:, :cols.start], fill, x[:, cols.start:]], 1)
+
+            e = splice(e, ro.prompt_latents[:, cols].detach().to(e.dtype))
+            key_valid = splice(key_valid, taken)
+            tokens = splice(tokens, torch.zeros_like(tokens[:, :ro.think]))
+            targets = splice(targets, torch.zeros_like(taken))
+            positions, mask = ro.layout(key_valid[:, :-1], actor.cfg.max_len)
+        else:
+            positions, mask = padded_layout(key_valid[:, :-1], actor.cfg.max_len)
         gold_mu = actor.predict(e[:, :-1], positions=positions, mask=mask, track=False)[0].float()
-        ce = F.cross_entropy(decoder(gold_mu).float().transpose(1, 2), tokens[:, 1:], reduction="none")
-        objective = masked_mean(ce, targets)
+        objective = F.cross_entropy(decoder(gold_mu[targets]).float(), tokens[:, 1:][targets])
     kl_mean, kl_scale = P.kl(old_mu, old_std, mu, std)
     total = kl_mean + kl_scale
     k = ro.think
@@ -2206,7 +2220,9 @@ def main(argv=None):
             and args.pairing == "off" and baseline is None else None
         paired = paired_maxrl_coefficients(success, args.group, args.pairing) if args.pairing != "off" else \
             crossed_maxrl_coefficients(success, baseline, args.group) if baseline is not None else None
-        gold = env.gold_sequences(prompts, device) if args.estimator == "sft" else None
+        gold = None
+        if args.estimator == "sft":
+            gold = env.gold_after_thoughts(prompts, args.group, device) if env.think else env.gold_sequences(prompts, device)
         advantage = None
         if args.arm == "latent":
             # The answer symbols only the pathwise estimator and the critic read.

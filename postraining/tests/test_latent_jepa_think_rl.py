@@ -202,10 +202,10 @@ def test_parse_args_think_contracts():
     assert parse_args(token + expected + ["--think-slots", "8", "--baseline", "value"]).baseline == "value"
     # Both score arms default to MaxRL; the value baseline is the expected objective's.
     assert parse_args(latent + ["--think-slots", "8"]).objective == parse_args(token).objective == "maxrl"
+    assert parse_args(base + ["--arm", "latent", "--estimator", "sft", "--initial-std", "0.1", "--think-slots", "8"]).think_slots == 8
     for bad in (latent + ["--think-slots", "8", "--baseline", "value"], token + ["--baseline", "value"],
                 latent + expected + ["--think-slots", "8", "--mask-score"],
                 latent + ["--think-slots", "8", "--credit-region", "think"],
-                base + ["--arm", "latent", "--estimator", "sft", "--initial-std", "0.1", "--think-slots", "8"],
                 token + ["--baseline", "loo"]):
         with pytest.raises(SystemExit):
             parse_args(bad)
@@ -407,3 +407,24 @@ def test_answer_credit_drops_exactly_the_thoughts_scores(envs):
 
     assert objective(answer) + objective(~answer) == pytest.approx(objective(torch.ones_like(valid)), abs=1e-5)
     assert objective(~answer) != 0
+
+
+def test_sft_after_thoughts_reads_the_replayed_layout_and_stops_at_thoughts(envs):
+    _, env = envs
+    model, decoder = latent_model()
+    std = fixed_std(model)
+    ro = env.rollout(model, decoder, PROMPTS, std=std, generator=gen(8), group=2)
+    train_only(model, ACTOR_MODULES["latent"])
+    old = latent_policy(model, std, ro)
+    valid = ro.actions()[3]
+    gold = env.gold_after_thoughts(PROMPTS, 2, valid.device)
+    terms = latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)
+    assert terms["objective"].requires_grad and terms["objective"] > 0
+    grads = torch.autograd.grad(terms["objective"], list(model.mu_proj.parameters()))
+    assert any(g.abs().sum() > 0 for g in grads)
+    # Another row's thoughts change the loss: the answer really reads them.
+    ro.prompt_latents = ro.prompt_latents.clone()
+    cols = think_columns(ro.prompt_latents.shape[1], K)
+    ro.prompt_latents[:, cols] = ro.prompt_latents[:, cols].roll(1, 0)
+    other = latent_terms(model, std, None, decoder, ro, old, None, "sft", torch.ones_like(valid), gold)
+    assert abs(float(terms["objective"]) - float(other["objective"])) > 1e-6
