@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from postraining.latent_jepa.env import TextEnv
-from postraining.latent_jepa.think_reader_probe import FORCED, forced_answers
+from postraining.latent_jepa.think_reader_probe import FORCED, forced_answers, prototype_fed
 from postraining.tests.test_latent_jepa_rl import PROMPTS, latent_model
 from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
 
@@ -48,3 +48,11 @@ def test_more_thoughts_than_gold_columns(tmp_path):
         gold = env.gold_after_thoughts(PROMPTS, 1, "cpu")
         assert gold[0].shape[1] < 40
         assert torch.isfinite(forced_answers(model, decoder, ro, gold, {})[0]).all()
+
+
+def test_every_free_cell_runs_under_free_thoughts(tmp_path):
+    model, decoder, ro, _ = setup(tmp_path)
+    env = TextEnv(corpus(fake_corpus(tmp_path / "f"), slots=0), max_answer=6, think=5, think_positions=2)
+    with torch.inference_mode():
+        fed = env.rollout(model, decoder, PROMPTS, noise_map=prototype_fed(decoder))
+    assert torch.equal(fed.prompt_latents, ro.prompt_latents)

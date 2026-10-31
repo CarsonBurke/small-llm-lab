@@ -5,8 +5,8 @@ closed-loop thoughts per prompt:
   visible, hidden from the queries after them (all, one layer, head L0_h2), or another row's;
 - self-fed inference: the free run, as the benches read it, thoughts visible or hidden;
 - self-fed inference at K=0, the same weights with no thoughts at all;
-- encoder-fed inference: the free run with decoded tokens re-encoded, so the gap to self-fed is the reader's
-  dependence on fed-back z rather than the encoder's latents.
+- prototype-fed inference: answers fed back as their decoded token's prototype (the encoder path is not
+  available under free thoughts), so the gap to self-fed is the reader's dependence on the raw fed-back z.
 
 Teacher forcing cannot show what a run does with its own answer latents, and a free run cannot show what the
 reader knows. Hiding acts on masks only, so the thought stream is the control's."""
@@ -74,6 +74,12 @@ def forced_answers(actor, decoder, ro, gold, cell: dict) -> tuple[torch.Tensor, 
     return (ce * targets).sum(1) / count, ~wrong.any(1)
 
 
+def prototype_fed(decoder):
+    def feed(kind, mu, scale, eps):
+        return mu if kind == "thought" else decoder.prototypes[decoder(mu).argmax(-1)].to(mu.dtype)
+    return feed
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
@@ -97,7 +103,7 @@ def main(argv=None):
         rng = np.random.default_rng(0)
         out = {name: [] for name in FORCED}
         ce = {name: [] for name in FORCED}
-        free = {"self_fed": [], "self_fed_hide_all": [], "encoder_fed": [], "k0": []}
+        free = {"self_fed": [], "self_fed_hide_all": [], "prototype_fed": [], "k0": []}
         with torch.inference_mode():
             for start in range(0, len(episodes), args.chunk):
                 part = episodes.select(np.arange(start, min(start + args.chunk, len(episodes))))
@@ -109,7 +115,7 @@ def main(argv=None):
                     free["self_fed_hide_all"].append(env.rollout(actor, decoder, part).rewards.float().cpu())
                 finally:
                     hooks.close()
-                free["encoder_fed"].append(env.rollout(actor, decoder, part, bottleneck=True).rewards.float().cpu())
+                free["prototype_fed"].append(env.rollout(actor, decoder, part, noise_map=prototype_fed(decoder)).rewards.float().cpu())
                 free["k0"].append(episode_rollout(actor, decoder, part, slots=corpus.slots, max_answer=max_answer).rewards.float().cpu())
                 gold = env.gold_after_thoughts(part, 1, device)
                 for name, cell in FORCED.items():
