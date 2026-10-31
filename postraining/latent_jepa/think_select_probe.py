@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -36,6 +37,9 @@ SAMPLES = 16
 HIDDEN = 512
 EPOCHS = 30
 SURFACE_HASH = 256
+CANDIDATE_COUNTS = (1, 3, 7, 15)  # samples beside the mean candidate
+COST_PROMPTS = 256
+COST_REPEATS = 3
 
 
 def candidate_features(actor, std_head, decoder, ro, latent_policy) -> dict[str, torch.Tensor]:
@@ -105,6 +109,30 @@ def archive(tokens: np.ndarray, gold: list[set[int]]) -> np.ndarray:
     return np.array([[int(t) in g for t in row] for row, g in zip(tokens, gold)])
 
 
+def measured(rollout) -> dict:
+    """Wall seconds (the last of several runs, past graph compilation) and peak reserved GiB of one rollout call."""
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    for _ in range(COST_REPEATS):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        ro = rollout()
+        torch.cuda.synchronize()
+        seconds = time.perf_counter() - start
+    return {"seconds": seconds, "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+            "predictor_steps_per_row": float(ro.think + ro.valid.sum(1).float().mean())}
+
+
+def rollout_costs(env, actor, std_head, decoder, decode_sample, prompts, device) -> dict:
+    """The deterministic run and 1 + n candidates on one panel chunk: what inference pays."""
+    def sampled():
+        return env.rollout(actor, decoder, prompts, std=std_head, group=SAMPLES,
+                           generator=torch.Generator(device=device).manual_seed(0),
+                           decode_generator=torch.Generator(device=device).manual_seed(1) if decode_sample else None)
+    return {"prompts": len(prompts), "det": measured(lambda: env.rollout(actor, decoder, prompts)),
+            f"sampled_{SAMPLES}": measured(sampled)}
+
+
 def main(argv=None):
     from .rl import latent_policy
 
@@ -166,7 +194,7 @@ def main(argv=None):
                 reward = torch.cat([det[:, None], sam], 1)
                 rewards.append(reward.cpu())
                 for k, score in scorers.items():
-                    chosen[k].append(selected(score(stack(feats[k]).float()), reward).cpu())
+                    chosen[k].append(score(stack(feats[k]).float()).cpu())
                 grouped = [[det_a[p]] + sam_a[p * SAMPLES:(p + 1) * SAMPLES] for p in range(len(det_a))]
                 votes.append(reward.cpu()[torch.arange(len(grouped)), torch.tensor([majority(g) for g in grouped])])
             reward = torch.cat(rewards).numpy()
@@ -176,18 +204,29 @@ def main(argv=None):
                       "any_of_17": float(reward.max(1).mean()), "any_multi": float(reward.max(1)[multi].mean()),
                       "sample_mean": float(reward[:, 1:].mean()), "majority": float(vote.mean()),
                       "majority_minus_det": paired(vote, det, rng), "selectors": {}}
-            arms = {k: torch.cat(v).numpy() for k, v in chosen.items()}
+            scores = {k: torch.cat(v) for k, v in chosen.items()}
+            full = torch.from_numpy(reward)
+            arms = {k: selected(v, full).numpy() for k, v in scores.items()}
             for k, r in arms.items():
                 report["selectors"][k] = {"accuracy": float(r.mean()), "minus_det": paired(r, det, rng),
                                           "multi_minus_det": paired(r[multi], det[multi], rng),
+                                          "by_samples": {n: {"minus_det": paired(picked := selected(scores[k][:, :n + 1], full[:, :n + 1]).numpy(), det, rng),
+                                                             "multi_minus_det": paired(picked[multi], det[multi], rng)}
+                                                         for n in CANDIDATE_COUNTS},
                                           "modules": {m: float(r[modules == m].mean() - det[modules == m].mean()) for m in sorted(set(modules))}}
             report["model_minus_surface"] = paired(arms["model"], arms["surface"], rng)
             report["model_minus_surface_multi"] = paired(arms["model"][multi], arms["surface"][multi], rng)
             summary[split] = report
-            np.savez_compressed(args.out / f"select_{split}.npz", reward=reward, modules=modules, **arms)
+            np.savez_compressed(args.out / f"select_{split}.npz", reward=reward, modules=modules,
+                                **arms, **{f"score_{k}": v.numpy() for k, v in scores.items()})
             print(split, json.dumps({k: report[k] for k in ("det", "any_of_17", "majority")}),
                   {k: round(v["accuracy"], 4) for k, v in report["selectors"].items()}, flush=True)
             (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
+
+        cost_prompts = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, corpus.slots + args.positions).panel(256, 0).select(np.arange(COST_PROMPTS))
+        summary["cost"] = {"think0": rollout_costs(env, actor, std_head, decoder, decode_sample, cost_prompts, device)}
+        (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
+        print("cost", json.dumps(summary["cost"]), flush=True)
 
         # Archive: same panel and donors as think_interface_probe.
         episodes = corpus.splits["dev"].fitting_as_bytes(corpus.seq_len, corpus.slots + args.positions).panel(256, 0)
@@ -208,7 +247,8 @@ def main(argv=None):
         think_env = TextEnv(corpus, pre.env.max_answer, think=args.think_slots, think_positions=args.positions)
         streams = [("think0_writer", args.think0)] + [c.split("=", 1) for c in args.archive]
         for label, path in streams:
-            w_actor, _, w_decoder, *_ = policy_at(pre, label, path, args, device)
+            w_actor, w_std, w_decoder, _, w_sample, *_ = policy_at(pre, label, path, args, device)
+            summary["cost"][f"think{args.think_slots}_{label}"] = rollout_costs(think_env, w_actor, w_std, w_decoder, w_sample, cost_prompts, device)
             tokens = []
             for start in range(0, len(episodes), 1024):
                 part = episodes.select(np.arange(start, min(start + 1024, len(episodes))))

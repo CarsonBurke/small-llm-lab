@@ -12,6 +12,13 @@ from postraining.tests.test_latent_jepa_rl import PROMPTS, fixed_std, gen, laten
 from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
 
 
+def test_a_prefix_of_candidates_selects_among_itself():
+    reward = torch.tensor([[0.0, 0.0, 1.0]])
+    score = torch.tensor([[0.0, 1.0, 2.0]])
+    assert selected(score[:, :2], reward[:, :2]).tolist() == [0.0]
+    assert selected(score, reward).tolist() == [1.0]
+
+
 def test_ties_go_to_the_mean_candidate():
     reward = torch.tensor([[0.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
     assert selected(torch.zeros(2, 3), reward).tolist() == [0.0, 1.0]
