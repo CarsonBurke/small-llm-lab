@@ -294,6 +294,7 @@ class TextEnv:
     roles = ("first", "later")
     think_roles = roles
     default_max_branch = 4
+    gated = False
 
     def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False,
                  think_positions: int | None = None, think_window: int | None = None):
@@ -304,7 +305,7 @@ class TextEnv:
         if think < 0 or think and corpus.slots:
             raise ValueError("free thinking slots go on a corpus without forced slots")
         self.think_positions = think if think_positions is None else think_positions
-        if not (1 <= self.think_positions <= think or self.think_positions == think == 0):
+        if not (0 <= self.think_positions <= think if self.gated else 1 <= self.think_positions <= think or self.think_positions == think == 0):
             raise ValueError("the thoughts share between one and all of their own positions")
         self.corpus, self.vocab, self.max_answer, self.think = corpus, corpus.vocab, max_answer, think
         # Latent rollouts on static caches and CUDA graphs (``decode``): rl.py's, recorded in its contract.

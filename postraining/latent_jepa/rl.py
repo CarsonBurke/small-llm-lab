@@ -197,6 +197,7 @@ from . import policy as P
 from .action_derivatives import REPLAY_TOLERANCE, action_derivatives, check_replay
 from .critic import CODECS, Critic, critic_loss, sequence
 from .decode import DECODE_SCHEMA, EAGER_DECODE_SCHEMA
+from .gated_reader import GatedEnv, add_gates, frozen_writer, load_policy
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients
@@ -328,6 +329,13 @@ def parse_args(argv=None):
     ap.add_argument("--think-positions", type=int,
                     help="positions the thinking slots share in order (default: one each), so a row's tail and answer "
                          "keep the positions of a run with this many slots (the table's window bounds a row's positions)")
+    ap.add_argument("--init-from", type=Path, help="start from this latent RL checkpoint's actor, decoder and std "
+                                                   "(weights only: a fresh optimizer)")
+    ap.add_argument("--plan-start", type=int, default=0, help="the plan batch iteration 0 reads, so a run started "
+                                                              "from a checkpoint continues its plan")
+    ap.add_argument("--thought-writer", type=Path,
+                    help="free thoughts from this frozen checkpoint, read through zero-initial gates; the update "
+                         "credits the answer (``gated_reader``), with --think-positions 0")
     ap.add_argument("--think-window", type=int,
                     help="a fixed workspace (model.workspace_keep): every query reads the prompt and only the last "
                          "this many thoughts, which take as many ring positions")
@@ -499,6 +507,13 @@ def parse_args(argv=None):
                              or args.credit_region == "think"):
         ap.error("free thinking slots take the score or sft estimator with a critic-free baseline, all actions or the "
                  "answer's credited (the hindsight critic and the gold support read the answer channel only)")
+    if args.thought_writer is not None and (not args.think_slots or args.think_positions != 0 or args.think_window is not None
+                                            or args.credit_region != "answer" or args.estimator != "score"):
+        ap.error("--thought-writer needs --think-slots, --think-positions 0, --credit-region answer and the score estimator")
+    if args.think_positions == 0 and args.thought_writer is None:
+        ap.error("--think-positions 0 is --thought-writer's layout")
+    if (args.init_from is not None or args.plan_start) and args.arm != "latent":
+        ap.error("--init-from and --plan-start continue a latent checkpoint")
     if args.credit_region == "answer" and not args.think_slots:
         ap.error("--credit-region answer drops the free thoughts' scores: it needs --think-slots")
     if args.q_credit != "control_variate" and args.baseline != "q":
@@ -619,6 +634,8 @@ def latent_policy(actor, std_head, ro: Rollout, states: bool = False):
     prompt = ro.prompt_latents if ro.prompt_tokens is None else ro.forced_latents(actor, per_group=True)
     z, key_valid, _ = sequence(prompt, ro.prompt_valid, ro.latents, ro.valid)
     positions, mask = ro.layout(key_valid[:, :-1], actor.cfg.max_len)
+    if hasattr(actor.predictor.blocks[0], "gate_w"):
+        actor.predictor.read_after(think_columns(ro.prompt_latents.shape[1], ro.think))
     h = shared_prefix_states(actor, z[:, :-1], positions, mask, ro.group, ro.shared_columns())
     h = ro.action_outputs(h, ro.shared_columns() - 1)
     mu = actor.mu_proj(h, None, False).float()
@@ -1762,7 +1779,7 @@ def main(argv=None):
     base, env = pre.model, pre.env
     if not isinstance(env, TextEnv):
         raise SystemExit("RL runs on DeepMind episodes (the one-pass plan)")
-    if args.think_slots:
+    if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
         env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
                       think_window=args.think_window)
@@ -1806,6 +1823,14 @@ def main(argv=None):
     std_head = None
     if args.arm == "latent":
         std_head = P.ThoughtStd(base.cfg.dim, base.cfg.latent_dim, initial_std).to(device)
+    if args.init_from is not None:
+        parents["init"] = sha256_file(args.init_from)
+        load_policy(args.init_from, actor, decoder, std_head, device)
+    if args.thought_writer is not None:
+        parents["thought_writer"] = sha256_file(args.thought_writer)
+        env = GatedEnv(env.corpus, env.max_answer, args.think_slots,
+                       frozen_writer(args.thought_writer, actor, decoder, std_head, device))
+        add_gates(actor)
     value_head = None
     if args.baseline == "value":
         width = base.cfg.dim if args.arm == "latent" else base.embed.weight.shape[1]
@@ -1838,7 +1863,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder", "pairing", "thought_baseline")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing", "thought_baseline", "plan_start")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.optimizer == "normuon":
         contract["rl"]["matrix_optimizer_schema"] = NORMUON_SCHEMA
@@ -2202,7 +2227,7 @@ def main(argv=None):
 
     while it < iters:
         start = time.perf_counter()
-        batch = offset + it
+        batch = offset + args.plan_start + it
         prompts, ro, lattice, shown, success, marginal_tags = collect(batch)
         baseline = None
         if args.thought_baseline == "crossed":

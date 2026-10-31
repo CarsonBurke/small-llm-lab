@@ -180,6 +180,28 @@ class Block(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=False)
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+        self.reads_after: slice | None = None  # ``add_thought_gate``'s thought columns, set per layout
+
+    def add_thought_gate(self) -> None:
+        """Queries after the thoughts attend the other keys as if the thoughts were absent, plus a gated
+        attention of their own over the thoughts: G(q) = w q + b per head, zero, so this starts as K=0."""
+        d = self.qkv.in_features // self.heads
+        self.gate_w = nn.Parameter(torch.zeros(self.heads, d))
+        self.gate_b = nn.Parameter(torch.zeros(self.heads))
+
+    def gated_attention(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, past: int) -> Tensor:
+        cols, t = self.reads_after, q.shape[2]
+        first = max(cols.stop - past, 0)  # the first query after the thoughts
+        if first >= t:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        b = q.shape[0]
+        base = mask.expand(b, 1, t, k.shape[2]).clone()
+        base[:, :, first:, cols.start:cols.stop] = False
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=base)
+        after = q[:, :, first:]
+        thoughts = F.scaled_dot_product_attention(after, k[:, :, cols.start:cols.stop], v[:, :, cols.start:cols.stop])
+        g = (after * self.gate_w[None, :, None]).sum(-1, keepdim=True) + self.gate_b[None, :, None, None]
+        return torch.cat([out[:, :, :first], out[:, :, first:] + g * thoughts], 2)
 
     def forward(self, x: Tensor, cache: dict | None = None, causal: bool = True, mask: Tensor | None = None,
                 last: bool = False) -> Tensor:
@@ -200,7 +222,9 @@ class Block(nn.Module):
                 v = torch.cat([cache["v"], v], 2)
             cache["k"], cache["v"] = k, v
         past = k.shape[2] - t
-        if mask is not None:
+        if self.reads_after is not None:
+            out = self.gated_attention(q, k, v, mask, past)
+        elif mask is not None:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         elif not causal:
             # Encoder windows: very many tiny sequences (beyond SDPA's launch
@@ -235,6 +259,10 @@ class Transformer(nn.Module):
         for i, block in enumerate(self.blocks):
             x = block(x, None if caches is None else caches[i], self.causal, mask)
         return self.norm(x)
+
+    def read_after(self, cols: slice | None) -> None:
+        for block in self.blocks:
+            block.reads_after = cols
 
     def last(self, x: Tensor) -> Tensor:
         """(N, w, dim) bidirectional windows -> (N, dim), the last position's

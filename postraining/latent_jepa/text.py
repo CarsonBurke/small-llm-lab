@@ -638,6 +638,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                != [vocab.slot] * slots for p in base):
             raise ValueError("thinking prompts end in the slots and their two closing tokens")
         tokens, key_valid, positions = (x.repeat_interleave(group, 0) for x in (tokens, key_valid, positions))
+        if hasattr(model.predictor.blocks[0], "gate_w"):
+            model.predictor.read_after(cols)
         if think_window is not None:
             positions = workspace_positions(positions, cols, think_window)
         elif think_positions is not None and think_positions != slots:
