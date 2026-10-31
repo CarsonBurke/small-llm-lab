@@ -102,3 +102,17 @@ def test_contract_records_the_rows_and_the_gate_refuses_other_layouts(tmp_path):
         TextEnv(c, max_answer=6, think=K, think_positions=0)
     with pytest.raises(ValueError):
         TextEnv(c, max_answer=6, own_thought_rows=True)
+
+
+def test_slot_attention_is_the_masked_attention_of_the_last_prompt_column(tmp_path):
+    from postraining.latent_jepa.think_attention_probe import slot_attention, summarize
+    model, decoder, std, own, _ = build(tmp_path, 2)
+    model.predictor.add_thought_rows(K)
+    with torch.inference_mode():
+        ro = own.rollout(model, decoder, PROMPTS)
+        mass = slot_attention(model, ro)
+    blocks = len(model.predictor.blocks)
+    assert mass.shape == (blocks, ro.prompt_latents.shape[0], model.predictor.blocks[0].heads, K)
+    assert (mass >= 0).all() and (mass.sum(-1) <= 1 + 1e-5).all() and (mass.sum(-1) > 0).all()
+    read = summarize(mass)
+    assert len(read) == blocks and 1 <= read[0]["row_effective_slots"] <= K and 0 <= read[0]["row_panel_tv"] <= 1
