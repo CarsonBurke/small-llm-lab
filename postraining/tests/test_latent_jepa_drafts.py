@@ -161,3 +161,19 @@ def test_the_oracle_block_holds_the_gold_answers_encoding_and_a_replay_accepts_i
     model.requires_grad_(True)
     mu, sigma = latent_policy(model, std, ro)
     draft_q(mu, sigma.detach(), ro, decoder, lattice, LAYOUT, 1).sum().backward()
+
+
+def test_the_oracle_block_is_shared_across_a_group(tmp_path):
+    model, decoder = latent_model()
+    model.eval()
+    add_gates(model, LAYOUT.period)
+    env = OracleDraftEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=LAYOUT.slots, think_positions=0,
+                         own_thought_rows=True, layout=LAYOUT, static_kv=False, thought_noise=False)
+    model.predictor.add_draft_rows(1, LAYOUT.row_offsets(), LAYOUT.period)
+    std = fixed_std(model)
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS, std=std, group=2, generator=gen(0))
+    cols = think_columns(ro.prompt_latents.shape[1], ro.think)
+    first = ro.prompt_latents[:, cols][:, LAYOUT.latents(0)]
+    assert torch.equal(first[0], first[1])
+    assert first.shape[0] == 2 * len(PROMPTS)

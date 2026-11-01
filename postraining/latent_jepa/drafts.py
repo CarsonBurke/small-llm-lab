@@ -75,15 +75,13 @@ def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | No
 
 class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
-    can use perfect content, never how accurate the policy is. Group 1 only, as noise-free answers are."""
+    can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
     def __init__(self, *args, layout: DraftLayout, **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
         self.layout = layout
 
     def rollout(self, model, decoder, prompts, *, group: int = 1, **kwargs):
-        if group != 1:
-            raise ValueError("the oracle draft is per row")
         device = next(model.parameters()).device
         part = self.layout.latents(0)
         gold = [[*map(int, prompts.answer_ids[i]), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]

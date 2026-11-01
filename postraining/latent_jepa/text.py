@@ -627,7 +627,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
         raise ValueError("think_override marks the slots think_forced feeds: both or neither")
     if think_override is not None and (think_override.shape != (slots,) or think_forced.shape[1] != slots):
         raise ValueError("think_override holds one flag per slot, think_forced one latent per row and slot")
-    if shared_thoughts and (thought_noise or think_override is not None or noise_map is not None or think_window is not None):
+    if shared_thoughts and (thought_noise or (think_override is not None and think_forced.shape[0] != len(episodes)) or noise_map is not None or think_window is not None):
         raise ValueError("shared thoughts are a group's noise-free thoughts, run once for its prompt")
     if think_window is not None and (not think or static_kv or hide_thoughts is not None
                                      or think_positions != think_window or not 1 <= think_window <= slots):
