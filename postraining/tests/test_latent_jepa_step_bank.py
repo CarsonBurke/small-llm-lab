@@ -27,3 +27,15 @@ def test_concat_keeps_rows_addressable():
     assert both.take([0, 3]).flat.tolist() == [1, 2, 5, 6, 7]
     assert len(both) == 4
     assert np.array_equal(both.lengths, [2, 1, 1, 3])
+
+
+def test_ridge_read_finds_a_planted_linear_code_and_not_a_product_of_it():
+    from postraining.latent_jepa.primitive_readout import ridge_read
+
+    rng = np.random.default_rng(0)
+    a, b = np.meshgrid(np.arange(-9, 10.0), np.arange(-9, 10.0))
+    a, b = a.ravel(), b.ravel()
+    x = np.stack([a, b], 1) @ rng.normal(size=(2, 64)) + .01 * rng.normal(size=(361, 64))
+    fit = rng.random(361) > .2
+    assert ridge_read(x, a + b, fit, rng)["rounded"] > .9
+    assert ridge_read(x, a * b, fit, rng)["r2"] < .2
