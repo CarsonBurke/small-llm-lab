@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import torch
 
-from postraining.latent_jepa.drafts import DraftLayout, draft_answers, draft_q
+from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q
 from postraining.latent_jepa.env import TextEnv
+from postraining.latent_jepa.gated_reader import add_gates
 from postraining.latent_jepa.marginal import expected_exact_match
 from postraining.latent_jepa.rl import latent_policy
 from postraining.latent_jepa.text import think_columns
@@ -87,3 +88,76 @@ def test_draft_rows_copy_the_text_rows_and_only_later_blocks_differ():
     added = model.predictor.pos.data[before.shape[0]:]
     assert torch.equal(added[:LAYOUT.period], before[1:1 + LAYOUT.period])
     assert not torch.equal(added[LAYOUT.period:], before[1:1 + LAYOUT.period])
+
+
+def gated_rollout(tmp_path, gain=0.0):
+    model, decoder = latent_model()
+    model.eval()
+    add_gates(model, LAYOUT.period)
+    env = TextEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=LAYOUT.slots, think_positions=0,
+                  own_thought_rows=True, draft_period=LAYOUT.period, static_kv=False)
+    model.predictor.add_draft_rows(1, LAYOUT.row_offsets(), LAYOUT.period)
+    for block in model.predictor.blocks:
+        block.gate_b.data.fill_(gain)
+    std, lattice = fixed_std(model), env.answer_lattice(PROMPTS, 1, "cpu")
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS, std=None, horizon=lattice.horizon, answer_noise=True)
+    return model, std, decoder, env, ro, lattice
+
+
+def test_closed_block_gates_make_the_answer_the_k0_policy(tmp_path):
+    _, _, _, _, ro, lattice = gated_rollout(tmp_path)
+    model, decoder = latent_model()
+    model.eval()
+    plain = TextEnv(corpus(fake_corpus(tmp_path / "plain"), slots=0), max_answer=6)
+    with torch.no_grad():
+        k0 = plain.rollout(model, decoder, PROMPTS, horizon=lattice.horizon)
+    assert ro.answers == k0.answers
+    assert torch.allclose(ro.means, k0.means, atol=1e-4)
+
+
+def test_a_closed_gate_hides_earlier_blocks_and_an_open_one_shows_them(tmp_path):
+    closed = gated_rollout(tmp_path)
+    (tmp_path / "open").mkdir()
+    opened = gated_rollout(tmp_path / "open", gain=.5)
+    width = closed[4].prompt_latents.shape[1]
+    cols = think_columns(width, closed[4].think)
+    thoughts = closed[4].prompt_latents[:, cols], opened[4].prompt_latents[:, cols]
+    # Nothing precedes the first block, so the gate can't move it; the second reads it through the gate.
+    assert torch.allclose(thoughts[0][:, LAYOUT.latents(0)], thoughts[1][:, LAYOUT.latents(0)], atol=1e-4)
+    assert not torch.allclose(thoughts[0][:, LAYOUT.latents(1)], thoughts[1][:, LAYOUT.latents(1)], atol=1e-3)
+    assert not torch.allclose(closed[4].means, opened[4].means, atol=1e-3)
+
+
+def test_block_gates_replay_the_rollout_and_take_a_later_blocks_gradient(tmp_path):
+    model, std, decoder, _, ro, lattice = gated_rollout(tmp_path)
+    model.requires_grad_(True)
+    mu, sigma = latent_policy(model, std, ro)
+    # draft_q raises on a replay that isn't the rollout.
+    draft_q(mu, sigma.detach(), ro, decoder, lattice, LAYOUT, 1).sum().backward()
+    assert sum(float(b.gate_b.grad.abs().sum()) for b in model.predictor.blocks) > 0
+    for block in model.predictor.blocks:
+        block.gate_b.grad = None
+    mu, sigma = latent_policy(model, std, ro)
+    draft_q(mu, sigma.detach(), ro, decoder, lattice, LAYOUT, 0).sum().backward()
+    assert all(b.gate_b.grad is None or float(b.gate_b.grad.abs().sum()) == 0 for b in model.predictor.blocks)
+
+
+def test_the_oracle_block_holds_the_gold_answers_encoding_and_a_replay_accepts_it(tmp_path):
+    model, decoder = latent_model()
+    model.eval()
+    add_gates(model, LAYOUT.period)
+    env = OracleDraftEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=LAYOUT.slots, think_positions=0,
+                         own_thought_rows=True, layout=LAYOUT, static_kv=False)
+    model.predictor.add_draft_rows(1, LAYOUT.row_offsets(), LAYOUT.period)
+    std, lattice = fixed_std(model), env.answer_lattice(PROMPTS, 1, "cpu")
+    with torch.no_grad():
+        ro = env.rollout(model, decoder, PROMPTS, std=None, horizon=lattice.horizon, answer_noise=True)
+    cols = think_columns(ro.prompt_latents.shape[1], ro.think)
+    first = ro.prompt_latents[:, cols][:, LAYOUT.latents(0)]
+    gold = torch.tensor([*map(int, PROMPTS.answer_ids[0]), PROMPTS.vocab.end_answer])[:LAYOUT.width]
+    assert torch.allclose(first[0, :len(gold)], model.encode(gold[None], torch.ones(1, len(gold), dtype=torch.bool))[0], atol=1e-4)
+    assert first[0, len(gold):].abs().sum() == 0
+    model.requires_grad_(True)
+    mu, sigma = latent_policy(model, std, ro)
+    draft_q(mu, sigma.detach(), ro, decoder, lattice, LAYOUT, 1).sum().backward()

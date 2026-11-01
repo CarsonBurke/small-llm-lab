@@ -70,9 +70,9 @@ class GatedEnv(TextEnv):
                                think_forced=forced, think_override=every, **kwargs)
 
 
-def add_gates(actor) -> None:
+def add_gates(actor, period: int | None = None) -> None:
     for block in actor.predictor.blocks:
-        block.add_thought_gate()
+        block.add_thought_gate(period)
     actor.to(next(actor.parameters()).device)
 
 

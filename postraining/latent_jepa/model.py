@@ -182,24 +182,30 @@ class Block(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
         self.reads_after: slice | None = None  # ``add_thought_gate``'s thought columns, set per layout
 
-    def add_thought_gate(self) -> None:
+    def add_thought_gate(self, period: int | None = None) -> None:
         """Queries after the thoughts attend the other keys as if the thoughts were absent, plus a gated
-        attention of their own over the thoughts: G(q) = w q + b per head, zero, so this starts as K=0."""
+        attention of their own over the thoughts: G(q) = w q + b per head, zero, so this starts as K=0.
+        ``period``: thoughts come in blocks of this many slots, and a query reads earlier blocks only through
+        the gate, its own block directly. None is one block, every thought."""
+        self.gate_period = period
         d = self.qkv.in_features // self.heads
         self.gate_w = nn.Parameter(torch.zeros(self.heads, d))
         self.gate_b = nn.Parameter(torch.zeros(self.heads))
 
     def gated_attention(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, past: int) -> Tensor:
         cols, t = self.reads_after, q.shape[2]
-        first = max(cols.stop - past, 0)  # the first query after the thoughts
+        period = self.gate_period or cols.stop - cols.start
+        first = max(cols.start + period - past, 0)  # the first query with an earlier block
         if first >= t:
             return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         full = mask.expand(q.shape[0], q.shape[1], t, k.shape[2])
-        base = full.clone()
-        base[:, :, first:, cols.start:cols.stop] = False
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=base)
+        # Each query's earlier blocks: thought columns below the start of its own block.
+        keys, queries = torch.arange(k.shape[2], device=q.device), past + torch.arange(t, device=q.device)
+        ends = (cols.start + (queries - cols.start).div(period, rounding_mode="floor") * period).clamp(max=cols.stop)
+        earlier = (keys >= cols.start) & (keys[None] < ends[:, None])
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=full & ~earlier)
         after = q[:, :, first:]
-        reads = full[:, :, first:, cols.start:cols.stop]  # a diagnostic's hidden thoughts, and padded queries: none
+        reads = (full & earlier)[:, :, first:, cols.start:cols.stop]  # a diagnostic's hidden thoughts, and padded queries: none
         seen = reads.any(-1, keepdim=True)
         thoughts = seen * F.scaled_dot_product_attention(after, k[:, :, cols.start:cols.stop], v[:, :, cols.start:cols.stop],
                                                          attn_mask=reads | ~seen)

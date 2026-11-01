@@ -665,6 +665,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
             positions = compress_thought_positions(positions, cols, think_positions)
         if own_thought_rows:
             positions = own_thought_positions(positions, cols, model.cfg.max_len)
+    elif hasattr(model.predictor.blocks[0], "gate_w"):
+        model.predictor.read_after(None)
     prompt_tokens, prompt_valid = tokens, key_valid
     # A row's room is counted in positions: its slots beyond the positions they share take none.
     extra = slots - think_positions if think and think_positions is not None else 0

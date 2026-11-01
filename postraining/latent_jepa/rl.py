@@ -203,7 +203,7 @@ from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
-from .drafts import DraftLayout, draft_answers, draft_q
+from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q
 from .marginal import decoder_residual_map, direct_q, expected_exact_match, linear_control, linear_credit
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -211,7 +211,7 @@ from .q_target import TARGETS as Q_TARGETS, q_loss
 from .report_credit import action_credit_rows, attach_action_credit
 from .runs import Run, load_parent, rng_state, set_rng_state, sha256_file
 from .sft_onepass import make_plan
-from .telemetry import HostReduce, read, resolve, to_device
+from .telemetry import HostReduce, host_budget, read, resolve, thread_count, to_device
 from .text import EpisodeRollout, Episodes, grade, parse_answer, think_columns, think_logits
 
 ESTIMATORS = {"latent": ("pathwise", "score", "sft"), "token": ("score", "sft")}
@@ -324,6 +324,8 @@ def parse_args(argv=None):
     ap.add_argument("--step-bank", type=Path, help="a ``build_step_bank`` directory: --step-share of each batch's rows pose its steps")
     ap.add_argument("--step-share", type=float, help="--step-bank's share of each batch, replacing the plan's last rows in it")
     ap.add_argument("--draft-blocks", type=int, metavar="N", help="--draft-width's block count")
+    ap.add_argument("--oracle-first-draft", action="store_true",
+                    help="drafts: gold answers in the first block, uncredited (``drafts.OracleDraftEnv``). The reader's positive control; its panels are contaminated by design")
     ap.add_argument("--draft-width", type=int, metavar="W",
                     help="verified drafts (``drafts.py``): --think-slots N (2 + W), each block the closers and W free "
                          "latents, with its own direct exact-match term. Takes --noise-free-answers; thoughts keep "
@@ -559,9 +561,10 @@ def parse_args(argv=None):
         ap.error("--draft-blocks and --draft-width come together")
     if args.draft_width is not None and (
             args.draft_blocks < 1 or args.draft_width < 1 or args.think_slots != DraftLayout(args.draft_blocks, args.draft_width).slots
-            or not args.noise_free_answers or not args.own_thought_rows or args.think_positions != 0 or args.gated_thoughts
-            or args.direct_sigma):
-        ap.error("drafts need --think-slots N (2 + W), --noise-free-answers, --own-thought-rows, --think-positions 0, and no gates or direct sigma")
+            or not args.noise_free_answers or not args.own_thought_rows or args.think_positions != 0 or args.direct_sigma):
+        ap.error("drafts need --think-slots N (2 + W), --noise-free-answers, --own-thought-rows, --think-positions 0, and no direct sigma")
+    if args.oracle_first_draft and (args.draft_width is None or not args.gated_thoughts or not args.noise_free_thoughts):
+        ap.error("--oracle-first-draft needs gated, noise-free drafts")
     if args.think_positions is not None and args.arm != "latent":
         ap.error("--think-positions lays out the latent arm's thoughts")
     if args.think_slots and (args.estimator == "pathwise" or args.baseline in CRITIC_BASELINES or args.mask_score
@@ -1147,6 +1150,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
                 layout, weights = drafts
                 draft_decoder = decoder if behavior is None else behavior
                 for b, weight in enumerate(weights):
+                    if weight is None:
+                        continue
                     objective = objective - (weight * draft_q(mu, std.detach(), ro, draft_decoder, lattice, layout, b).float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
@@ -1859,6 +1864,7 @@ def load_critic(path: Path, model, env, parents: dict, scale: float | None,
 
 def main(argv=None):
     args = parse_args(argv)
+    host = {"budget": host_budget(), "wall_s": time.perf_counter(), "cpu_s": time.process_time()}
     device = torch.device(DEVICE)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise SystemExit("RL runs on CUDA")
@@ -1875,9 +1881,11 @@ def main(argv=None):
     draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width)
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
-        env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
-                      think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
-                      own_thought_rows=args.own_thought_rows, draft_period=None if draft_layout is None else draft_layout.period)
+        layout_kwargs = {"layout": draft_layout} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
+        env = (OracleDraftEnv if args.oracle_first_draft else TextEnv)(
+            env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
+            think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
+            own_thought_rows=args.own_thought_rows, **layout_kwargs)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
@@ -1937,7 +1945,7 @@ def main(argv=None):
         actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
                                          else (env.thought_row_start(), 8))
     if args.gated_thoughts:
-        add_gates(actor)
+        add_gates(actor, None if draft_layout is None else draft_layout.period)
         env.static_kv = False  # dict caches carry the gated attention
     if args.thought_writer is not None:
         parents["thought_writer"] = sha256_file(args.thought_writer)
@@ -1980,7 +1988,7 @@ def main(argv=None):
                     "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if draft_layout is not None:
-        contract["think"]["drafts"] = draft_layout.contract()
+        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts
@@ -2413,7 +2421,9 @@ def main(argv=None):
                     q = [draft_q(*old, ro, decoder if behavior is None else behavior, lattice, draft_layout, b)
                          for b in range(draft_layout.blocks)]
                 N = args.noise_free_answers
-                drafts = draft_layout, [(N * repeated_maxrl_coefficients(x, N).decoder).float() for x in q]
+                # The oracle's block wrote nothing, so it takes no credit.
+                drafts = draft_layout, [None if args.oracle_first_draft and b == 0 else (N * repeated_maxrl_coefficients(x, N).decoder).float()
+                                        for b, x in enumerate(q)]
                 tags |= {f"draft/q_{b + 1}": x.mean() for b, x in enumerate(q)}
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
@@ -2808,6 +2818,11 @@ def main(argv=None):
                        "value": value_head.state_dict() if value_head is not None else None,
                        "iter": it, "seconds": seconds, "culled": culled}, "final.pt")
     print(f"final.pt sha256 {digest}", flush=True)
+    host["wall_s"], host["cpu_s"] = time.perf_counter() - host["wall_s"], time.process_time() - host["cpu_s"]
+    host |= {"cores": host["cpu_s"] / host["wall_s"], "threads_at_end": thread_count(), "train_seconds": seconds,
+             "gpu_peak_allocated_gib": torch.cuda.max_memory_allocated() / 2 ** 30, "gpu_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2 ** 30}
+    _atomic_write_text(run.dir / "host.json", json.dumps(host, indent=1))
+    print("host " + json.dumps(host), flush=True)
     run.close()
 
 

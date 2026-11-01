@@ -3,7 +3,10 @@
 K = blocks (2 + width) thinking slots, each block the forced ``</think> <answer>`` encodings and then ``width`` free
 latents, read as an answer exactly as the emitted one is (``marginal.py``). Block b's direct term is c_b grad q_b
 through that block's own means, with every input held, so credit reaches a thought from the block that wrote it and
-never crosses a slot boundary. It omits each slot's effect on later slots, as the answer's direct term does."""
+through no recorded latent. It omits each slot's effect on later slots, as the answer's direct term does. Inside the one
+replay pass, a query's attention still sends gradient to the keys and values it reads, as every answer query's does.
+
+``OracleDraftEnv``: the reader's positive control. The first block's latents are the encoder's for the gold answer."""
 
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from .env import TextEnv
 from .marginal import expected_exact_match
 from .text import parse_answer, think_columns
 
@@ -67,3 +71,28 @@ def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | No
     with torch.no_grad():
         ids = [decoder(thoughts[:, layout.latents(b)]).argmax(-1).cpu().tolist() for b in range(layout.blocks)]
     return [[parse_answer(vocab, ids[b][r]) for b in range(layout.blocks)] for r in range(thoughts.shape[0])]
+
+
+class OracleDraftEnv(TextEnv):
+    """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
+    can use perfect content, never how accurate the policy is. Group 1 only, as noise-free answers are."""
+
+    def __init__(self, *args, layout: DraftLayout, **kwargs):
+        super().__init__(*args, draft_period=layout.period, **kwargs)
+        self.layout = layout
+
+    def rollout(self, model, decoder, prompts, *, group: int = 1, **kwargs):
+        if group != 1:
+            raise ValueError("the oracle draft is per row")
+        device = next(model.parameters()).device
+        part = self.layout.latents(0)
+        gold = [[*map(int, prompts.answer_ids[i]), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
+        tokens = torch.full((len(gold), self.layout.width), prompts.vocab.pad, device=device)
+        for i, row in enumerate(gold):
+            tokens[i, :len(row)] = torch.tensor(row, device=device)
+        valid = tokens != prompts.vocab.pad
+        forced = torch.zeros(len(gold), self.layout.slots, model.cfg.latent_dim, device=device)
+        forced[:, part] = model.encode(tokens, valid).float() * valid[..., None]
+        override = torch.zeros(self.layout.slots, dtype=torch.bool, device=device)
+        override[part] = True
+        return super().rollout(model, decoder, prompts, group=group, think_forced=forced, think_override=override, **kwargs)
