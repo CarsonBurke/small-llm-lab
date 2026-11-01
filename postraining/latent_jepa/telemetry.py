@@ -22,6 +22,9 @@ copy has run."""
 
 from __future__ import annotations
 
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable
 
@@ -99,3 +102,30 @@ def to_device(x: Tensor, device) -> Tensor:
     if x.device.type == "cpu" and device.type == "cuda":
         return x.pin_memory().to(device, non_blocking=True)
     return x.to(device)
+
+
+def thread_count() -> int:
+    with open("/proc/self/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("Threads:"))
+
+
+@contextmanager
+def host_stage(record: dict, name: str, every: float = .1):
+    """Writes to ``record[name]`` what the block cost this process's host: wall
+    and CPU seconds, their ratio in cores, and the most threads seen."""
+    done, peak = threading.Event(), [thread_count()]
+
+    def sample():
+        while not done.wait(every):
+            peak[0] = max(peak[0], thread_count())
+
+    watcher = threading.Thread(target=sample, daemon=True)
+    wall, cpu = time.perf_counter(), time.process_time()
+    watcher.start()
+    try:
+        yield
+    finally:
+        wall, cpu = time.perf_counter() - wall, time.process_time() - cpu
+        done.set()
+        watcher.join()
+        record[name] = {"wall_s": wall, "cpu_s": cpu, "cores": cpu / wall, "peak_threads": peak[0]}

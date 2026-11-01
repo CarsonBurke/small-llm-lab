@@ -30,12 +30,36 @@ def test_concat_keeps_rows_addressable():
 
 
 def test_ridge_read_finds_a_planted_linear_code_and_not_a_product_of_it():
+    import torch
+
     from postraining.latent_jepa.primitive_readout import ridge_read
 
     rng = np.random.default_rng(0)
     a, b = np.meshgrid(np.arange(-9, 10.0), np.arange(-9, 10.0))
     a, b = a.ravel(), b.ravel()
-    x = np.stack([a, b], 1) @ rng.normal(size=(2, 64)) + .01 * rng.normal(size=(361, 64))
-    fit = rng.random(361) > .2
-    assert ridge_read(x, a + b, fit, rng)["rounded"] > .9
-    assert ridge_read(x, a * b, fit, rng)["r2"] < .2
+    x = torch.as_tensor(np.stack([a, b], 1) @ rng.normal(size=(2, 64)) + .01 * rng.normal(size=(361, 64)))
+    fit = torch.as_tensor(rng.random(361) > .2)
+    assert ridge_read(x, torch.as_tensor(a + b), fit, rng)["rounded"] > .9
+    assert ridge_read(x, torch.as_tensor(a * b), fit, rng)["r2"] < .2
+
+
+def test_the_package_caps_host_threads_before_numpy_loads():
+    import subprocess
+    import sys
+
+    code = ("import os\nfor k in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'): os.environ.pop(k, None)\n"
+            "import postraining\nimport numpy, torch\n"
+            "from postraining.latent_jepa.telemetry import thread_count\n"
+            "print(torch.get_num_threads(), thread_count())")
+    intra, threads = map(int, subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.split())
+    assert intra == 2
+    assert threads <= 4
+
+
+def test_host_stage_records_its_block():
+    from postraining.latent_jepa.telemetry import host_stage
+
+    record = {}
+    with host_stage(record, "x"):
+        sum(range(100000))
+    assert record["x"]["wall_s"] > 0 and record["x"]["cpu_s"] > 0 and record["x"]["peak_threads"] >= 1
