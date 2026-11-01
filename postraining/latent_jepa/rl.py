@@ -2431,6 +2431,9 @@ def main(argv=None):
                              "maxrl/any_success_mean": maxrl.any_success.mean(),
                              "maxrl/level_mean": maxrl.level.mean(),
                              "maxrl/zero_actor_group_fraction": (per_group.abs().amax(1) < 1e-12).double().mean()})
+                if args.noise_free_answers:
+                    # The share of prompts in the floor, where N c_i has stopped growing like 1 / q.
+                    tags["maxrl/below_inverse_n_fraction"] = (success < 1 / args.noise_free_answers).double().mean()
             if paired is not None:
                 # The blocks' coefficients in the same sum convention (N times each row's): the thoughts'
                 # columns take the thought coefficient, the answer's the answer coefficient.

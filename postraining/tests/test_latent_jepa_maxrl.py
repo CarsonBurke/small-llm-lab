@@ -167,12 +167,20 @@ def test_actor_is_its_weight_times_q_minus_a_level_free_of_q():
 
 
 def test_repeated_coefficients_match_identical_rows_and_differentiate_the_objective():
-    q = torch.tensor([.3, .0, .9], dtype=torch.float64)
-    n = 16
-    got = repeated_maxrl_coefficients(q, n)
-    full = maxrl_coefficients(q.repeat_interleave(n), n)
-    assert torch.equal(got.decoder, full.decoder[::n])
-    assert got.actor.abs().max() < 1e-12
-    x = q.clone().requires_grad_(True)
-    maxrl_objective(x.repeat_interleave(n), n).sum().backward()
-    assert torch.allclose(n * got.decoder, x.grad)
+    q = torch.tensor([.3, .0, .9, 1.0, 1e-9], dtype=torch.float64)
+    for n in (2, 16, 64):
+        got = repeated_maxrl_coefficients(q, n)
+        full = maxrl_coefficients(q.repeat_interleave(n), n)
+        for a, b in ((got.decoder, full.decoder[::n]), (got.level, full.level[::n]), (got.any_success, full.any_success)):
+            torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+        assert got.actor.abs().max() < 1e-12
+        x = q.clone().requires_grad_(True)
+        maxrl_objective(x.repeat_interleave(n), n).sum().backward()
+        assert torch.allclose(n * got.decoder, x.grad)
+
+
+def test_repeated_coefficients_approach_the_gradient_of_log_q_above_the_floor():
+    n = 1 << 16
+    q = torch.tensor([.01, .1, .5], dtype=torch.float64)
+    torch.testing.assert_close(n * repeated_maxrl_coefficients(q, n).decoder, 1 / q, rtol=1e-12, atol=0)
+    assert n * repeated_maxrl_coefficients(torch.zeros(1, dtype=torch.float64), n).decoder == n - 1

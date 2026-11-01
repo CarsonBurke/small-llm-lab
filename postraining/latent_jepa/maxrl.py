@@ -112,9 +112,22 @@ def maxrl_coefficients(q: Tensor, group: int) -> MaxRL:
 
 
 def repeated_maxrl_coefficients(q: Tensor, samples: int) -> MaxRL:
-    """``maxrl_coefficients`` of ``samples`` identical rows of each q (B,), one row of each: a deterministic z, run once."""
-    full = maxrl_coefficients(q.repeat_interleave(samples), samples)
-    return MaxRL(full.actor[::samples], full.decoder[::samples], full.any_success, full.level[::samples])
+    """``maxrl_coefficients`` of ``samples`` identical rows of each q (B,), one row of each: a deterministic z, run once.
+    Identical rows have closed forms, so N costs nothing: K_-i ~ Binomial(N - 1, q) gives I_i = (1 - (1 - q)^N) / (N q),
+    and N c_i tends to N - 1 at q = 0, to 1 at q = 1, and to 1 / q between: the gradient of log q floored near q = 1 / N."""
+    if samples < 2:
+        raise ValueError("MaxRL compares a prompt's trajectories: a group of 2 or more")
+    q = q.detach().double()
+    if not bool(((q >= -ROUNDING) & (q <= 1 + ROUNDING)).all()):
+        raise ValueError("q are success probabilities")
+    q = q.clamp(0.0, 1.0)
+    log_miss = torch.log1p(-q)
+    any_success = -torch.expm1(samples * log_miss)
+    # any_success / (N q) -> 1 as q -> 0, where the ratio itself is 0 / 0.
+    integral = torch.where(q > 0, any_success / (samples * q.clamp_min(torch.finfo(q.dtype).tiny)), torch.ones_like(q))
+    any_other = -torch.expm1((samples - 1) * log_miss)
+    decoder = integral - (1 - any_other) / samples
+    return MaxRL(q * integral - any_success / samples, decoder, any_success, any_other / (samples * decoder))
 
 
 def maxrl_objective(q: Tensor, group: int) -> Tensor:
