@@ -203,7 +203,7 @@ from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
 from .drafts import DraftLayout, draft_answers, draft_q
-from .marginal import decoder_residual_map, direct_q, expected_exact_match
+from .marginal import decoder_residual_map, direct_q, expected_exact_match, linear_control, linear_credit
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
 from .q_target import TARGETS as Q_TARGETS, q_loss
@@ -309,9 +309,10 @@ def parse_args(argv=None):
     ap.add_argument("--pretrain", type=Path, required=True)
     ap.add_argument("--arm", choices=tuple(ESTIMATORS), required=True)
     ap.add_argument("--estimator", required=True)
-    ap.add_argument("--actor-gradient", choices=("score", "direct"), default="score",
+    ap.add_argument("--actor-gradient", choices=("score", "direct", "linear"), default="score",
                     help="direct: the actor follows MaxRL's direct answer gradient instead of the score term "
-                         "(``latent_terms``), with --objective maxrl and --reward marginal")
+                         "(``latent_terms``), with --objective maxrl and --reward marginal. linear: the score term with "
+                         "the first order of q in each row's noise moved to its expectation (``marginal.linear_control``)")
     ap.add_argument("--direct-sigma", action="store_true",
                     help="--actor-gradient direct: the std head also takes c_i grad q_i through sigma(h) eps")
     ap.add_argument("--decoder-residual", type=float, metavar="ALPHA",
@@ -530,9 +531,12 @@ def parse_args(argv=None):
                  "with them")
     if args.arm == "token" and (args.baseline not in TOKEN_BASELINES or args.mask_score):
         ap.error(f"the token arm's baselines are {', '.join(TOKEN_BASELINES)}, without --mask-score")
-    if args.actor_gradient == "direct" and (args.arm != "latent" or args.estimator != "score"
-                                            or args.objective != "maxrl" or args.reward != "marginal"):
-        ap.error("--actor-gradient direct needs the latent arm's score estimator, --objective maxrl and --reward marginal")
+    if args.actor_gradient != "score" and (args.arm != "latent" or args.estimator != "score"
+                                           or args.objective != "maxrl" or args.reward != "marginal"):
+        ap.error("--actor-gradient direct or linear needs the latent arm's score estimator, --objective maxrl and --reward marginal")
+    if args.actor_gradient == "linear" and (args.think_slots or args.baseline != "group" or args.pairing != "off"
+                                            or args.group < 2 or args.actor_epochs != 1):
+        ap.error("--actor-gradient linear is the K = 0 group baseline's first epoch, on sampled rows")
     if args.direct_sigma and (args.actor_gradient != "direct" or args.noise_free_answers):
         ap.error("--direct-sigma needs --actor-gradient direct and answer noise")
     if args.decoder_residual is not None and (args.actor_gradient != "direct" or args.think_slots or args.direct_sigma
@@ -1083,7 +1087,7 @@ def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Te
 
 def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, estimator, region, gold=None,
                  support=None, expected=None, advantage=None, behavior=None, clip=None, lattice=None,
-                 decoder_weight=None, direct_actor=False, direct_sigma=False, recorded=False, drafts=None) -> dict:
+                 decoder_weight=None, direct_actor=False, direct_sigma=False, recorded=False, drafts=None, control=None) -> dict:
     """``objective`` (minimized) and ``kl`` = mean per-latent
     KL(N(mu_old, sigma_old) || N(mu_new, sigma_new)) over valid latents (with
     its mean and scale parts), plus the decoded flip rate of the mean latent
@@ -1106,7 +1110,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
     gradient, c_i grad q_i at the rollout's noise, through each answer action's mean only, at the behavior prototypes.
     It omits a slot's effect through later slots and leaves sigma to no gradient (``direct_walk_probe``);
     ``direct_sigma`` gives sigma the same term through sigma(h) eps, so the state-dependent scale follows J too.
-    ``drafts`` (layout, each block's coefficients): the same term for each block of thoughts (``drafts.py``)."""
+    ``drafts`` (layout, each block's coefficients): the same term for each block of thoughts (``drafts.py``).
+    ``control`` (w, g): the score term's advantage has w f removed; this adds its expectation (``marginal.linear_control``)."""
     if behavior is not None and (estimator != "score" or lattice is None):
         raise ValueError("the sampled decoder trains under the score estimator, on its gold lattices")
     with torch.set_grad_enabled(estimator != "sft"):  # sft's objective is the gold pass; its KL here is a reading
@@ -1140,6 +1145,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
                     objective = objective - (weight * draft_q(mu, std.detach(), ro, draft_decoder, lattice, layout, b).float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
+            if control is not None:
+                objective = objective - (control[0] * linear_control(mu[:, ro.think:], control[1], ro.valid).float()).mean()
         if behavior is not None:
             decode_logp, decode_kl, _ = decode_terms(decoder, behavior, ro)
             decoded = expected_exact_match(decode_logp, ro.valid, lattice)
@@ -2393,7 +2400,7 @@ def main(argv=None):
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
                                     support, None, advantage, behavior, clip, lattice, decoder_weight,
-                                    args.actor_gradient == "direct", args.direct_sigma, args.decoder_residual is not None or draft_layout is not None, drafts)
+                                    args.actor_gradient == "direct", args.direct_sigma, args.decoder_residual is not None or draft_layout is not None, drafts, control)
         else:
             action_valid = token_actions(ro)[1]
             with torch.no_grad():
@@ -2419,6 +2426,7 @@ def main(argv=None):
                 p_astar = critic.log_prob(h, target[:, None, :]).float().exp()
 
         decoder_weight = None
+        control = None
         if args.estimator == "score":
             if maxrl is not None:
                 # Algorithm 1's conditional expectation given the latents: each row's trajectory
@@ -2454,6 +2462,22 @@ def main(argv=None):
             elif maxrl is not None and args.baseline == "group":
                 advantage = (args.group * maxrl.actor).float()[:, None].expand_as(action_valid)
                 m, shown = action_valid & region if args.arm == "latent" else action_valid, advantage
+                if args.actor_gradient == "linear":
+                    single = env.answer_lattice(prompts, 1, device)
+                    credit_decoder = decoder if behavior is None else behavior
+                    with torch.no_grad():
+                        at_mean = env.rollout(actor, credit_decoder, prompts, std=None, group=1, horizon=single.horizon, generator=data)
+                    z = at_mean.latents.detach().requires_grad_(True)
+                    g, = torch.autograd.grad(expected_exact_match(credit_decoder(z).float().log_softmax(-1), at_mean.valid, single).sum(), z)
+                    g = g.repeat_interleave(args.group, 0)
+                    f = linear_credit(g, old[1] * ro.noise, ro.valid)
+                    plain = advantage[:, 0]
+                    # N a_i = N c_i (q_i - m_i), with c_i and m_i from the other rows, so the noise in f is independent of them.
+                    advantage = (decoder_weight.double() * (success - maxrl.level - f.double())).float()[:, None].expand_as(action_valid)
+                    m, shown = action_valid & region, advantage
+                    control = decoder_weight, g
+                    tags.update({"linear/variance_reduction": 1 - advantage[:, 0].square().mean() / plain.square().mean().clamp_min(1e-12),
+                                 "linear/f_rms": f.square().mean().sqrt(), "linear/q_at_mean": at_mean.rewards.float().mean()})
             elif args.baseline == "value":
                 with torch.no_grad():
                     value_logits = value_head(states)

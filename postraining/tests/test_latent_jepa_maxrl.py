@@ -11,6 +11,7 @@ import itertools
 import pytest
 import torch
 
+from postraining.latent_jepa.marginal import linear_control, linear_credit
 from postraining.latent_jepa.maxrl import leave_one_out_products, maxrl_coefficients, maxrl_objective, repeated_maxrl_coefficients
 from postraining.latent_jepa.rl import parse_args
 
@@ -184,3 +185,34 @@ def test_repeated_coefficients_approach_the_gradient_of_log_q_above_the_floor():
     q = torch.tensor([.01, .1, .5], dtype=torch.float64)
     torch.testing.assert_close(n * repeated_maxrl_coefficients(q, n).decoder, 1 / q, rtol=1e-12, atol=0)
     assert n * repeated_maxrl_coefficients(torch.zeros(1, dtype=torch.float64), n).decoder == n - 1
+
+
+def test_linear_control_keeps_the_score_gradient_and_removes_its_first_order_noise():
+    # Two slots, q nonlinear and coupled, the second mean depending on the first action as a rollout's does.
+    torch.manual_seed(0)
+    theta = torch.tensor([.3, -.2, .5], dtype=torch.float64, requires_grad=True)
+    sigma, rows = .1, 400000
+    a = torch.randn(rows, 2, 1, dtype=torch.float64) * sigma
+
+    def means(z1):
+        return torch.stack([theta[0].expand_as(z1), theta[1] + theta[2] * z1], 1)[..., None]
+
+    def q(z):
+        return torch.sigmoid(z[:, 0, 0] * 2 + z[:, 1, 0] * 3 + z[:, 0, 0] * z[:, 1, 0])
+
+    z1 = theta[0].detach() + a[:, 0, 0]
+    mu = means(z1)
+    z = mu.detach() + a
+    valid = torch.ones(rows, 2, dtype=torch.bool)
+    value = q(z).detach()
+    log_prob = -((z - mu) ** 2).sum((1, 2)) / (2 * sigma**2)
+    score, = torch.autograd.grad((value * log_prob).mean(), theta, retain_graph=True)
+    mean_z = means(theta[0].detach()[None]).detach()
+    leaf = mean_z.clone().requires_grad_(True)
+    g, = torch.autograd.grad(q(leaf).sum(), leaf)
+    g = g.expand(rows, -1, -1)
+    f = linear_credit(g, a, valid)
+    residual, = torch.autograd.grad(((value - f).detach() * log_prob).mean() + linear_control(mu, g, valid).mean(), theta)
+    torch.testing.assert_close(residual, score, rtol=.03, atol=.01)
+    y = value - value.mean()
+    assert float((y - (f - f.mean())).square().mean() / y.square().mean()) < .5

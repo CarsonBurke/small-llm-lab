@@ -302,3 +302,15 @@ def direct_q(mu: torch.Tensor, sigma: torch.Tensor, ro, decoder, lattice, record
         if gap > .1:
             raise ValueError(f"the replayed answer latents differ from the rollout's by {gap} noise scales")
     return expected_exact_match(decoder(z).float().log_softmax(-1), ro.valid, lattice)
+
+
+def linear_credit(g: torch.Tensor, step: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """(B,) f_i = sum_t g_t . step_it: q's first order in row i's own noise steps ``step`` (B, A, k) = sigma eps, with
+    g (B, A, k) from a rollout that row's noise did not touch. Each mean's expected f S_t is g_t: ``linear_control``."""
+    return (g * step * valid[..., None]).sum((1, 2))
+
+
+def linear_control(mu: torch.Tensor, g: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """(B,) sum_t g_t . mu_t, each mean at the row's own recorded inputs: with weight w, w (q - m - f) S + grad of
+    w * this is unbiased for w grad E q, keeps the credit a slot has through later slots, and crosses no slot boundary."""
+    return (g.detach() * mu * valid[..., None]).sum((1, 2))
