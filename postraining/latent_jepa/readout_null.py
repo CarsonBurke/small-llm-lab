@@ -1,11 +1,11 @@
-"""Does a generic nonlinear code of (a, b) reach the frozen state's holdout reads on the same split? CPU, no model."""
+"""Does a generic nonlinear code of (a, b) reach the frozen state's holdout reads on the same split? No model; queue through mlq like any ML work."""
 
 import numpy as np
 import torch
 
 from .build_step_bank import is_table_holdout
 from .primitive_readout import cells, ridge_reads
-from .telemetry import host_stage
+from .telemetry import host_budget, host_stage
 
 
 def code(a: np.ndarray, b: np.ndarray, seed: int, tokens: bool) -> np.ndarray:
@@ -22,7 +22,7 @@ def code(a: np.ndarray, b: np.ndarray, seed: int, tokens: bool) -> np.ndarray:
 
 def main():
     table = cells()
-    host = {}
+    host = {"budget": host_budget()}
     with host_stage(host, "controls"):
         for tokens in (False, True):
             for o in "+-*":

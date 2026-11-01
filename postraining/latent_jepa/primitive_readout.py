@@ -19,7 +19,7 @@ import torch
 
 from .build_step_bank import is_table_holdout
 from .chain_ceiling import Op, read_answer, show
-from .telemetry import host_stage
+from .telemetry import host_budget, host_stage
 
 RIDGES = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
 
@@ -114,7 +114,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=False)
     device = torch.device("cuda")
-    host = {}
+    host = {"budget": host_budget()}
     with host_stage(host, "load_pretrained"):
         pre = load_pretrained(args.pretrain, device, arm="latent")
     print("host", json.dumps(host), flush=True)

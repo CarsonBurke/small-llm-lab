@@ -22,10 +22,12 @@ copy has run."""
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 import torch
@@ -129,3 +131,21 @@ def host_stage(record: dict, name: str, every: float = .1):
         done.set()
         watcher.join()
         record[name] = {"wall_s": wall, "cpu_s": cpu, "cores": cpu / wall, "peak_threads": peak[0]}
+
+
+def host_budget(threads: int = 2) -> dict:
+    """Binds torch's pools (call before its first parallel work), then returns the budget this process runs under: thread
+    settings, and its cgroup's CPU limits, so a temporary queue cap reads with the timings it shaped."""
+    torch.set_num_threads(threads)
+    torch.set_num_interop_threads(threads)
+    budget = {"torch_intra": torch.get_num_threads(), "torch_interop": torch.get_num_interop_threads(), "cpus": os.cpu_count(),
+              **{name: os.environ.get(name) for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}}
+    with open("/proc/self/cgroup") as f:
+        group = Path("/sys/fs/cgroup") / f.read().strip().split("::")[-1].lstrip("/")
+    budget["cgroup"] = str(group)
+    while group != Path("/sys/fs/cgroup"):
+        for name in ("cpu.max", "cpu.weight"):
+            if name not in budget and (group / name).exists() and (group / name).read_text().strip() not in ("max 100000", "100"):
+                budget[name] = (group / name).read_text().strip()
+        group = group.parent
+    return budget
