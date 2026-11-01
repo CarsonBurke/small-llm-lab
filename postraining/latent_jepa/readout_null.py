@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from .build_step_bank import is_table_holdout
-from .primitive_readout import cells, ridge_read
+from .primitive_readout import cells, ridge_reads
 from .telemetry import host_stage
 
 
@@ -32,7 +32,8 @@ def main():
                 reads = []
                 for seed in range(20):
                     x, rng = torch.as_tensor(code(a, b, seed, tokens)), np.random.default_rng(seed)
-                    reads.append([ridge_read(x, torch.tensor([float(c[i]) for c in rows]), fit, rng)[k] for i in (2, 4) for k in ("r2", "rounded")])
+                    y = torch.tensor([[float(c[2]), float(c[4])] for c in rows])
+                    reads.append([read[k] for read in ridge_reads(x, y, fit, rng) for k in ("r2", "rounded")])
                 r = np.array(reads)
                 print("tokens" if tokens else "numeric", o, "a r2 %.3f rd %.3f | result r2 %.3f rd %.3f" % tuple(r.mean(0)), flush=True)
     print(host)

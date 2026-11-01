@@ -33,32 +33,33 @@ def cells() -> list[tuple[str, str, int, int, int]]:
     return out
 
 
-def ridge_read(x: torch.Tensor, y: torch.Tensor, fit: torch.Tensor, rng) -> dict:
-    """Holdout R^2 and rounding accuracy at the ridge a 5-fold split of the fit cells picks, on ``x``'s device."""
-    x, y = x.double(), y.to(x).double()
-    z = (x - x[fit].mean(0)) / (x[fit].std(0) + 1e-6)
+def ridge_reads(x: torch.Tensor, y: torch.Tensor, fit: torch.Tensor, rng) -> list[dict]:
+    """For each target column of ``y`` (cells, targets), holdout R^2 and rounding accuracy at the ridge a 5-fold split of
+    the fit cells picks, on ``x``'s device. One eigendecomposition of the dual per fold serves every ridge and target;
+    a fold's Gram matrix depends on neither. Float64 because parity with the direct solves is tested there."""
+    x, y = x.double(), y.to(x)
+    z = (x - x[fit].mean(0)) / (x[fit].std(0, correction=0) + 1e-6)
+    lams = z.new_tensor(RIDGES)[:, None, None]
 
-    def solve(idx, target, lam):
-        a = z[idx]
-        # The dual: fewer cells than state dimensions.
-        system = a @ a.T + lam * len(idx) * torch.eye(len(idx)).to(a)
-        return a.T @ torch.linalg.solve(system, target - target.mean()), target.mean()
+    def predict(train, test):
+        """(ridges, test cells, targets)."""
+        a = z[train]
+        values, q = torch.linalg.eigh(a @ a.T)
+        mean = y[train].mean(0)
+        return z[test] @ a.T @ q @ ((q.T @ (y[train] - mean)) / (values[None, :, None] + lams * len(train))) + mean
 
     idx = fit.nonzero().squeeze(1)
     folds = torch.as_tensor(rng.permutation(len(idx)) % 5, device=x.device)
-    scores = []
-    for lam in RIDGES:
-        err = z.new_zeros(())
-        for k in range(5):
-            train, test = idx[folds != k], idx[folds == k]
-            w, c = solve(train, y[train], lam)
-            err = err + (z[test] @ w + c - y[test]).square().sum()
-        scores.append(err)
-    lam = RIDGES[int(torch.stack(scores).argmin())]
-    w, c = solve(idx, y[idx], lam)
-    pred, truth = z[~fit] @ w + c, y[~fit]
-    return {"r2": float(1 - (pred - truth).square().sum() / (truth - truth.mean()).square().sum()),
-            "rounded": float((pred.round() == truth).double().mean()), "ridge": lam}
+    scores = z.new_zeros(len(RIDGES), y.shape[1])
+    for k in range(5):
+        train, test = idx[folds != k], idx[folds == k]
+        scores += (predict(train, test) - y[test]).square().sum(1)
+    chosen = scores.argmin(0)
+    pred = predict(idx, (~fit).nonzero().squeeze(1))[chosen, :, torch.arange(y.shape[1], device=x.device)].T
+    truth = y[~fit]
+    r2 = 1 - (pred - truth).square().sum(0) / (truth - truth.mean(0)).square().sum(0)
+    rounded = (pred.round() == truth).double().mean(0)
+    return [{"r2": float(r2[t]), "rounded": float(rounded[t]), "ridge": RIDGES[int(chosen[t])]} for t in range(y.shape[1])]
 
 
 def probe(pre, env, device, args, spec: str) -> dict:
@@ -91,11 +92,10 @@ def probe(pre, env, device, args, spec: str) -> dict:
             m = torch.as_tensor(ops == o, device=device)
             fit = ~held[m]
             row = {"cells_fit": int(fit.sum()), "cells_holdout": int((~fit).sum()), "emitted_holdout": float(right[m][~fit].mean()), "emitted_fit": float(right[m][fit].mean())}
-            for name, y in (("a", a[m]), ("b", b[m]), ("result", result[m])):
-                row[name] = ridge_read(x[m], y, fit, rng)
             null = result[m].clone()
             null[fit] = null[fit][torch.as_tensor(rng.permutation(int(fit.sum())), device=device)]
-            row["result_null"] = ridge_read(x[m], null, fit, rng)
+            names = ("a", "b", "result", "result_null")
+            row.update(zip(names, ridge_reads(x[m], torch.stack([a[m], b[m], result[m], null], 1), fit, rng)))
             report["ops"][o] = row
     print(label, json.dumps(report), flush=True)
     del actor, std, decoder
