@@ -65,13 +65,26 @@ def build(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     return bank, dict(counts) | {"by_op": bank["module"].value_counts().to_dict()}
 
 
+def build_table(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """The small-integer +, -, * table without its holdout and held-out identities: a dense test of whether exposure teaches."""
+    from .primitive_table import table
+
+    forbidden = {question_id(q) for q in frame.loc[frame["split"] != "train", "question"]}
+    rows = [(q, show_value(v), f"step__{o}") for q, v, o in table() if o != "/"]
+    kept = [r for r in rows if not is_table_holdout(r[0]) and question_id(r[0]) not in forbidden]
+    bank = pd.DataFrame(kept, columns=["question", "answer", "module"])
+    bank["gradable"] = True
+    return bank, {"table": len(rows), "unique": len(bank), "dropped_heldout": sum(question_id(r[0]) in forbidden for r in rows)}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--corpus", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--table-only", action="store_true", help="the small-integer +, -, * table, not the expressions' steps")
     args = ap.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=False)
-    bank, counts = build(pd.read_parquet(args.corpus / "dm.parquet", columns=["module", "split", "question", "answer"]))
+    bank, counts = (build_table if args.table_only else build)(pd.read_parquet(args.corpus / "dm.parquet", columns=["module", "split", "question", "answer"]))
     bank.to_parquet(args.out / "steps.parquet", index=False)
     manifest = {"schema": SCHEMA, "corpus_manifest_sha256": sha256_file(args.corpus / "manifest.json"), "counts": counts,
                 "outputs": {"steps.parquet": {"sha256": sha256_file(args.out / "steps.parquet")}}}

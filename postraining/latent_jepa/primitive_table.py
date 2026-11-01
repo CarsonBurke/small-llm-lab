@@ -59,7 +59,7 @@ def main(argv=None):
     summary = {"schema": "latent_primitive_table/v1", "sha256": digest, "train_prompts": len(train), "train_one_op": one_op, "train_small_int_one_op": small,
                "table_in_train": seen.mean(), "by_op": {o: right[ops == o].mean() for o in "+-*/"},
                "table_holdout": right[held].mean(), "table_holdout_size": int(held.sum()), "table_rest": right[~held].mean(),
-               "holdout_by_op": {o: right[held & (ops == o)].mean() for o in "+-*/"},
+               "holdout_by_op": {o: right[held & (ops == o)].mean() for o in "+-*/"}, "rest_by_op": {o: right[~held & (ops == o)].mean() for o in "+-*/"},
                "in_train": right[seen].mean() if seen.any() else None, "not_in_train": right[~seen].mean(),
                "top_answers": {o: __import__("collections").Counter(str(a) for a, x in zip(got, ops) if x == o).most_common(8) for o in "+-*/"},
                "examples": [(q, str(a), show(v)) for (q, v, _), a in list(zip(rows, got))[::97]]}
