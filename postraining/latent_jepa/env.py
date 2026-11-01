@@ -301,7 +301,8 @@ class TextEnv:
 
     def __init__(self, corpus: TextCorpus, max_answer: int = 32, think: int = 0, static_kv: bool = False,
                  think_positions: int | None = None, think_window: int | None = None, thought_noise: bool = True,
-                 own_thought_rows: bool = False):
+                 own_thought_rows: bool = False, draft_period: int | None = None):
+        self.draft_period = draft_period
         if think_window is not None and (think_positions not in (None, think_window) or not 1 <= think_window <= think):
             raise ValueError("a workspace holds between one and all thoughts, in as many positions")
         think_positions = think_window if think_window is not None else think_positions
@@ -376,7 +377,7 @@ class TextEnv:
                              shared_thoughts=not self.thought_noise and group > 1,
                              answer_noise=answer_noise, static_kv=self.static_kv and self.think_window is None, answer_pairs=answer_pairs,
                              think_window=self.think_window,
-                             noise_map=noise_map)
+                             noise_map=noise_map, draft_period=self.draft_period)
         return Rollout(prompts, ro.prompt_latents, ro.prompt_valid, ro.latents, ro.means, ro.noise, ro.tokens,
                        ro.valid, ro.rewards, ro.answers, ro.group, ro.valid.clone(), ro.think, ro.think_means,
                        ro.think_noise, self.think_positions, self.think_window, ro.prompt_tokens,

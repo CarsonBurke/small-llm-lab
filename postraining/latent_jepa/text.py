@@ -510,7 +510,7 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                     answer_noise: bool = True, static_kv: bool = False,
                     answer_pairs: bool = False, noise_map=None,
                     hide_thoughts: Tensor | None = None, think_window: int | None = None,
-                    shared_thoughts: bool = False) -> EpisodeRollout:
+                    shared_thoughts: bool = False, draft_period: int | None = None) -> EpisodeRollout:
     """Free-run each prompt ``group`` times (prompt-major rows): the prompt
     and its forced fences are encoder latents; every later latent is
     mu + s * eps, decoded by ``decoder`` and fed back (its encoding instead,
@@ -583,6 +583,9 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
     ``think_window``: a fixed workspace (``model.workspace_keep``): free thoughts in ring positions, every
     query reading the prompt and only the last ``think_window`` thoughts. Over dict caches, evicting each
     key that leaves, so a query's cost does not grow with the thought count. With ``think_window`` = ``slots`` it is the plain run.
+
+    ``draft_period`` (``drafts.DraftLayout``): each period's first two thinking slots feed the forced closers'
+    encodings instead of a drawn thought, so the free latents after them read as answer attempts.
 
     ``horizon`` (rows,): each row instead runs exactly its own number of
     answer slots (within its window), whatever is decoded, as the exact
@@ -712,6 +715,8 @@ def episode_rollout(model, decoder, episodes: Episodes, *, slots: int, max_answe
                 z = noise_map("thought", mu, scale, eps)
             if think_override is not None and bool(think_override[s]):
                 z = think_forced[:, s].float()
+            if draft_period is not None and s % draft_period < 2:
+                z = plain[:: share, cols.start + s % draft_period].float()
             prompt_latents[:, t], think_means[:, s] = z.repeat_interleave(share, 0), mu.repeat_interleave(share, 0)
             think_noise[:, s] = eps.repeat_interleave(share, 0)
             if dec is not None:

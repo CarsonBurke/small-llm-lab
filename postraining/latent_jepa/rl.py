@@ -202,6 +202,7 @@ from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
+from .drafts import DraftLayout, draft_answers, draft_q
 from .marginal import decoder_residual_map, direct_q, expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -318,6 +319,11 @@ def parse_args(argv=None):
     ap.add_argument("--noise-free-answers", type=int, metavar="N",
                     help="--actor-gradient direct with --group 1: answers at their means, one row per prompt, each "
                          "weighted by MaxRL's c at N rows of its q (N identical rows, run once)")
+    ap.add_argument("--draft-blocks", type=int, metavar="N", help="--draft-width's block count")
+    ap.add_argument("--draft-width", type=int, metavar="W",
+                    help="verified drafts (``drafts.py``): --think-slots N (2 + W), each block the closers and W free "
+                         "latents, with its own direct exact-match term. Takes --noise-free-answers; thoughts keep "
+                         "their noise unless --noise-free-thoughts")
     ap.add_argument("--decoder", type=Path, help="decoder stage final.pt (inverse-anchor checkpoints only)")
     ap.add_argument("--critic", type=Path, help="gate final.pt (the critic estimators and baselines)")
     ap.add_argument("--ungated-critic", action="store_true",
@@ -535,11 +541,18 @@ def parse_args(argv=None):
     if args.noise_free_answers is not None and (args.actor_gradient != "direct" or args.group != 1
                                                 or args.noise_free_answers < 2 or args.pairing != "off"
                                                 or args.thought_baseline != "level"
-                                                or (args.think_slots and not args.noise_free_thoughts)):
+                                                or (args.think_slots and not args.noise_free_thoughts and not args.draft_width)):
         ap.error("--noise-free-answers N >= 2 needs --actor-gradient direct, --group 1, no pairing or thought "
                  "baseline, and noise-free thoughts if any")
     if args.think_slots < 0:
         ap.error("--think-slots counts slots")
+    if (args.draft_blocks is None) != (args.draft_width is None):
+        ap.error("--draft-blocks and --draft-width come together")
+    if args.draft_width is not None and (
+            args.draft_blocks < 1 or args.draft_width < 1 or args.think_slots != DraftLayout(args.draft_blocks, args.draft_width).slots
+            or not args.noise_free_answers or not args.own_thought_rows or args.think_positions != 0 or args.gated_thoughts
+            or args.direct_sigma):
+        ap.error("drafts need --think-slots N (2 + W), --noise-free-answers, --own-thought-rows, --think-positions 0, and no gates or direct sigma")
     if args.think_positions is not None and args.arm != "latent":
         ap.error("--think-positions lays out the latent arm's thoughts")
     if args.think_slots and (args.estimator == "pathwise" or args.baseline in CRITIC_BASELINES or args.mask_score
@@ -1070,7 +1083,7 @@ def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Te
 
 def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, estimator, region, gold=None,
                  support=None, expected=None, advantage=None, behavior=None, clip=None, lattice=None,
-                 decoder_weight=None, direct_actor=False, direct_sigma=False, recorded=False) -> dict:
+                 decoder_weight=None, direct_actor=False, direct_sigma=False, recorded=False, drafts=None) -> dict:
     """``objective`` (minimized) and ``kl`` = mean per-latent
     KL(N(mu_old, sigma_old) || N(mu_new, sigma_new)) over valid latents (with
     its mean and scale parts), plus the decoded flip rate of the mean latent
@@ -1092,7 +1105,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
     diagnostics. ``direct_actor``: the actor's score term is replaced by the direct term of MaxRL's reparameterized
     gradient, c_i grad q_i at the rollout's noise, through each answer action's mean only, at the behavior prototypes.
     It omits a slot's effect through later slots and leaves sigma to no gradient (``direct_walk_probe``);
-    ``direct_sigma`` gives sigma the same term through sigma(h) eps, so the state-dependent scale follows J too."""
+    ``direct_sigma`` gives sigma the same term through sigma(h) eps, so the state-dependent scale follows J too.
+    ``drafts`` (layout, each block's coefficients): the same term for each block of thoughts (``drafts.py``)."""
     if behavior is not None and (estimator != "score" or lattice is None):
         raise ValueError("the sampled decoder trains under the score estimator, on its gold lattices")
     with torch.set_grad_enabled(estimator != "sft"):  # sft's objective is the gold pass; its KL here is a reading
@@ -1119,6 +1133,11 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
         if direct_actor:
             live = direct_q(mu, std if direct_sigma else std.detach(), ro, decoder if behavior is None else behavior, lattice, recorded)
             objective = -(decoder_weight.detach() * live.float()).mean()
+            if drafts is not None:
+                layout, weights = drafts
+                draft_decoder = decoder if behavior is None else behavior
+                for b, weight in enumerate(weights):
+                    objective = objective - (weight * draft_q(mu, std.detach(), ro, draft_decoder, lattice, layout, b).float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
         if behavior is not None:
@@ -1579,7 +1598,7 @@ def majority_correct(answers: list, target: str) -> float:
 
 def decide(arm: str, actor, decoder, std_head, env: TextEnv, episodes: Episodes, samples: int, seed: int,
            temperature: float | None = None, decode_sample: bool = False, value_head=None,
-           decoder_residual: float | None = None) -> dict:
+           decoder_residual: float | None = None, drafts: DraftLayout | None = None) -> dict:
     """Every prompt of ``episodes`` decided once deterministically (mean
     latents / greedy, the whole panel in one batch, as the earlier fork's
     outcomes were) and ``samples`` times from the training policy (the latent
@@ -1596,6 +1615,8 @@ def decide(arm: str, actor, decoder, std_head, env: TextEnv, episodes: Episodes,
                            "sampled_answers", "sampled_rewards", "sampled_lengths", "sampled_ended", "sampled_text")}
     if arm == "latent":
         det = env.rollout(actor, decoder, episodes)
+        if drafts is not None:
+            out["draft_answers"] = draft_answers(det, decoder, vocab, drafts)
     else:
         det = env.token_rollout(actor, episodes)
     runs = [(det, 1, False, 0, episodes)]
@@ -1839,11 +1860,12 @@ def main(argv=None):
     base, env = pre.model, pre.env
     if not isinstance(env, TextEnv):
         raise SystemExit("RL runs on DeepMind episodes (the one-pass plan)")
+    draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width)
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
         env = TextEnv(env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
                       think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
-                      own_thought_rows=args.own_thought_rows)
+                      own_thought_rows=args.own_thought_rows, draft_period=None if draft_layout is None else draft_layout.period)
         if len(env.train) != plain_pool:
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
@@ -1887,7 +1909,9 @@ def main(argv=None):
     if args.init_from is not None:
         parents["init"] = sha256_file(args.init_from)
         load_policy(args.init_from, actor, decoder, std_head, device)
-    if args.own_thought_rows:
+    if draft_layout is not None:
+        actor.predictor.add_draft_rows(env.thought_row_start(), draft_layout.row_offsets(device), draft_layout.period)
+    elif args.own_thought_rows:
         actor.predictor.add_thought_rows(args.think_slots, None if args.thought_row_init == "spread"
                                          else (env.thought_row_start(), 8))
     if args.gated_thoughts:
@@ -1932,6 +1956,8 @@ def main(argv=None):
                     "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
                     "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
+    if draft_layout is not None:
+        contract["think"]["drafts"] = draft_layout.contract()
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts
@@ -2044,14 +2070,20 @@ def main(argv=None):
             args.outcome_per_module, 0)
         decided = decide(args.arm, actor, decoder, std_head, env, episodes, args.bench_samples,
                          BENCH_SEED_DOMAIN + (args.seed << 32), args.temperature, args.reward == "marginal",
-                         value_head=value_head, decoder_residual=args.decoder_residual)
+                         value_head=value_head, decoder_residual=args.decoder_residual, drafts=draft_layout)
         metrics = bench_metrics(decided, episodes.answers)
+        if draft_layout is not None:
+            drafted = decided["draft_answers"]
+            for b in range(draft_layout.blocks):
+                metrics[f"draft_{b + 1}_accuracy"] = float(np.mean([d[b] == t for d, t in zip(drafted, episodes.answers)]))
+            metrics["emit_equals_last_draft"] = float(np.mean([d[-1] == a for d, a in zip(drafted, decided["answer"])]))
         name = f"dev_iter{it}" if split == "dev" else split
         with open(run.dir / f"outcomes_{name}.jsonl", "w") as f:
             for i in range(len(episodes)):
                 f.write(json.dumps({"module": episodes.modules[i], "question": episodes.questions[i],
                                     "target": episodes.answers[i], "answer": decided["answer"][i],
                                     "reward": float(decided["reward"][i]),
+                                    **({"drafts": decided["draft_answers"][i]} if draft_layout is not None else {}),
                                     "sampled_answers": decided["sampled_answers"][i],
                                     "sampled_rewards": decided["sampled_rewards"][i]}) + "\n")
         prefix = "bench" if split == "dev" else split
@@ -2162,9 +2194,12 @@ def main(argv=None):
             behavior.load_state_dict(decoder.state_dict())
         if args.reward == "marginal":
             lattice = env.answer_lattice(prompts, args.group, device)
+        # Noise-free answers: no noise at all, unless drafts keep their thoughts' (the answers then fed at their means).
+        free_rollout = args.noise_free_answers and (args.noise_free_thoughts or not args.draft_width)
         with torch.no_grad():
             if args.arm == "latent":
-                ro = env.rollout(actor, decoder, prompts, std=None if args.noise_free_answers else std_head,
+                ro = env.rollout(actor, decoder, prompts, std=None if free_rollout else std_head,
+                                 answer_noise=not args.noise_free_answers or free_rollout,
                                  generator=data, group=args.group,
                                  horizon=None if lattice is None else lattice.horizon,
                                  answer_pairs=args.pairing == "crn", noise_map=None if args.decoder_residual is None
@@ -2346,11 +2381,19 @@ def main(argv=None):
             tags["debug/rollout_replay_mean_gap"] = masked_mean(
                 (old[0] - ro.actions()[1]).norm(dim=-1) / old[1].square().sum(-1).sqrt(), action_valid)
             tags["debug/rollout_replay_max_gap"] = ((old[0] - ro.actions()[1]).abs() / old[1])[action_valid].max()
+            drafts = None
+            if draft_layout is not None:
+                with torch.no_grad():
+                    q = [draft_q(*old, ro, decoder if behavior is None else behavior, lattice, draft_layout, b)
+                         for b in range(draft_layout.blocks)]
+                N = args.noise_free_answers
+                drafts = draft_layout, [(N * repeated_maxrl_coefficients(x, N).decoder).float() for x in q]
+                tags |= {f"draft/q_{b + 1}": x.mean() for b, x in enumerate(q)}
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
                                     support, None, advantage, behavior, clip, lattice, decoder_weight,
-                                    args.actor_gradient == "direct", args.direct_sigma, args.decoder_residual is not None)
+                                    args.actor_gradient == "direct", args.direct_sigma, args.decoder_residual is not None or draft_layout is not None, drafts)
         else:
             action_valid = token_actions(ro)[1]
             with torch.no_grad():

@@ -286,6 +286,17 @@ class Transformer(nn.Module):
                                                              dtype=self.pos.dtype, generator=generator)
         self.pos = nn.Parameter(torch.cat([self.pos.data, added]), requires_grad=self.pos.requires_grad)
 
+    def add_draft_rows(self, start: int, offsets: Tensor, period: int) -> None:
+        """One table row per draft slot past the text's ``max_len``, a copy of text row ``start`` + its block offset,
+        where the zero-slot answer sits at a typical prompt. The first block's are exact; each later block's carry
+        fresh noise of the table's own scale, to tell the blocks apart."""
+        slots = offsets.shape[0]
+        added = self.pos.data[start + offsets]
+        generator = torch.Generator(device=self.pos.device).manual_seed(0)
+        noise = .02 * torch.randn(slots, self.pos.shape[1], device=self.pos.device, dtype=self.pos.dtype, generator=generator)
+        noise[:period] = 0
+        self.pos = nn.Parameter(torch.cat([self.pos.data, added + noise]), requires_grad=self.pos.requires_grad)
+
     def read_after(self, cols: slice | None) -> None:
         for block in self.blocks:
             block.reads_after = cols
