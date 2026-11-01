@@ -11,7 +11,7 @@ import itertools
 import pytest
 import torch
 
-from postraining.latent_jepa.maxrl import leave_one_out_products, maxrl_coefficients
+from postraining.latent_jepa.maxrl import leave_one_out_products, maxrl_coefficients, maxrl_objective, repeated_maxrl_coefficients
 from postraining.latent_jepa.rl import parse_args
 
 
@@ -164,3 +164,15 @@ def test_actor_is_its_weight_times_q_minus_a_level_free_of_q():
     r = torch.tensor([1.0, 0, 0, 0, 1, 1, 0, 0], dtype=torch.float64)
     torch.testing.assert_close(maxrl_coefficients(r, 4).level,
                                torch.tensor([0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.75, 0.75], dtype=torch.float64))
+
+
+def test_repeated_coefficients_match_identical_rows_and_differentiate_the_objective():
+    q = torch.tensor([.3, .0, .9], dtype=torch.float64)
+    n = 16
+    got = repeated_maxrl_coefficients(q, n)
+    full = maxrl_coefficients(q.repeat_interleave(n), n)
+    assert torch.equal(got.decoder, full.decoder[::n])
+    assert got.actor.abs().max() < 1e-12
+    x = q.clone().requires_grad_(True)
+    maxrl_objective(x.repeat_interleave(n), n).sum().backward()
+    assert torch.allclose(n * got.decoder, x.grad)

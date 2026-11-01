@@ -200,7 +200,8 @@ from .decode import DECODE_SCHEMA, EAGER_DECODE_SCHEMA
 from .gated_reader import GatedEnv, add_gates, frozen_writer, load_policy
 from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
-from .maxrl import PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients
+from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
+                    repeated_maxrl_coefficients)
 from .marginal import direct_q, expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -310,6 +311,11 @@ def parse_args(argv=None):
     ap.add_argument("--actor-gradient", choices=("score", "direct"), default="score",
                     help="direct: the actor follows MaxRL's direct answer gradient instead of the score term "
                          "(``latent_terms``), with --objective maxrl and --reward marginal")
+    ap.add_argument("--direct-sigma", action="store_true",
+                    help="--actor-gradient direct: the std head also takes c_i grad q_i through sigma(h) eps")
+    ap.add_argument("--noise-free-answers", type=int, metavar="N",
+                    help="--actor-gradient direct with --group 1: answers at their means, one row per prompt, each "
+                         "weighted by MaxRL's c at N rows of its q (N identical rows, run once)")
     ap.add_argument("--decoder", type=Path, help="decoder stage final.pt (inverse-anchor checkpoints only)")
     ap.add_argument("--critic", type=Path, help="gate final.pt (the critic estimators and baselines)")
     ap.add_argument("--ungated-critic", action="store_true",
@@ -519,6 +525,14 @@ def parse_args(argv=None):
     if args.actor_gradient == "direct" and (args.arm != "latent" or args.estimator != "score"
                                             or args.objective != "maxrl" or args.reward != "marginal"):
         ap.error("--actor-gradient direct needs the latent arm's score estimator, --objective maxrl and --reward marginal")
+    if args.direct_sigma and (args.actor_gradient != "direct" or args.noise_free_answers):
+        ap.error("--direct-sigma needs --actor-gradient direct and answer noise")
+    if args.noise_free_answers is not None and (args.actor_gradient != "direct" or args.group != 1
+                                                or args.noise_free_answers < 2 or args.pairing != "off"
+                                                or args.thought_baseline != "level"
+                                                or (args.think_slots and not args.noise_free_thoughts)):
+        ap.error("--noise-free-answers N >= 2 needs --actor-gradient direct, --group 1, no pairing or thought "
+                 "baseline, and noise-free thoughts if any")
     if args.think_slots < 0:
         ap.error("--think-slots counts slots")
     if args.think_positions is not None and args.arm != "latent":
@@ -556,7 +570,7 @@ def parse_args(argv=None):
         ap.error("--baseline value and q credit every valid action; --mask-score is the group baselines' option")
     if args.ungated_critic and args.critic is None:
         ap.error("--ungated-critic qualifies --critic")
-    if args.group < 2:
+    if args.group < 2 and args.noise_free_answers is None:
         ap.error("--group needs at least two attempts per prompt (the group baseline)")
     if args.iters is not None and args.plan_size is not None and args.plan_size <= (args.iters - 1) * args.prompts:
         ap.error("--plan-size must hold --iters batches of --prompts (the last may be partial)")
@@ -1051,7 +1065,7 @@ def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Te
 
 def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, estimator, region, gold=None,
                  support=None, expected=None, advantage=None, behavior=None, clip=None, lattice=None,
-                 decoder_weight=None, direct_actor=False) -> dict:
+                 decoder_weight=None, direct_actor=False, direct_sigma=False) -> dict:
     """``objective`` (minimized) and ``kl`` = mean per-latent
     KL(N(mu_old, sigma_old) || N(mu_new, sigma_new)) over valid latents (with
     its mean and scale parts), plus the decoded flip rate of the mean latent
@@ -1072,7 +1086,8 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
     (``score_objective``), and ``log_ratio`` is returned for the
     diagnostics. ``direct_actor``: the actor's score term is replaced by the direct term of MaxRL's reparameterized
     gradient, c_i grad q_i at the rollout's noise, through each answer action's mean only, at the behavior prototypes.
-    It omits a slot's effect through later slots and leaves sigma to no gradient (``direct_walk_probe``)."""
+    It omits a slot's effect through later slots and leaves sigma to no gradient (``direct_walk_probe``);
+    ``direct_sigma`` gives sigma the same term through sigma(h) eps, so the state-dependent scale follows J too."""
     if behavior is not None and (estimator != "score" or lattice is None):
         raise ValueError("the sampled decoder trains under the score estimator, on its gold lattices")
     with torch.set_grad_enabled(estimator != "sft"):  # sft's objective is the gold pass; its KL here is a reading
@@ -1097,7 +1112,7 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
         if advantage is None:
             advantage = group_advantage(ro.rewards, ro.group)[:, None]
         if direct_actor:
-            live = direct_q(mu, std.detach(), ro, decoder if behavior is None else behavior, lattice)
+            live = direct_q(mu, std if direct_sigma else std.detach(), ro, decoder if behavior is None else behavior, lattice)
             objective = -(decoder_weight.detach() * live.float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
@@ -1908,7 +1923,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder", "pairing", "thought_baseline", "plan_start")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
@@ -2142,7 +2157,8 @@ def main(argv=None):
             lattice = env.answer_lattice(prompts, args.group, device)
         with torch.no_grad():
             if args.arm == "latent":
-                ro = env.rollout(actor, decoder, prompts, std=std_head, generator=data, group=args.group,
+                ro = env.rollout(actor, decoder, prompts, std=None if args.noise_free_answers else std_head,
+                                 generator=data, group=args.group,
                                  horizon=None if lattice is None else lattice.horizon,
                                  answer_pairs=args.pairing == "crn")
             else:
@@ -2294,8 +2310,9 @@ def main(argv=None):
         tags = rollout_tags(shown, prompts, env.vocab.end_answer) | marginal_tags
         # MaxRL's coefficients read only the pool's success probabilities: computed (and their range
         # checked, a host read) here, while the device queue holds just the pool's telemetry.
-        maxrl = maxrl_coefficients(success, args.group) if args.estimator == "score" and args.objective == "maxrl" \
-            and args.pairing == "off" and baseline is None else None
+        maxrl = None if args.estimator != "score" or args.objective != "maxrl" or args.pairing != "off" or baseline is not None \
+            else repeated_maxrl_coefficients(success, args.noise_free_answers) if args.noise_free_answers \
+            else maxrl_coefficients(success, args.group)
         paired = paired_maxrl_coefficients(success, args.group, args.pairing) if args.pairing != "off" else \
             crossed_maxrl_coefficients(success, baseline, args.group) if baseline is not None else None
         gold = None
@@ -2325,7 +2342,7 @@ def main(argv=None):
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
                                     support, None, advantage, behavior, clip, lattice, decoder_weight,
-                                    args.actor_gradient == "direct")
+                                    args.actor_gradient == "direct", args.direct_sigma)
         else:
             action_valid = token_actions(ro)[1]
             with torch.no_grad():
@@ -2356,7 +2373,7 @@ def main(argv=None):
                 # Algorithm 1's conditional expectation given the latents: each row's trajectory
                 # coefficient N a_i = N c_i (q_i - m_i) on every action (the sum convention under
                 # trajectory_mean's row mean), and N c_i on its E[R | z] for the decoder.
-                decoder_weight = (args.group * maxrl.decoder).float()
+                decoder_weight = ((args.noise_free_answers or args.group) * maxrl.decoder).float()
                 per_group = maxrl.actor.view(-1, args.group)
                 tags.update({"maxrl/actor_coef_rms": (args.group * maxrl.actor).square().mean().sqrt(),
                              "maxrl/decoder_coef_mean": decoder_weight.mean(),

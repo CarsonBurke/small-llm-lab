@@ -111,6 +111,12 @@ def maxrl_coefficients(q: Tensor, group: int) -> MaxRL:
     return MaxRL(actor.reshape(-1), decoder.reshape(-1), any_success[:, 0], level.reshape(-1))
 
 
+def repeated_maxrl_coefficients(q: Tensor, samples: int) -> MaxRL:
+    """``maxrl_coefficients`` of ``samples`` identical rows of each q (B,), one row of each: a deterministic z, run once."""
+    full = maxrl_coefficients(q.repeat_interleave(samples), samples)
+    return MaxRL(full.actor[::samples], full.decoder[::samples], full.any_success, full.level[::samples])
+
+
 def maxrl_objective(q: Tensor, group: int) -> Tensor:
     """(G,) each group's F(q) = E_r[H_K - 1(K > 0) / N], float64, the
     objective whose derivatives in q are the decoder coefficients c_i
