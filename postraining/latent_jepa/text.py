@@ -115,6 +115,10 @@ class Ragged:
     def lengths(self) -> np.ndarray:
         return np.diff(self.offsets)
 
+    @classmethod
+    def concat(cls, a: "Ragged", b: "Ragged") -> "Ragged":
+        return cls(np.concatenate([a.flat, b.flat]), np.concatenate([a.offsets, a.offsets[-1] + b.offsets[1:]]))
+
     def take(self, index) -> "Ragged":
         index = np.asarray(index, dtype=np.int64)
         lengths = self.lengths[index]
@@ -152,6 +156,12 @@ class Episodes:
 
     def __len__(self) -> int:
         return len(self.questions)
+
+    def extended(self, other: "Episodes") -> "Episodes":
+        """This pool with ``other``'s rows after its own: this pool's indices keep their meaning."""
+        return Episodes(self.vocab, self.questions + other.questions, self.answers + other.answers, self.modules + other.modules,
+                        np.concatenate([self.gradable, other.gradable]), Ragged.concat(self.question_ids, other.question_ids),
+                        Ragged.concat(self.answer_ids, other.answer_ids))
 
     def select(self, index) -> "Episodes":
         index = np.asarray(index, dtype=np.int64)

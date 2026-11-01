@@ -183,6 +183,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
@@ -320,6 +321,8 @@ def parse_args(argv=None):
     ap.add_argument("--noise-free-answers", type=int, metavar="N",
                     help="--actor-gradient direct with --group 1: answers at their means, one row per prompt, each "
                          "weighted by MaxRL's c at N rows of its q (N identical rows, run once)")
+    ap.add_argument("--step-bank", type=Path, help="a ``build_step_bank`` directory: --step-share of each batch's rows pose its steps")
+    ap.add_argument("--step-share", type=float, help="--step-bank's share of each batch, replacing the plan's last rows in it")
     ap.add_argument("--draft-blocks", type=int, metavar="N", help="--draft-width's block count")
     ap.add_argument("--draft-width", type=int, metavar="W",
                     help="verified drafts (``drafts.py``): --think-slots N (2 + W), each block the closers and W free "
@@ -534,6 +537,8 @@ def parse_args(argv=None):
     if args.actor_gradient != "score" and (args.arm != "latent" or args.estimator != "score"
                                            or args.objective != "maxrl" or args.reward != "marginal"):
         ap.error("--actor-gradient direct or linear needs the latent arm's score estimator, --objective maxrl and --reward marginal")
+    if (args.step_bank is None) != (args.step_share is None) or (args.step_share is not None and not 0 < args.step_share < 1):
+        ap.error("--step-bank and --step-share go together, with a share in (0, 1)")
     if args.actor_gradient == "linear" and (args.think_slots or args.baseline != "group" or args.pairing != "off"
                                             or args.group < 2 or args.actor_epochs != 1):
         ap.error("--actor-gradient linear is the K = 0 group baseline's first epoch, on sampled rows")
@@ -1899,6 +1904,16 @@ def main(argv=None):
         critic_samples = gate["steps"] * gate["prompts"] * gate["group"]
     plan = make_plan(env.train, [env.corpus.splits[s] for s in ("dev", "sealed")], subset=args.plan_size,
                      seed=args.plan_seed, prefix=args.plan_prefix)
+    step_rows, step_order = 0, None
+    if args.step_bank is not None:
+        step_manifest = json.loads((args.step_bank / "manifest.json").read_text())
+        if step_manifest["corpus_manifest_sha256"] != env.corpus.manifest_sha256 or step_manifest["outputs"]["steps.parquet"]["sha256"] != sha256_file(args.step_bank / "steps.parquet"):
+            raise SystemExit(f"{args.step_bank}: not a bank of this corpus, or changed since built")
+        bank = Episodes.from_frame(env.vocab, pd.read_parquet(args.step_bank / "steps.parquet")).fitting(env.corpus.seq_len, env.corpus.slots + env.think_positions)
+        # Bank rows sit after the plan's pool, so the plan's indices and contract are the control's.
+        step_order = len(env.train) + np.random.default_rng([args.plan_seed, 0xBA]).permutation(len(bank))
+        step_rows = round(args.step_share * args.prompts)
+        env.train = env.train.extended(bank)
     passes = math.ceil(len(plan.indices) / args.prompts)
     explicit_iters = args.iters is not None
     if args.iters is None:
@@ -1941,6 +1956,7 @@ def main(argv=None):
                 "decode": DECODE_SCHEMA if env.static_kv else EAGER_DECODE_SCHEMA,
                 "model": pre.contract["config" if args.arm == "latent" else "token"],
                 "parents": parents, "critic_gate_pass": gate_pass, "prompt_plan": plan.contract(),
+                **({} if args.step_bank is None else {"step_bank": {"manifest_sha256": sha256_file(args.step_bank / "manifest.json"), "share": args.step_share, "rows_per_batch": step_rows, "size": len(step_order)}}),
                 "policy": std_head.contract() | {"std_lr": args.std_lr, "std_trained": args.estimator in STD_TRAINED,
                                                  "std_band": STD_BAND} if std_head is not None
                 else {"schema": "categorical_temperature/v1", "temperature": args.temperature},
@@ -2190,7 +2206,10 @@ def main(argv=None):
         the pool as its argmax decode reads, the rows' success
         probabilities, the marginal reward's tags). Under --reward marginal
         the rollout's rewards become E[R | z]."""
-        prompts = env.train.select(plan.indices[batch * args.prompts:(batch + 1) * args.prompts])
+        indices = plan.indices[batch * args.prompts:(batch + 1) * args.prompts]
+        if step_rows:
+            indices = np.concatenate([indices[:-step_rows], step_order[np.arange(batch * step_rows, (batch + 1) * step_rows) % len(step_order)]])
+        prompts = env.train.select(indices)
         data.manual_seed((args.seed << 32) + batch)
         # Every actor forward (rollout, replay, KL) runs in IEEE fp32
         # (``ACTOR_PRECISION``): the KL that matches step sizes across arms is

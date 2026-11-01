@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .build_step_bank import is_table_holdout
 from .chain_ceiling import Op, ask, parse, read_answer, show
 
 RANGE = range(-9, 10)
@@ -52,10 +53,13 @@ def main(argv=None):
     train = env.train.questions
     one_op = sum(isinstance(t := parse(q), Op) and isinstance(t.left, Fraction) and isinstance(t.right, Fraction) for q in train)
     small = sum(isinstance(t := parse(q), Op) and isinstance(t.left, Fraction) and isinstance(t.right, Fraction) and abs(t.left) < 10 and abs(t.right) < 10 and t.left.denominator == 1 and t.right.denominator == 1 for q in train)
+    held = np.array([is_table_holdout(q) for q, _, _ in rows])
     known = set(train)
     seen = np.array([q in known for q, _, _ in rows])
     summary = {"schema": "latent_primitive_table/v1", "sha256": digest, "train_prompts": len(train), "train_one_op": one_op, "train_small_int_one_op": small,
                "table_in_train": seen.mean(), "by_op": {o: right[ops == o].mean() for o in "+-*/"},
+               "table_holdout": right[held].mean(), "table_holdout_size": int(held.sum()), "table_rest": right[~held].mean(),
+               "holdout_by_op": {o: right[held & (ops == o)].mean() for o in "+-*/"},
                "in_train": right[seen].mean() if seen.any() else None, "not_in_train": right[~seen].mean(),
                "top_answers": {o: __import__("collections").Counter(str(a) for a, x in zip(got, ops) if x == o).most_common(8) for o in "+-*/"},
                "examples": [(q, str(a), show(v)) for (q, v, _), a in list(zip(rows, got))[::97]]}
