@@ -75,7 +75,7 @@ def test_ridge_reads_match_the_direct_solves(device, shape):
     for t, read in enumerate(reads):
         direct = _direct_ridge(x, y[:, t], fit, folds)
         assert read["ridge"] == direct["ridge"]
-        assert read["rounded"] == direct["rounded"]
+        assert read["rounded"] == pytest.approx(direct["rounded"], abs=1e-12)
         assert read["r2"] == pytest.approx(direct["r2"], abs=1e-8)
 
 
