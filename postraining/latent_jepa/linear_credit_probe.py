@@ -49,7 +49,7 @@ def probe(args, pre, plan, env, device, spec: str) -> dict:
             ro = env.rollout(actor, decoder, prompts, std=std, group=GROUP, horizon=lattice.horizon, generator=generator)
             q = expected_exact_match(decoder(ro.latents).float().log_softmax(-1), ro.valid, lattice).double().clamp(0, 1)
             sigma = latent_policy(actor, std, ro)[1]
-            mean = env.rollout(actor, decoder, prompts, std=None, answer_noise=False, group=1, horizon=single.horizon, generator=generator)
+            mean = env.rollout(actor, decoder, prompts, std=None, group=1, horizon=single.horizon, generator=generator)
         z = mean.latents.detach().requires_grad_(True)
         at_mean = expected_exact_match(decoder(z).float().log_softmax(-1), mean.valid, single)
         g, = torch.autograd.grad(at_mean.sum(), z)
