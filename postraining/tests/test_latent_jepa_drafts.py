@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+import pytest
 import torch
 
 from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q
@@ -177,3 +179,44 @@ def test_the_oracle_block_is_shared_across_a_group(tmp_path):
     first = ro.prompt_latents[:, cols][:, LAYOUT.latents(0)]
     assert torch.equal(first[0], first[1])
     assert first.shape[0] == 2 * len(PROMPTS)
+
+
+def test_closed_gates_zero_every_gate_and_restore_it():
+    from postraining.latent_jepa.draft_gate_read import closed_gates, gated_blocks
+
+    class Block(torch.nn.Module):
+        reads_after = slice(0, 1)
+
+        def __init__(self):
+            super().__init__()
+            self.gate_w = torch.nn.Parameter(torch.ones(2, 3))
+            self.gate_b = torch.nn.Parameter(torch.ones(2))
+
+    actor = torch.nn.Sequential(Block(), Block())
+    assert len(gated_blocks(actor)) == 2
+    with torch.inference_mode(), closed_gates(actor):
+        assert all(not b.gate_w.any() and not b.gate_b.any() for b in gated_blocks(actor))
+    assert all(b.gate_w.eq(1).all() and b.gate_b.eq(1).all() for b in gated_blocks(actor))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"))])
+def test_a_static_gated_rollout_matches_the_eager_one_across_prompt_lengths_and_k0(tmp_path, device):
+    model, decoder = latent_model()
+    model, decoder = model.eval().to(device), decoder.to(device)
+    add_gates(model, LAYOUT.period)
+    root = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    kwargs = dict(max_answer=6, think=LAYOUT.slots, think_positions=0, own_thought_rows=True, draft_period=LAYOUT.period)
+    eager, static = TextEnv(root, static_kv=False, **kwargs), TextEnv(root, static_kv=True, **kwargs)
+    model.predictor.add_draft_rows(1, LAYOUT.row_offsets(device), LAYOUT.period)
+    for block in model.predictor.blocks:
+        block.gate_b.data.fill_(.5)
+    plain_eager, plain_static = TextEnv(root, max_answer=6, static_kv=False), TextEnv(root, max_answer=6, static_kv=True)
+    panels = [PROMPTS, PROMPTS.select(np.arange(1)), PROMPTS]
+    assert len({len(q) for q in PROMPTS.questions}) > 1
+    with torch.no_grad():
+        for panel in panels:
+            a, b = (env.rollout(model, decoder, panel, std=None) for env in (eager, static))
+            assert a.answers == b.answers
+            assert torch.allclose(a.means, b.means, atol=1e-4) and torch.allclose(a.prompt_latents, b.prompt_latents, atol=1e-4)
+            a, b = (env.rollout(model, decoder, panel) for env in (plain_eager, plain_static))
+            assert a.answers == b.answers and torch.allclose(a.means, b.means, atol=1e-4)

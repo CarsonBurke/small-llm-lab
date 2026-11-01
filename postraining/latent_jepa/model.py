@@ -192,6 +192,16 @@ class Block(nn.Module):
         self.gate_w = nn.Parameter(torch.zeros(self.heads, d))
         self.gate_b = nn.Parameter(torch.zeros(self.heads))
 
+    def gated_step(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, earlier: Tensor) -> Tensor:
+        """``gated_attention`` of one query on a captured graph: ``earlier`` (keys,) is the decoder's buffer of the
+        query's earlier blocks, set before each replay, so one graph serves every prompt length and any closed read."""
+        reads = mask & earlier
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask & ~earlier)
+        seen = reads.any(-1, keepdim=True)
+        thoughts = seen * F.scaled_dot_product_attention(q, k, v, attn_mask=reads | ~seen)
+        g = (q * self.gate_w[None, :, None]).sum(-1, keepdim=True) + self.gate_b[None, :, None, None]
+        return out + g * thoughts
+
     def gated_attention(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, past: int) -> Tensor:
         cols, t = self.reads_after, q.shape[2]
         period = self.gate_period or cols.stop - cols.start
@@ -231,7 +241,9 @@ class Block(nn.Module):
                 v = torch.cat([cache["v"], v], 2)
             cache["k"], cache["v"] = k, v
         past = k.shape[2] - t
-        if self.reads_after is not None:
+        if isinstance(cache, StaticKV) and hasattr(self, "gate_w") and cache.owner_ref().stepping:
+            out = self.gated_step(q, k, v, mask, cache.owner_ref().earlier[:k.shape[2]])
+        elif self.reads_after is not None:
             out = self.gated_attention(q, k, v, mask, past)
         elif mask is not None:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)

@@ -1946,7 +1946,6 @@ def main(argv=None):
                                          else (env.thought_row_start(), 8))
     if args.gated_thoughts:
         add_gates(actor, None if draft_layout is None else draft_layout.period)
-        env.static_kv = False  # dict caches carry the gated attention
     if args.thought_writer is not None:
         parents["thought_writer"] = sha256_file(args.thought_writer)
         env = GatedEnv(env.corpus, env.max_answer, args.think_slots,

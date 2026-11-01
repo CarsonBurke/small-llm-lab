@@ -117,7 +117,7 @@ def derangement(n: int, seed: int) -> np.ndarray:
     return source
 
 
-def policy_at(pre, label: str, path: str, args, device):
+def policy_at(pre, label: str, path: str, args, device, refuse_drafts: bool = True):
     """(actor, std head, decoder, slots, decode_sample, iteration, digest) of a checkpoint."""
     base = pre.model
     decoder, _ = load_grader(None, base, device)
@@ -129,6 +129,8 @@ def policy_at(pre, label: str, path: str, args, device):
     contract = state["contract"]
     if contract["stage"] != "rl" or contract["arm"] != "latent" or contract["parents"]["pretrain"] != pre.digest:
         raise SystemExit(f"{label}: not a latent RL checkpoint of --pretrain")
+    if refuse_drafts and contract.get("think", {}).get("drafts") is not None:
+        raise SystemExit(f"{label}: this probe's rollouts lack the draft layout; use draft_gate_read")
     if contract.get("think", {}).get("thought_rows") == "own":
         drafts = contract["think"].get("drafts")
         if drafts is None:

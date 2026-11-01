@@ -97,6 +97,8 @@ class StaticDecoder:
         self.filled = 0
         self.fed = torch.zeros(rows, 1, cfg.latent_dim, dtype=p.dtype, device=p.device)
         self.positions = torch.zeros(rows, 1, dtype=torch.long, device=p.device)
+        self.earlier = torch.zeros(length, dtype=torch.bool, device=p.device)  # a gated step's earlier blocks
+        self.earlier_span, self.stepping = (0, 0), False
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, tuple[Tensor, Tensor]]] = {}
         self.pool = self.signature = self.side = None
 
@@ -136,8 +138,24 @@ class StaticDecoder:
     def _body(self, n: int) -> tuple[Tensor, Tensor]:
         """The step writing column ``n`` (``filled == n`` on entry)."""
         self.mask[:, n] = True
-        return self.model_ref().predict(self.fed, caches=self.layers, positions=self.positions,
-                                        mask=self.mask[:, None, None, :n + 1])
+        self.stepping = True
+        try:
+            return self.model_ref().predict(self.fed, caches=self.layers, positions=self.positions,
+                                            mask=self.mask[:, None, None, :n + 1])
+        finally:
+            self.stepping = False
+
+    def _set_earlier(self, n: int):
+        """The thought columns the query at column ``n`` reads through its gate: ``Block.gated_attention``'s rule."""
+        block = self.model_ref().predictor.blocks[0]
+        cols, span = getattr(block, "reads_after", None), (0, 0)
+        if cols is not None and n >= cols.start:
+            period = block.gate_period or cols.stop - cols.start
+            span = cols.start, min(cols.start + (n - cols.start) // period * period, cols.stop)
+        if span != self.earlier_span:
+            self.earlier[self.earlier_span[0]:self.earlier_span[1]] = False
+            self.earlier[span[0]:span[1]] = True
+            self.earlier_span = span
 
     def release(self):
         """Destroy the graphs now (outside any capture) and free their pool."""
@@ -190,6 +208,7 @@ class StaticDecoder:
             raise ValueError("the rollout ran past the decoder's columns")
         self.fed.copy_(fed)
         self.positions.copy_(positions)
+        self._set_earlier(n)
         if self.device.type != "cuda":
             out = self._body(n)
         else:
