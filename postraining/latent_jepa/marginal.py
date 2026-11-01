@@ -278,9 +278,24 @@ def expected_exact_match(logp: Tensor, valid: Tensor, lattice: AnswerLattice) ->
     return _ExpectedExactMatch.apply(logp, valid, lattice, torch.is_grad_enabled() and logp.requires_grad)
 
 
-def direct_q(mu: torch.Tensor, sigma: torch.Tensor, ro, decoder, lattice) -> torch.Tensor:
-    """(B,) q differentiable in the answer's (mu, sigma) at the rollout's own noise, every input to the replay held."""
-    z = mu[:, ro.think:] + sigma[:, ro.think:] * ro.noise
+def decoder_residual_map(decoder, alpha: float, generator: torch.Generator):
+    """A rollout ``noise_map``: z = mu + alpha (c_v - E_p[c]), v ~ decoder(mu). State-dependent and among the likely
+    tokens' prototypes, it vanishes where the decoder is sure."""
+    def explore(kind, mu, scale, eps):
+        p = decoder(mu).float().softmax(-1)
+        v = torch.multinomial(p, 1, generator=generator)[:, 0]
+        return mu + alpha * (decoder.prototypes[v] - p @ decoder.prototypes)
+
+    return explore
+
+
+def direct_q(mu: torch.Tensor, sigma: torch.Tensor, ro, decoder, lattice, recorded: bool = False) -> torch.Tensor:
+    """(B,) q differentiable in the answer's (mu, sigma) at the rollout's own noise, every input to the replay held.
+    ``recorded``: the rollout's residual z - mu held instead (a ``noise_map``'s, which isn't sigma eps), through mu only."""
+    z = mu[:, ro.think:] + (ro.latents - ro.means if recorded else sigma[:, ro.think:] * ro.noise)
+    if recorded and torch.is_grad_enabled() and float(((mu[:, ro.think:].detach() - ro.means) / sigma[:, ro.think:]
+                                                        * ro.valid[..., None]).abs().max()) > .1:
+        raise ValueError("the replayed answer means differ from the rollout's")
     if torch.is_grad_enabled():  # the update's; a no_grad reading after the step sits at moved weights
         # In noise scales: 15785 reached .017 with its mean replay gap at 5e-5; a wrong replay is of order 1.
         gap = float(((z.detach() - ro.latents) / sigma[:, ro.think:] * ro.valid[..., None]).abs().max())

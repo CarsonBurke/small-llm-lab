@@ -202,7 +202,7 @@ from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
-from .marginal import direct_q, expected_exact_match
+from .marginal import decoder_residual_map, direct_q, expected_exact_match
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
 from .q_target import TARGETS as Q_TARGETS, q_loss
@@ -313,6 +313,8 @@ def parse_args(argv=None):
                          "(``latent_terms``), with --objective maxrl and --reward marginal")
     ap.add_argument("--direct-sigma", action="store_true",
                     help="--actor-gradient direct: the std head also takes c_i grad q_i through sigma(h) eps")
+    ap.add_argument("--decoder-residual", type=float, metavar="ALPHA",
+                    help="--actor-gradient direct at think 0: answers explore by marginal.decoder_residual_map, not sigma eps")
     ap.add_argument("--noise-free-answers", type=int, metavar="N",
                     help="--actor-gradient direct with --group 1: answers at their means, one row per prompt, each "
                          "weighted by MaxRL's c at N rows of its q (N identical rows, run once)")
@@ -527,6 +529,9 @@ def parse_args(argv=None):
         ap.error("--actor-gradient direct needs the latent arm's score estimator, --objective maxrl and --reward marginal")
     if args.direct_sigma and (args.actor_gradient != "direct" or args.noise_free_answers):
         ap.error("--direct-sigma needs --actor-gradient direct and answer noise")
+    if args.decoder_residual is not None and (args.actor_gradient != "direct" or args.think_slots or args.direct_sigma
+                                              or args.noise_free_answers or not args.decoder_residual > 0):
+        ap.error("--decoder-residual needs a positive alpha, --actor-gradient direct, think 0, and answer noise off the other flags")
     if args.noise_free_answers is not None and (args.actor_gradient != "direct" or args.group != 1
                                                 or args.noise_free_answers < 2 or args.pairing != "off"
                                                 or args.thought_baseline != "level"
@@ -1065,7 +1070,7 @@ def decode_terms(decoder, behavior, ro: Rollout) -> tuple[torch.Tensor, torch.Te
 
 def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, estimator, region, gold=None,
                  support=None, expected=None, advantage=None, behavior=None, clip=None, lattice=None,
-                 decoder_weight=None, direct_actor=False, direct_sigma=False) -> dict:
+                 decoder_weight=None, direct_actor=False, direct_sigma=False, recorded=False) -> dict:
     """``objective`` (minimized) and ``kl`` = mean per-latent
     KL(N(mu_old, sigma_old) || N(mu_new, sigma_new)) over valid latents (with
     its mean and scale parts), plus the decoded flip rate of the mean latent
@@ -1112,7 +1117,7 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
         if advantage is None:
             advantage = group_advantage(ro.rewards, ro.group)[:, None]
         if direct_actor:
-            live = direct_q(mu, std if direct_sigma else std.detach(), ro, decoder if behavior is None else behavior, lattice)
+            live = direct_q(mu, std if direct_sigma else std.detach(), ro, decoder if behavior is None else behavior, lattice, recorded)
             objective = -(decoder_weight.detach() * live.float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
@@ -1573,7 +1578,8 @@ def majority_correct(answers: list, target: str) -> float:
 
 
 def decide(arm: str, actor, decoder, std_head, env: TextEnv, episodes: Episodes, samples: int, seed: int,
-           temperature: float | None = None, decode_sample: bool = False, value_head=None) -> dict:
+           temperature: float | None = None, decode_sample: bool = False, value_head=None,
+           decoder_residual: float | None = None) -> dict:
     """Every prompt of ``episodes`` decided once deterministically (mean
     latents / greedy, the whole panel in one batch, as the earlier fork's
     outcomes were) and ``samples`` times from the training policy (the latent
@@ -1600,7 +1606,8 @@ def decide(arm: str, actor, decoder, std_head, env: TextEnv, episodes: Episodes,
             tokens_gen = torch.Generator(device=device).manual_seed(DECODE_SEED_DOMAIN + seed + c) \
                 if decode_sample else None
             sam = env.rollout(actor, decoder, part, std=std_head, generator=gen, group=samples,
-                              decode_generator=tokens_gen)
+                              decode_generator=tokens_gen, noise_map=None if decoder_residual is None
+                              else decoder_residual_map(decoder, decoder_residual, gen))
         else:
             sam = env.token_rollout(actor, part, temperature=temperature, generator=gen, group=samples)
         runs.append((sam, samples, True, start, part))
@@ -1923,7 +1930,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
@@ -2037,7 +2044,7 @@ def main(argv=None):
             args.outcome_per_module, 0)
         decided = decide(args.arm, actor, decoder, std_head, env, episodes, args.bench_samples,
                          BENCH_SEED_DOMAIN + (args.seed << 32), args.temperature, args.reward == "marginal",
-                         value_head=value_head)
+                         value_head=value_head, decoder_residual=args.decoder_residual)
         metrics = bench_metrics(decided, episodes.answers)
         name = f"dev_iter{it}" if split == "dev" else split
         with open(run.dir / f"outcomes_{name}.jsonl", "w") as f:
@@ -2160,7 +2167,8 @@ def main(argv=None):
                 ro = env.rollout(actor, decoder, prompts, std=None if args.noise_free_answers else std_head,
                                  generator=data, group=args.group,
                                  horizon=None if lattice is None else lattice.horizon,
-                                 answer_pairs=args.pairing == "crn")
+                                 answer_pairs=args.pairing == "crn", noise_map=None if args.decoder_residual is None
+                                 else decoder_residual_map(decoder if behavior is None else behavior, args.decoder_residual, data))
             else:
                 ro = env.token_rollout(actor, prompts, temperature=args.temperature, generator=data, group=args.group)
         # Under --reward marginal the pool tags and samples read each latent's argmax up to its first
@@ -2342,7 +2350,7 @@ def main(argv=None):
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
                 return latent_terms(actor, std_head, critic, decoder, ro, old, target, args.estimator, region, gold,
                                     support, None, advantage, behavior, clip, lattice, decoder_weight,
-                                    args.actor_gradient == "direct", args.direct_sigma)
+                                    args.actor_gradient == "direct", args.direct_sigma, args.decoder_residual is not None)
         else:
             action_valid = token_actions(ro)[1]
             with torch.no_grad():

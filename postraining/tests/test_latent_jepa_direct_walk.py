@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from postraining.latent_jepa.direct_walk_probe import direct_q
+from postraining.latent_jepa.marginal import decoder_residual_map
 from postraining.latent_jepa.env import TextEnv
 from postraining.latent_jepa.marginal import expected_exact_match
 from postraining.latent_jepa.rl import latent_policy, latent_terms
@@ -73,3 +74,18 @@ def test_direct_actor_trains_the_mean_and_the_prototypes_take_only_the_decoded_t
     d_b = torch.autograd.grad(plain["objective"], list(decoder.parameters()), allow_unused=True)
     for a, b in zip(d_a, d_b):
         assert (a is None and b is None) or torch.equal(a, b)
+
+
+def test_decoder_residual_vanishes_where_the_decoder_is_sure_and_is_centered():
+    class D(torch.nn.Module):
+        prototypes = torch.eye(3) * 4.0
+
+        def forward(self, z):
+            return z @ self.prototypes.T
+
+    gen = torch.Generator().manual_seed(0)
+    explore = decoder_residual_map(D(), .5, gen)
+    sure = torch.tensor([[50.0, 0.0, 0.0]])
+    assert torch.allclose(explore("answer", sure, None, None), sure, atol=1e-5)
+    mu = torch.zeros(20000, 3)
+    assert (explore("answer", mu, None, None) - mu).mean(0).abs().max() < .05
