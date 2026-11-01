@@ -71,14 +71,14 @@ def probe(pre, env, device, args, spec: str) -> dict:
         for at in range(0, len(table), 256):
             ro = env.rollout(actor, decoder, episodes.select(np.arange(at, min(at + 256, len(table)))))
             answers += ro.answers
-            states.append(latent_policy(actor, std, ro, states=True)[2][:, ro.think].float().cpu())
+            states.append(latent_policy(actor, std, ro, states=True)[2][:, 0].float().cpu())
     x = torch.cat(states).numpy().astype(np.float64)
     ops = np.array([c[1] for c in table])
     a, b, result = (np.array([c[i] for c in table], float) for i in (2, 3, 4))
     held = np.array([is_table_holdout(c[0]) for c in table])
     right = np.array([read_answer(s) == Fraction(c[4]) for s, c in zip(answers, table)])
     rng = np.random.default_rng(0)
-    report = {"sha256": digest, "iteration": 0 if path == "parent" else None, "state_dim": x.shape[1], "ops": {}}
+    report = {"sha256": digest, "state_dim": x.shape[1], "ops": {}}
     for o in "+-*":
         m = ops == o
         fit = ~held[m]
