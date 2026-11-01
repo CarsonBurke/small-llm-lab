@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q
+from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares
 from postraining.latent_jepa.env import TextEnv
 from postraining.latent_jepa.gated_reader import add_gates
 from postraining.latent_jepa.marginal import expected_exact_match
@@ -220,3 +220,8 @@ def test_a_static_gated_rollout_matches_the_eager_one_across_prompt_lengths_and_
             assert torch.allclose(a.means, b.means, atol=1e-4) and torch.allclose(a.prompt_latents, b.prompt_latents, atol=1e-4)
             a, b = (env.rollout(model, decoder, panel) for env in (plain_eager, plain_static))
             assert a.answers == b.answers and torch.allclose(a.means, b.means, atol=1e-4)
+
+
+def test_a_block_is_paid_for_what_earlier_blocks_missed():
+    shares = residual_shares([torch.tensor([.5, 1.]), torch.tensor([.5, 0.]), torch.tensor([1., 1.])])
+    assert torch.allclose(torch.stack(shares), torch.tensor([[1., 1.], [.5, 0.], [.25, 0.]]))

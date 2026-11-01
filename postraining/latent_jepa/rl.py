@@ -203,7 +203,7 @@ from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
-from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q
+from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares
 from .marginal import decoder_residual_map, direct_q, expected_exact_match, linear_control, linear_credit
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -326,6 +326,8 @@ def parse_args(argv=None):
     ap.add_argument("--draft-blocks", type=int, metavar="N", help="--draft-width's block count")
     ap.add_argument("--oracle-first-draft", action="store_true",
                     help="drafts: gold answers in the first block, uncredited (``drafts.OracleDraftEnv``). The reader's positive control; its panels are contaminated by design")
+    ap.add_argument("--draft-credit", choices=("full", "residual"), default="full",
+                    help="drafts: each block's credit whole, or scaled by the chance every earlier block missed (``drafts.residual_shares``)")
     ap.add_argument("--draft-width", type=int, metavar="W",
                     help="verified drafts (``drafts.py``): --think-slots N (2 + W), each block the closers and W free "
                          "latents, with its own direct exact-match term. Takes --noise-free-answers; thoughts keep "
@@ -1987,7 +1989,7 @@ def main(argv=None):
                     "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if draft_layout is not None:
-        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft}
+        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "credit": args.draft_credit}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts
@@ -2421,7 +2423,8 @@ def main(argv=None):
                          for b in range(draft_layout.blocks)]
                 N = args.noise_free_answers
                 # The oracle's block wrote nothing, so it takes no credit.
-                drafts = draft_layout, [None if args.oracle_first_draft and b == 0 else (N * repeated_maxrl_coefficients(x, N).decoder).float()
+                shares = residual_shares(q) if args.draft_credit == "residual" else [1.0] * len(q)
+                drafts = draft_layout, [None if args.oracle_first_draft and b == 0 else (shares[b] * N * repeated_maxrl_coefficients(x, N).decoder).float()
                                         for b, x in enumerate(q)]
                 tags |= {f"draft/q_{b + 1}": x.mean() for b, x in enumerate(q)}
             def terms_fn():

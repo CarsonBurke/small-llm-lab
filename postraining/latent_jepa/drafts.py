@@ -65,6 +65,13 @@ def draft_q(mu: Tensor, sigma: Tensor, ro, decoder, lattice, layout: DraftLayout
     return expected_exact_match(decoder(z).float().log_softmax(-1), valid, lattice)
 
 
+def residual_shares(q: list[Tensor]) -> list[Tensor]:
+    """Each block's share of its prompt's credit: the chance that every earlier block missed, so a block is paid for what
+    the blocks before it did not already get. The first block's share is one."""
+    missed = torch.cat([torch.ones_like(q[0])[None], 1 - torch.stack(q[:-1])]).cumprod(0)
+    return list(missed)
+
+
 def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | None]]:
     """Each row's parsed answer per block, each latent decoded by argmax as the emitted answer's projection is."""
     thoughts = ro.prompt_latents[:, think_columns(ro.prompt_latents.shape[1], ro.think)]
