@@ -68,6 +68,7 @@ def main(argv=None):
     ap.add_argument("--checkpoint", action="append", required=True, help="label=path")
     ap.add_argument("--per-module", type=int, default=256)
     ap.add_argument("--chunk", type=int, default=1024)
+    ap.add_argument("--deployed-std", type=float, help="an oracle checkpoint read with block 0 the policy's own answer at this std (0: its mean), no gold")
     args = ap.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=False)
     device = torch.device("cuda")
@@ -81,9 +82,10 @@ def main(argv=None):
         layout = DraftLayout(drafts["blocks"], drafts["width"])
         actor, _, decoder, slots, _, iteration, digest = policy_at(pre, label, path, args, device, refuse_drafts=False)
         common = dict(think=slots, think_positions=contract.get("positions", 0), own_thought_rows=True, thought_noise=False)
-        env = (OracleDraftEnv(corpus, pre.env.max_answer, layout=layout, reliability=drafts.get("oracle_reliability", 1.), near_miss=drafts.get("oracle_near_miss", False), own_foil=drafts.get("oracle_own_foil", False), **common) if drafts.get("oracle_first")
+        env = (OracleDraftEnv(corpus, pre.env.max_answer, layout=layout, reliability=drafts.get("oracle_reliability", 1.), near_miss=drafts.get("oracle_near_miss", False), own_foil=drafts.get("oracle_own_foil", False),
+                              deployed=args.deployed_std is not None, own_std=args.deployed_std or 0., **common) if drafts.get("oracle_first")
                else TextEnv(corpus, pre.env.max_answer, draft_period=layout.period, **common))
-        report = {"path": path, "sha256": digest, "iteration": iteration, "contaminated": bool(drafts.get("oracle_first"))}
+        report = {"path": path, "sha256": digest, "iteration": iteration, "contaminated": bool(drafts.get("oracle_first")) and args.deployed_std is None, "deployed_std": args.deployed_std}
         for split in ("dev", "sealed"):
             episodes = corpus.splits[split].fitting_as_bytes(corpus.seq_len, corpus.slots + env.think_positions).panel(args.per_module, 0)
             foreign = donors(np.array(episodes.modules))

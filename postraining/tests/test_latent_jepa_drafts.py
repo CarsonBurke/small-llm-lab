@@ -296,3 +296,21 @@ def test_drawn_views_keep_answers_and_the_length_limit():
     assert drawn.answers == PROMPTS.answers and drawn.modules == PROMPTS.modules
     assert all(len(q) <= max(map(len, PROMPTS.questions)) for q in drawn.questions)
     assert drawn.questions == drawn_views(PROMPTS, 3, max(map(len, PROMPTS.questions))).questions
+
+
+def test_a_deployed_block_never_reads_gold(tmp_path):
+    root = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    env = OracleDraftEnv(root, max_answer=6, think=LAYOUT.slots, think_positions=0, own_thought_rows=True, layout=LAYOUT, static_kv=False,
+                         reliability=1., deployed=True, own_std=0., thought_noise=False)
+    gold = [*map(int, PROMPTS.answer_ids[0])]
+    assert list(env.candidate(PROMPTS, 0, ["77"] * len(PROMPTS))) == list(PROMPTS.vocab.encode_batch(["77"])[0]) != gold
+    assert not len(env.candidate(PROMPTS, 0, [None] * len(PROMPTS)))
+
+
+def test_specialist_shares_pay_one_block_per_module():
+    from postraining.latent_jepa.drafts import specialist_shares
+
+    shares = specialist_shares(["a", "b", "a"], 3, "cpu")
+    assert torch.equal(sum(shares), torch.ones(3))
+    assert torch.equal(shares[0] * shares[0], shares[0])
+    assert all(s[0] == s[2] for s in shares)

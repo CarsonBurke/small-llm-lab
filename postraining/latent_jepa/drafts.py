@@ -22,7 +22,6 @@ from .marginal import expected_exact_match
 from .text import episode_rollout, parse_answer, think_columns
 
 CLOSERS = 2
-OWN_FOIL_STD = .1
 
 
 @dataclass(frozen=True)
@@ -75,6 +74,12 @@ def residual_shares(q: list[Tensor]) -> list[Tensor]:
     return list(missed)
 
 
+def specialist_shares(modules: list[str], blocks: int, device) -> list[Tensor]:
+    """Each block's share of a row's credit: one for the block its module hashes to, zero for the rest."""
+    owner = torch.tensor([zlib.crc32(m.encode()) % blocks for m in modules], device=device)
+    return [(owner == b).float() for b in range(blocks)]
+
+
 def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | None]]:
     """Each row's parsed answer per block, each latent decoded by argmax as the emitted answer's projection is."""
     thoughts = ro.prompt_latents[:, think_columns(ro.prompt_latents.shape[1], ro.think)]
@@ -97,13 +102,16 @@ class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
     can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
-    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, own_foil: bool = False, **kwargs):
+    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, own_foil: bool = False, deployed: bool = False, own_std: float = .1, **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
         self.layout, self.reliability, self.near_miss, self.own_foil = layout, reliability, near_miss, own_foil
+        self.deployed, self.own_std = deployed, own_std  # deployed: block 0 is the policy's own answer and gold is never read
 
     def candidate(self, prompts, i: int, own: list[str | None] | None = None) -> list[int]:
         """Prompt ``i``'s block 0 answer ids, the choice fixed by its question: gold, or a wrong answer: the policy's own
         (``own``), a near miss, or another of its module's."""
+        if self.deployed:
+            return prompts.vocab.encode_batch([own[i] or ""])[0]
         question, gold = prompts.questions[i], prompts.answers[i]
         drawn = zlib.crc32(question.encode())
         if drawn / 2 ** 32 < self.reliability:
@@ -123,9 +131,9 @@ class OracleDraftEnv(TextEnv):
         device = next(model.parameters()).device
         part = self.layout.latents(0)
         own = None
-        if self.own_foil:
+        if self.own_foil or self.deployed:
             seed = zlib.crc32(prompts.questions[0].encode())
-            own = episode_rollout(model, decoder, prompts, slots=self.corpus.slots, max_answer=self.max_answer, noise_scale=OWN_FOIL_STD,
+            own = episode_rollout(model, decoder, prompts, slots=self.corpus.slots, max_answer=self.max_answer, noise_scale=self.own_std,
                                   generator=torch.Generator(device=device).manual_seed(seed)).answers
         gold = [[*self.candidate(prompts, i, own), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
         tokens = torch.full((len(gold), self.layout.width), prompts.vocab.pad, device=device)

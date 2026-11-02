@@ -204,7 +204,7 @@ from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
 from .prompt_view_gate import drawn_views
-from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares
+from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares, specialist_shares
 from .marginal import decoder_residual_map, direct_q, expected_exact_match, linear_control, linear_credit
 from .model import PrototypeDecoder, padded_layout
 from .optim import SCHEMA as NORMUON_SCHEMA, NorMuon, split_parameters
@@ -332,7 +332,7 @@ def parse_args(argv=None):
     ap.add_argument("--oracle-near-miss", action="store_true", help="--oracle-reliability's wrong answers: gold with one digit changed")
     ap.add_argument("--oracle-own-foil", action="store_true", help="--oracle-reliability's wrong answers: the policy's own sampled wrong answer")
     ap.add_argument("--prompt-views", action="store_true", help="each training row draws an answer-preserving rewrite of its question (``prompt_view_gate.views``); panels are unchanged")
-    ap.add_argument("--draft-credit", choices=("full", "residual"), default="full",
+    ap.add_argument("--draft-credit", choices=("full", "residual", "specialist"), default="full",
                     help="drafts: each block's credit whole, or scaled by the chance every earlier block missed (``drafts.residual_shares``)")
     ap.add_argument("--draft-width", type=int, metavar="W",
                     help="verified drafts (``drafts.py``): --think-slots N (2 + W), each block the closers and W free "
@@ -2432,7 +2432,8 @@ def main(argv=None):
                          for b in range(draft_layout.blocks)]
                 N = args.noise_free_answers
                 # The oracle's block wrote nothing, so it takes no credit.
-                shares = residual_shares(q) if args.draft_credit == "residual" else [1.0] * len(q)
+                shares = (residual_shares(q) if args.draft_credit == "residual" else
+                          specialist_shares(prompts.modules, len(q), device) if args.draft_credit == "specialist" else [1.0] * len(q))
                 drafts = draft_layout, [None if args.oracle_first_draft and b == 0 else (shares[b] * N * repeated_maxrl_coefficients(x, N).decoder).float()
                                         for b, x in enumerate(q)]
                 tags |= {f"draft/q_{b + 1}": x.mean() for b, x in enumerate(q)}
