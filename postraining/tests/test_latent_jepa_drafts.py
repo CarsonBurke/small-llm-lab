@@ -250,3 +250,13 @@ def test_an_unreliable_oracle_holds_a_wrong_answer_of_the_module_and_is_fixed_by
     wrong = [never.candidate(prompts, i) for i in range(len(prompts))]
     assert all(w != g for w, g in zip(wrong, gold))
     assert wrong == [never.candidate(prompts, i) for i in range(len(prompts))]
+
+
+def test_a_near_miss_changes_one_digit_and_keeps_the_shape():
+    from postraining.latent_jepa.drafts import near_miss
+
+    for drawn in range(200):
+        for answer in ("-120", "7", "3/14", "0.5"):
+            changed = near_miss(answer, drawn)
+            assert len(changed) == len(answer) and sum(a != b for a, b in zip(answer, changed)) == 1
+    assert near_miss("True", 3) is None

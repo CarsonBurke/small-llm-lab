@@ -328,6 +328,7 @@ def parse_args(argv=None):
                     help="drafts: gold answers in the first block, uncredited (``drafts.OracleDraftEnv``). The reader's positive control; its panels are contaminated by design")
     ap.add_argument("--oracle-reliability", type=float, default=1.,
                     help="--oracle-first-draft: the share of prompts whose first block is gold; the rest hold a same-module wrong answer")
+    ap.add_argument("--oracle-near-miss", action="store_true", help="--oracle-reliability's wrong answers: gold with one digit changed")
     ap.add_argument("--draft-credit", choices=("full", "residual"), default="full",
                     help="drafts: each block's credit whole, or scaled by the chance every earlier block missed (``drafts.residual_shares``)")
     ap.add_argument("--draft-width", type=int, metavar="W",
@@ -1885,7 +1886,7 @@ def main(argv=None):
     draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width)
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
-        layout_kwargs = {"layout": draft_layout, "reliability": args.oracle_reliability} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
+        layout_kwargs = {"layout": draft_layout, "reliability": args.oracle_reliability, "near_miss": args.oracle_near_miss} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
         env = (OracleDraftEnv if args.oracle_first_draft else TextEnv)(
             env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
             think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
@@ -1991,7 +1992,7 @@ def main(argv=None):
                     "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if draft_layout is not None:
-        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "oracle_reliability": args.oracle_reliability, "credit": args.draft_credit}
+        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "oracle_reliability": args.oracle_reliability, "oracle_near_miss": args.oracle_near_miss, "credit": args.draft_credit}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts

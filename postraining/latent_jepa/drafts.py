@@ -82,13 +82,23 @@ def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | No
     return [[parse_answer(vocab, ids[b][r]) for b in range(layout.blocks)] for r in range(thoughts.shape[0])]
 
 
+def near_miss(answer: str, drawn: int) -> str | None:
+    """``answer`` with one digit changed, chosen by ``drawn``, never a new leading zero; None without a digit to change."""
+    digits = [i for i, c in enumerate(answer) if c.isdigit()]
+    if not digits:
+        return None
+    at = digits[drawn % len(digits)]
+    choices = [d for d in "0123456789" if d != answer[at] and (d != "0" or at != digits[0] or len(digits) == 1)]
+    return answer[:at] + choices[(drawn >> 8) % len(choices)] + answer[at + 1:]
+
+
 class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
     can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
-    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., **kwargs):
+    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
-        self.layout, self.reliability = layout, reliability
+        self.layout, self.reliability, self.near_miss = layout, reliability, near_miss
 
     def candidate(self, prompts, i: int) -> list[int]:
         """Prompt ``i``'s block 0 answer ids, fixed by its question: gold, or a wrong answer of its module."""
@@ -96,6 +106,8 @@ class OracleDraftEnv(TextEnv):
         drawn = zlib.crc32(question.encode())
         if drawn / 2 ** 32 < self.reliability:
             return [*map(int, prompts.answer_ids[i])]
+        if self.near_miss and (changed := near_miss(gold, drawn)) is not None:
+            return prompts.vocab.encode_batch([changed])[0]
         pool = self.by_module[prompts.modules[i]]
         for at in range(drawn, drawn + len(pool)):
             j = int(pool[at % len(pool)])
