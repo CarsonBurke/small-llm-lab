@@ -314,3 +314,8 @@ def test_specialist_shares_pay_one_block_per_module():
     assert torch.equal(sum(shares), torch.ones(3))
     assert torch.equal(shares[0] * shares[0], shares[0])
     assert all(s[0] == s[2] for s in shares)
+
+
+def test_a_reversed_layout_records_its_target():
+    assert DraftLayout(5, 18, True).contract()["reversed"]
+    assert not DraftLayout(5, 18).contract()["reversed"]

@@ -1,4 +1,4 @@
-"""Do specialist blocks beat K=0 on the modules they are paid for (CUDA; queue through mlq)?
+"""Do draft blocks beat K=0, on all prompts and on the modules hashed to them (CUDA; queue through mlq)?
 
 Joins a ``--draft-credit specialist`` run's bench outcomes, which hold each prompt's per-block answers, with a K=0 checkpoint
 read deterministically on the same panel. A prompt's specialist is the block its module hashes to."""
@@ -56,6 +56,9 @@ def main(argv=None):
         report = {"n": len(rows), "k0": k0.mean(), "emit": emit.mean(), "specialist": specialist.mean(), "any_correct": right.max(1).mean(),
                   "specialist_minus_k0": paired(specialist, k0, rng), "emit_minus_k0": paired(emit, k0, rng),
                   "emit_minus_specialist": paired(emit, specialist, rng),
+                  "by_block_minus_k0": [paired(right[:, b], k0, rng) for b in range(blocks)],
+                  "rescue_given_k0_wrong": right[k0 == 0].mean(0).tolist(),
+                  "any_rescue_given_k0_wrong": right[k0 == 0].max(1).mean(),
                   "owner_vs_other": [[right[owner == b, b].mean(), right[owner != b, b].mean()] for b in range(blocks)],
                   "identical": np.mean([len(set(r["drafts"])) == 1 for r in rows]),
                   "by_block_owned_minus_k0": [paired(right[owner == b, b], k0[owner == b], rng) for b in range(blocks)]}

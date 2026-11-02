@@ -28,6 +28,7 @@ CLOSERS = 2
 class DraftLayout:
     blocks: int
     width: int
+    reversed: bool = False  # each block writes its answer's text backwards
 
     def __post_init__(self):
         if self.blocks < 1 or self.width < 1:
@@ -51,7 +52,7 @@ class DraftLayout:
         return torch.arange(self.slots, device=device) % self.period
 
     def contract(self) -> dict:
-        return {"blocks": self.blocks, "width": self.width, "closers": CLOSERS}
+        return {"blocks": self.blocks, "width": self.width, "closers": CLOSERS, "reversed": self.reversed}
 
 
 def draft_q(mu: Tensor, sigma: Tensor, ro, decoder, lattice, layout: DraftLayout, block: int) -> Tensor:
@@ -85,7 +86,8 @@ def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | No
     thoughts = ro.prompt_latents[:, think_columns(ro.prompt_latents.shape[1], ro.think)]
     with torch.no_grad():
         ids = [decoder(thoughts[:, layout.latents(b)]).argmax(-1).cpu().tolist() for b in range(layout.blocks)]
-    return [[parse_answer(vocab, ids[b][r]) for b in range(layout.blocks)] for r in range(thoughts.shape[0])]
+    answers = [[parse_answer(vocab, ids[b][r]) for b in range(layout.blocks)] for r in range(thoughts.shape[0])]
+    return [[a and a[::-1] for a in row] for row in answers] if layout.reversed else answers
 
 
 def near_miss(answer: str, drawn: int) -> str | None:

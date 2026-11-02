@@ -79,7 +79,7 @@ def main(argv=None):
     for label, path in (c.split("=", 1) for c in args.checkpoint):
         contract = torch.load(path, map_location="cpu", weights_only=False)["contract"]["think"]
         drafts = contract["drafts"]
-        layout = DraftLayout(drafts["blocks"], drafts["width"])
+        layout = DraftLayout(drafts["blocks"], drafts["width"], drafts.get("reversed", False))
         actor, _, decoder, slots, _, iteration, digest = policy_at(pre, label, path, args, device, refuse_drafts=False)
         common = dict(think=slots, think_positions=contract.get("positions", 0), own_thought_rows=True, thought_noise=False)
         env = (OracleDraftEnv(corpus, pre.env.max_answer, layout=layout, reliability=drafts.get("oracle_reliability", 1.), near_miss=drafts.get("oracle_near_miss", False), own_foil=drafts.get("oracle_own_foil", False),

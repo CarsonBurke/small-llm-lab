@@ -332,6 +332,8 @@ def parse_args(argv=None):
     ap.add_argument("--oracle-near-miss", action="store_true", help="--oracle-reliability's wrong answers: gold with one digit changed")
     ap.add_argument("--oracle-own-foil", action="store_true", help="--oracle-reliability's wrong answers: the policy's own sampled wrong answer")
     ap.add_argument("--prompt-views", action="store_true", help="each training row draws an answer-preserving rewrite of its question (``prompt_view_gate.views``); panels are unchanged")
+    ap.add_argument("--draft-target", choices=("forward", "reversed"), default="forward",
+                    help="drafts: each block's credit on the gold answer, or on its text reversed (emit stays forward)")
     ap.add_argument("--draft-credit", choices=("full", "residual", "specialist"), default="full",
                     help="drafts: each block's credit whole, or scaled by the chance every earlier block missed (``drafts.residual_shares``)")
     ap.add_argument("--draft-width", type=int, metavar="W",
@@ -568,7 +570,7 @@ def parse_args(argv=None):
     if (args.draft_blocks is None) != (args.draft_width is None):
         ap.error("--draft-blocks and --draft-width come together")
     if args.draft_width is not None and (
-            args.draft_blocks < 1 or args.draft_width < 1 or args.think_slots != DraftLayout(args.draft_blocks, args.draft_width).slots
+            args.draft_blocks < 1 or args.draft_width < 1 or args.think_slots != DraftLayout(args.draft_blocks, args.draft_width, args.draft_target == "reversed").slots
             or not args.noise_free_answers or not args.own_thought_rows or args.think_positions != 0 or args.direct_sigma):
         ap.error("drafts need --think-slots N (2 + W), --noise-free-answers, --own-thought-rows, --think-positions 0, and no direct sigma")
     if args.oracle_first_draft and (args.draft_width is None or not args.gated_thoughts or not args.noise_free_thoughts):
@@ -1155,12 +1157,12 @@ def latent_terms(actor, std_head, critic, decoder, ro: Rollout, old, target, est
             live = direct_q(mu, std if direct_sigma else std.detach(), ro, decoder if behavior is None else behavior, lattice, recorded)
             objective = -(decoder_weight.detach() * live.float()).mean()
             if drafts is not None:
-                layout, weights = drafts
+                layout, weights, draft_lattice = drafts
                 draft_decoder = decoder if behavior is None else behavior
                 for b, weight in enumerate(weights):
                     if weight is None:
                         continue
-                    objective = objective - (weight * draft_q(mu, std.detach(), ro, draft_decoder, lattice, layout, b).float()).mean()
+                    objective = objective - (weight * draft_q(mu, std.detach(), ro, draft_decoder, draft_lattice, layout, b).float()).mean()
         else:
             objective = score_objective(log_ratio, advantage, m, clip)
             if control is not None:
@@ -1886,7 +1888,7 @@ def main(argv=None):
     base, env = pre.model, pre.env
     if not isinstance(env, TextEnv):
         raise SystemExit("RL runs on DeepMind episodes (the one-pass plan)")
-    draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width)
+    draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width, args.draft_target == "reversed")
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
         layout_kwargs = {"layout": draft_layout, "reliability": args.oracle_reliability, "near_miss": args.oracle_near_miss, "own_foil": args.oracle_own_foil} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
@@ -2427,15 +2429,16 @@ def main(argv=None):
             tags["debug/rollout_replay_max_gap"] = ((old[0] - ro.actions()[1]).abs() / old[1])[action_valid].max()
             drafts = None
             if draft_layout is not None:
+                draft_lattice = env.lattices([a[::-1] for a in prompts.answers for _ in range(args.group)], device) if draft_layout.reversed else lattice
                 with torch.no_grad():
-                    q = [draft_q(*old, ro, decoder if behavior is None else behavior, lattice, draft_layout, b)
+                    q = [draft_q(*old, ro, decoder if behavior is None else behavior, draft_lattice, draft_layout, b)
                          for b in range(draft_layout.blocks)]
                 N = args.noise_free_answers
                 # The oracle's block wrote nothing, so it takes no credit.
                 shares = (residual_shares(q) if args.draft_credit == "residual" else
                           specialist_shares(prompts.modules, len(q), device) if args.draft_credit == "specialist" else [1.0] * len(q))
                 drafts = draft_layout, [None if args.oracle_first_draft and b == 0 else (shares[b] * N * repeated_maxrl_coefficients(x, N).decoder).float()
-                                        for b, x in enumerate(q)]
+                                        for b, x in enumerate(q)], draft_lattice
                 tags |= {f"draft/q_{b + 1}": x.mean() for b, x in enumerate(q)}
             def terms_fn():
                 # ``advantage`` is bound below, once the critic's values of this batch exist.
