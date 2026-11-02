@@ -6,10 +6,12 @@ through that block's own means, with every input held, so credit reaches a thoug
 through no recorded latent. It omits each slot's effect on later slots, as the answer's direct term does. Inside the one
 replay pass, a query's attention still sends gradient to the keys and values it reads, as every answer query's does.
 
-``OracleDraftEnv``: the reader's positive control. The first block's latents are the encoder's for the gold answer."""
+``OracleDraftEnv``: the reader's controls. The first block's latents are the encoder's for the gold answer; below full
+reliability, on the other prompts, for a same-module wrong gold answer, so copying blindly earns only the reliability."""
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 
 import torch
@@ -84,14 +86,27 @@ class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
     can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
-    def __init__(self, *args, layout: DraftLayout, **kwargs):
+    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
-        self.layout = layout
+        self.layout, self.reliability = layout, reliability
+
+    def candidate(self, prompts, i: int) -> list[int]:
+        """Prompt ``i``'s block 0 answer ids, fixed by its question: gold, or a wrong answer of its module."""
+        question, gold = prompts.questions[i], prompts.answers[i]
+        drawn = zlib.crc32(question.encode())
+        if drawn / 2 ** 32 < self.reliability:
+            return [*map(int, prompts.answer_ids[i])]
+        pool = self.by_module[prompts.modules[i]]
+        for at in range(drawn, drawn + len(pool)):
+            j = int(pool[at % len(pool)])
+            if self.train.answers[j] != gold:
+                return [*map(int, self.train.answer_ids[j])]
+        raise ValueError(f"module {prompts.modules[i]} has one answer")
 
     def rollout(self, model, decoder, prompts, *, group: int = 1, **kwargs):
         device = next(model.parameters()).device
         part = self.layout.latents(0)
-        gold = [[*map(int, prompts.answer_ids[i]), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
+        gold = [[*self.candidate(prompts, i), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
         tokens = torch.full((len(gold), self.layout.width), prompts.vocab.pad, device=device)
         for i, row in enumerate(gold):
             tokens[i, :len(row)] = torch.tensor(row, device=device)

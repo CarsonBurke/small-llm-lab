@@ -81,7 +81,7 @@ def main(argv=None):
         layout = DraftLayout(drafts["blocks"], drafts["width"])
         actor, _, decoder, slots, _, iteration, digest = policy_at(pre, label, path, args, device, refuse_drafts=False)
         common = dict(think=slots, think_positions=contract.get("positions", 0), own_thought_rows=True, thought_noise=False)
-        env = (OracleDraftEnv(corpus, pre.env.max_answer, layout=layout, **common) if drafts.get("oracle_first")
+        env = (OracleDraftEnv(corpus, pre.env.max_answer, layout=layout, reliability=drafts.get("oracle_reliability", 1.), **common) if drafts.get("oracle_first")
                else TextEnv(corpus, pre.env.max_answer, draft_period=layout.period, **common))
         report = {"path": path, "sha256": digest, "iteration": iteration, "contaminated": bool(drafts.get("oracle_first"))}
         for split in ("dev", "sealed"):

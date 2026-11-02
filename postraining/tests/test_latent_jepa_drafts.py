@@ -237,3 +237,16 @@ def test_a_crossing_makes_the_runner_up_win_by_the_margin():
     after = moved @ weights.T
     assert after.argmax(-1).tolist() == [1, 0]
     assert torch.allclose(after.topk(2, -1).values[:, 0] - after.topk(2, -1).values[:, 1], torch.tensor([.1, .1]), atol=1e-5)
+
+
+def test_an_unreliable_oracle_holds_a_wrong_answer_of_the_module_and_is_fixed_by_the_question(tmp_path):
+    root = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    kwargs = dict(max_answer=6, think=LAYOUT.slots, think_positions=0, own_thought_rows=True, layout=LAYOUT, static_kv=False)
+    prompts = OracleDraftEnv(root, **kwargs).train
+    prompts = prompts.select(np.arange(min(len(prompts), 32)))
+    always, never = OracleDraftEnv(root, reliability=1., **kwargs), OracleDraftEnv(root, reliability=0., **kwargs)
+    gold = [[*map(int, prompts.answer_ids[i])] for i in range(len(prompts))]
+    assert [always.candidate(prompts, i) for i in range(len(prompts))] == gold
+    wrong = [never.candidate(prompts, i) for i in range(len(prompts))]
+    assert all(w != g for w, g in zip(wrong, gold))
+    assert wrong == [never.candidate(prompts, i) for i in range(len(prompts))]
