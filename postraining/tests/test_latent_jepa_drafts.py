@@ -225,3 +225,15 @@ def test_a_static_gated_rollout_matches_the_eager_one_across_prompt_lengths_and_
 def test_a_block_is_paid_for_what_earlier_blocks_missed():
     shares = residual_shares([torch.tensor([.5, 1.]), torch.tensor([.5, 0.]), torch.tensor([1., 1.])])
     assert torch.allclose(torch.stack(shares), torch.tensor([[1., 1.], [.5, 0.], [.25, 0.]]))
+
+
+def test_a_crossing_makes_the_runner_up_win_by_the_margin():
+    from postraining.latent_jepa.draft_branch_gate import crossing
+
+    weights = torch.tensor([[1., 0.], [0., 1.], [-1., -1.]])
+    z = torch.tensor([[2., 1.], [.2, 3.]])
+    logits = z @ weights.T
+    moved = crossing(z, weights, logits, logits.topk(2, -1).indices[:, 1], margin=.1)
+    after = moved @ weights.T
+    assert after.argmax(-1).tolist() == [1, 0]
+    assert torch.allclose(after.topk(2, -1).values[:, 0] - after.topk(2, -1).values[:, 1], torch.tensor([.1, .1]), atol=1e-5)
