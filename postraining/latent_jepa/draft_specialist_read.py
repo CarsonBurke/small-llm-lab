@@ -37,7 +37,7 @@ def main(argv=None):
     pre = load_pretrained(args.pretrain, device, arm="latent")
     corpus = pre.env.corpus
     actor, _, decoder, slots, _, iteration, digest = policy_at(pre, "k0", str(args.k0), args, device)
-    env = TextEnv(corpus, pre.env.max_answer, think=slots, thought_noise=False)
+    env = TextEnv(corpus, pre.env.max_answer, think=slots)
     summary = {"schema": SCHEMA, "pretrain": pre.digest, "k0": {"path": str(args.k0), "sha256": digest, "iteration": iteration}}
     rng = np.random.default_rng(0)
     for split, name in OUTCOMES.items():
