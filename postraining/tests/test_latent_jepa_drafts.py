@@ -260,3 +260,19 @@ def test_a_near_miss_changes_one_digit_and_keeps_the_shape():
             changed = near_miss(answer, drawn)
             assert len(changed) == len(answer) and sum(a != b for a, b in zip(answer, changed)) == 1
     assert near_miss("True", 3) is None
+
+
+def test_an_own_foil_block_holds_the_policys_wrong_answer(tmp_path):
+    root = corpus(fake_corpus(tmp_path / "c"), slots=0)
+    env = OracleDraftEnv(root, max_answer=6, think=LAYOUT.slots, think_positions=0, own_thought_rows=True, layout=LAYOUT, static_kv=False,
+                         reliability=0., own_foil=True, thought_noise=False)
+    assert env.candidate(PROMPTS, 0, ["9" + PROMPTS.answers[0]] * len(PROMPTS)) == PROMPTS.vocab.encode_batch(["9" + PROMPTS.answers[0]])[0]
+    assert env.candidate(PROMPTS, 0, [PROMPTS.answers[0]] * len(PROMPTS)) != [*map(int, PROMPTS.answer_ids[0])]
+    model, decoder = latent_model()
+    model.eval()
+    add_gates(model, LAYOUT.period)
+    model.predictor.add_draft_rows(1, LAYOUT.row_offsets(), LAYOUT.period)
+    with torch.no_grad():
+        first = env.rollout(model, decoder, PROMPTS, std=None, answer_noise=True)
+        second = env.rollout(model, decoder, PROMPTS, std=None, answer_noise=True)
+    assert torch.equal(first.prompt_latents, second.prompt_latents)

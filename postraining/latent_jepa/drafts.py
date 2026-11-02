@@ -19,9 +19,10 @@ from torch import Tensor
 
 from .env import TextEnv
 from .marginal import expected_exact_match
-from .text import parse_answer, think_columns
+from .text import episode_rollout, parse_answer, think_columns
 
 CLOSERS = 2
+OWN_FOIL_STD = .1
 
 
 @dataclass(frozen=True)
@@ -96,17 +97,20 @@ class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
     can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
-    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, **kwargs):
+    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, own_foil: bool = False, **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
-        self.layout, self.reliability, self.near_miss = layout, reliability, near_miss
+        self.layout, self.reliability, self.near_miss, self.own_foil = layout, reliability, near_miss, own_foil
 
-    def candidate(self, prompts, i: int) -> list[int]:
-        """Prompt ``i``'s block 0 answer ids, fixed by its question: gold, or a wrong answer of its module."""
+    def candidate(self, prompts, i: int, own: list[str | None] | None = None) -> list[int]:
+        """Prompt ``i``'s block 0 answer ids, the choice fixed by its question: gold, or a wrong answer: the policy's own
+        (``own``), a near miss, or another of its module's."""
         question, gold = prompts.questions[i], prompts.answers[i]
         drawn = zlib.crc32(question.encode())
         if drawn / 2 ** 32 < self.reliability:
             return [*map(int, prompts.answer_ids[i])]
-        if self.near_miss and (changed := near_miss(gold, drawn)) is not None:
+        if own is not None and own[i] is not None and own[i] != gold:
+            return prompts.vocab.encode_batch([own[i]])[0]
+        if (self.near_miss or own is not None) and (changed := near_miss(gold, drawn)) is not None:
             return prompts.vocab.encode_batch([changed])[0]
         pool = self.by_module[prompts.modules[i]]
         for at in range(drawn, drawn + len(pool)):
@@ -118,7 +122,12 @@ class OracleDraftEnv(TextEnv):
     def rollout(self, model, decoder, prompts, *, group: int = 1, **kwargs):
         device = next(model.parameters()).device
         part = self.layout.latents(0)
-        gold = [[*self.candidate(prompts, i), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
+        own = None
+        if self.own_foil:
+            seed = zlib.crc32(prompts.questions[0].encode())
+            own = episode_rollout(model, decoder, prompts, slots=self.corpus.slots, max_answer=self.max_answer, noise_scale=OWN_FOIL_STD,
+                                  generator=torch.Generator(device=device).manual_seed(seed)).answers
+        gold = [[*self.candidate(prompts, i, own), prompts.vocab.end_answer][:self.layout.width] for i in range(len(prompts))]
         tokens = torch.full((len(gold), self.layout.width), prompts.vocab.pad, device=device)
         for i, row in enumerate(gold):
             tokens[i, :len(row)] = torch.tensor(row, device=device)
