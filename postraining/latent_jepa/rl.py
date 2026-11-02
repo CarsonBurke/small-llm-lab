@@ -203,6 +203,7 @@ from .env import Rollout, TextEnv, load_pretrained
 from .gate import load_grader
 from .maxrl import (PAIRINGS, cross_rows, crossed_maxrl_coefficients, maxrl_coefficients, paired_maxrl_coefficients,
                     repeated_maxrl_coefficients)
+from .prompt_view_gate import drawn_views
 from .drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares
 from .marginal import decoder_residual_map, direct_q, expected_exact_match, linear_control, linear_credit
 from .model import PrototypeDecoder, padded_layout
@@ -330,6 +331,7 @@ def parse_args(argv=None):
                     help="--oracle-first-draft: the share of prompts whose first block is gold; the rest hold a same-module wrong answer")
     ap.add_argument("--oracle-near-miss", action="store_true", help="--oracle-reliability's wrong answers: gold with one digit changed")
     ap.add_argument("--oracle-own-foil", action="store_true", help="--oracle-reliability's wrong answers: the policy's own sampled wrong answer")
+    ap.add_argument("--prompt-views", action="store_true", help="each training row draws an answer-preserving rewrite of its question (``prompt_view_gate.views``); panels are unchanged")
     ap.add_argument("--draft-credit", choices=("full", "residual"), default="full",
                     help="drafts: each block's credit whole, or scaled by the chance every earlier block missed (``drafts.residual_shares``)")
     ap.add_argument("--draft-width", type=int, metavar="W",
@@ -1990,7 +1992,7 @@ def main(argv=None):
                     "target_kl", "kl_stop",
                     "retries", "critic_lr", "critic_steps", "critic_warmup", "replay", "seed", "support_mask",
                     "baseline", "objective", "actor_gradient", "mask_score", "q_credit", "cull_drop", "plateau_delta", "plateau_window", "train_encoder",
-                    "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
+                    "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual", "prompt_views")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if draft_layout is not None:
         contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "oracle_reliability": args.oracle_reliability, "oracle_near_miss": args.oracle_near_miss, "oracle_own_foil": args.oracle_own_foil, "credit": args.draft_credit}
@@ -2212,6 +2214,7 @@ def main(argv=None):
     if culled is not None:
         raise SystemExit(f"{run.dir}: culled at iteration {culled}; a culled run does not resume")
     clip = (args.clip_low, args.clip_high) if args.surrogate == "clipped" else None
+    longest_question = max(map(len, env.train.questions)) if args.prompt_views else None
 
     def collect(batch: int):
         """Plan batch ``batch``'s pool from the current policy, with its noise
@@ -2223,6 +2226,8 @@ def main(argv=None):
         if step_rows:
             indices = np.concatenate([indices[:-step_rows], step_order[np.arange(batch * step_rows, (batch + 1) * step_rows) % len(step_order)]])
         prompts = env.train.select(indices)
+        if args.prompt_views:
+            prompts = drawn_views(prompts, batch, longest_question)
         data.manual_seed((args.seed << 32) + batch)
         # Every actor forward (rollout, replay, KL) runs in IEEE fp32
         # (``ACTOR_PRECISION``): the KL that matches step sizes across arms is

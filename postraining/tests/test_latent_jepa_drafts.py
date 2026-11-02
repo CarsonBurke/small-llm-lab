@@ -276,3 +276,23 @@ def test_an_own_foil_block_holds_the_policys_wrong_answer(tmp_path):
         first = env.rollout(model, decoder, PROMPTS, std=None, answer_noise=True)
         second = env.rollout(model, decoder, PROMPTS, std=None, answer_noise=True)
     assert torch.equal(first.prompt_latents, second.prompt_latents)
+
+
+def test_prompt_views_preserve_numbers_and_operations():
+    from postraining.latent_jepa.prompt_view_gate import plurality, views
+
+    got = views("Calculate 3 + 4*5.")
+    assert got[0] == "Calculate 3 + 4*5." and len(got) == len(set(got)) > 3
+    assert all("3" in v and "4" in v and "5" in v and "+" in v and "*" in v for v in got)
+    assert "What is 3 + 4*5?" in got and "Calculate 3 + 4 * 5." in got and "Calculate 3+4*5." in got
+    assert views("Solve 0 = 59*u for u.")[0] == "Solve 0 = 59*u for u."
+    assert plurality(["1", "2", "2"]) == "2" and plurality(["1", "2"]) == "1" and plurality([None, "2"]) == "2" and plurality([None]) is None
+
+
+def test_drawn_views_keep_answers_and_the_length_limit():
+    from postraining.latent_jepa.prompt_view_gate import drawn_views
+
+    drawn = drawn_views(PROMPTS, 3, max(map(len, PROMPTS.questions)))
+    assert drawn.answers == PROMPTS.answers and drawn.modules == PROMPTS.modules
+    assert all(len(q) <= max(map(len, PROMPTS.questions)) for q in drawn.questions)
+    assert drawn.questions == drawn_views(PROMPTS, 3, max(map(len, PROMPTS.questions))).questions
