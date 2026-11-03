@@ -44,3 +44,30 @@ def test_student_learns_a_direction_set_by_a_region_not_a_line():
     assert linear < .6
     with torch.no_grad():
         assert abs(1 - float(cosine_loss(student(x[val]), t[val])) - max(curve)) < 1e-5
+
+
+def test_student_output_size_is_its_targets():
+    # A one-column target would broadcast through the cosine against any fixed output size.
+    for d in (1, 3):
+        x, t = torch.randn(40, 5), torch.randn(40, d)
+        student, _ = fit_student(x, t, torch.arange(30), torch.arange(30, 40), torch.Generator().manual_seed(0), epochs=1)
+        assert student(x).shape == (40, d)
+
+
+def test_student_fits_a_region_at_the_runs_shape_and_budget():
+    # The run's row count, widths, folds and default fit arguments; the direction flips with a region of one projection.
+    torch.manual_seed(0)
+    rows = 245760
+    x = torch.randn(rows, 128).half()
+    across = torch.nn.functional.normalize(torch.randn(128), dim=0)
+    direction = torch.nn.functional.normalize(torch.randn(64), dim=0)
+    t = (((x.float() @ across).abs() > .7).float()[:, None] * 2 - 1) * direction
+    fold = torch.arange(rows) // (32 * 32) % 4
+    train, val = torch.nonzero(fold != 3).squeeze(1), torch.nonzero(fold == 3).squeeze(1)
+    student, curve = fit_student(x, t, train, val, torch.Generator().manual_seed(0))
+    assert max(curve) > .9
+    design = torch.cat([x.float(), torch.ones(rows, 1)], 1)
+    w = torch.linalg.lstsq(design[train], t[train]).solution
+    assert 1 - float(cosine_loss(design[val] @ w, t[val])) < .6
+    with torch.no_grad():
+        assert abs(1 - float(cosine_loss(student(x[val]), t[val])) - max(curve)) < 1e-5

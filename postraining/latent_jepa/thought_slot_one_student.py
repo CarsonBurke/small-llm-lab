@@ -4,10 +4,10 @@
 Frozen K = 100 policy. The bank is FM8's, rebuilt from the same plan batches, seeds and permutation draws. Its rows'
 slot 1 states are kept, 32 per prompt, and each gets the readout's direction from the bank's other three chunk folds:
 cross-fit, so a row never looks itself up. A student MLP is fit to those directions by cosine on three folds and stopped
-on the fourth; the null student is the same fit to the null bank's directions. At inference it is one 512 x 1024 x 64
-product per row at slot 1, against a 64-nearest search over 7680 states. Reads are FM8's 1024 sealed q_mid prompts and
-its unselected sealed and dev panels, on FM8's seeds, so plain and row8 repeat FM8's reads. Reading rule: NOTES.md
-2026-11-02."""
+on the fourth; the null student is the same fit, from the same initial weights, to the null bank's directions. At
+inference it is one 128 x 1024 x 64 product per row at slot 1, against a 64-nearest search over 7680 states. Reads are
+FM8's 1024 sealed q_mid prompts and its unselected sealed and dev panels, on FM8's seeds, so plain and row8 repeat FM8's
+reads. Reading rule: NOTES.md 2026-11-02."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ PANEL_CELLS = ("plain", "row8", "student")
 class Student(torch.nn.Module):
     """A direction for slot 1's draw from the row's state: standardized, one hidden layer."""
 
-    def __init__(self, mean: torch.Tensor, scale: torch.Tensor, width: int = WIDTH, out: int = 64):
+    def __init__(self, mean: torch.Tensor, scale: torch.Tensor, out: int, width: int = WIDTH):
         super().__init__()
         self.register_buffer("mean", mean.float())
         self.register_buffer("scale", scale.float())
@@ -65,7 +65,7 @@ def fit_student(x: torch.Tensor, t: torch.Tensor, train: torch.Tensor, val: torc
                 epochs: int = 40, batch: int = 4096, lr: float = 1e-3, weight_decay: float = 1e-2, log=None) -> tuple[Student, list[float]]:
     """A student fit on rows ``train``, kept at its best held-out cosine on rows ``val``; the per-epoch held-out cosines."""
     fit = x[train].float()
-    student = Student(fit.mean(0), fit.std(0).clamp(min=1e-6)).to(x.device)
+    student = Student(fit.mean(0), fit.std(0).clamp(min=1e-6), t.shape[-1]).to(x.device)
     opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=weight_decay)
     best, state, curve = -2.0, None, []
     for epoch in range(epochs):
@@ -80,7 +80,7 @@ def fit_student(x: torch.Tensor, t: torch.Tensor, train: torch.Tensor, val: torc
             held = 1 - float(cosine_loss(student(x[val]), t[val]))
         curve.append(held)
         if log is not None:
-            log(epoch, held, float(loss))
+            log(epoch, held, loss.item())
         if held > best:
             best, state = held, {k: v.clone() for k, v in student.state_dict().items()}
     student.load_state_dict(state)
@@ -203,6 +203,7 @@ def main(argv=None):
         def log(epoch, held, loss, s=s):
             events.writer.add_scalar(f"student{s}/held_out_cosine", held, epoch)
             events.writer.add_scalar(f"student{s}/last_batch_loss", loss, epoch)
+        torch.manual_seed(SEED_DOMAIN - 5)  # the module init draws from the global generator, which nothing else here seeds
         students[s], curves[s] = fit_student(rows_h, targets[s], train, val, torch.Generator(device=device).manual_seed(SEED_DOMAIN - 4), log=log)
         students[s].eval()
         events.progress(f"student{s}", 1, time.perf_counter() - started, 1)
