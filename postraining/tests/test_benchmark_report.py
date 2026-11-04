@@ -239,6 +239,66 @@ def test_render_benchmark_report_marks_prefix_sourced_chips():
     assert report.count('class="tok tok-eos prefix"') == 16
 
 
+def _latent_payload(projections) -> dict[str, object]:
+    """The panel with each attempt's think span one latent chip, as the
+    latent arm writes it: the chip's text is a label, ``latent_projection``
+    the per-thought record."""
+    payload = _payload()
+    for attempt, projection in zip(payload["attempts"], projections):
+        segments = attempt["emitted_segments"]
+        attempt["emitted_segments"] = [
+            segments[1],
+            {"kind": "special", "role": "latent", "text": "3 latent thoughts", "source": "policy"},
+            *segments[3:],
+        ]
+        if projection is not None:
+            attempt["latent_projection"] = projection
+    return payload
+
+
+def _streams(report: str) -> list[str]:
+    return [part.split("</div>", 1)[0] for part in report.split('<div class="stream">')[1:]]
+
+
+def test_render_benchmark_report_draws_one_square_per_latent_thought():
+    # The count comes from latent_projection, not the chip's label text.
+    counts = [1 + attempt % 8 for attempt in range(16)]
+    projection = lambda n: ["</answer>", "<b>&", *map(str, range(n))][:n]  # noqa: E731
+    report = render_benchmark_report(_latent_payload([projection(n) for n in counts]))
+
+    streams = _streams(report)
+    assert len(streams) == 16
+    by_sample = sorted(
+        zip(
+            [(attempt["problem_index"], attempt["sample_index"]) for attempt in _payload()["attempts"]],
+            counts,
+        )
+    )
+    for stream, (_, n) in zip(streams, by_sample):
+        assert stream.count('class="tok-latent-thought"') == n
+        assert [f'title="latent thought {i} of {n}"' in stream for i in range(1, n + 2)] == [True] * n + [False]
+        assert f'aria-label="{n} latent thoughts"' in stream
+        # The squares replace the label chip, and no projection enters the stream.
+        assert ">3 latent thoughts<" not in stream and "tok-latent\"" not in stream
+        assert "&lt;b&gt;" not in stream and "<li>" not in stream
+        # Squares sit inside the think fence, in the stream's order.
+        assert stream.index("tok-think_open") < stream.index("latent-thoughts") < stream.index("tok-answer_open")
+    # Projections stay apart and escaped; the legend shows the square.
+    assert report.count('class="projection"') == 16
+    assert "&lt;b&gt;&amp;" in report and "<b>&" not in report
+    assert report.count('class="tok-latent-thought"') == sum(counts) + 1
+    assert "one latent thought: a vector fed back undecoded, not text" in report
+
+
+@pytest.mark.parametrize("projection", [None, [], "abc"])
+def test_render_benchmark_report_keeps_the_latent_label_without_a_projection_list(projection):
+    report = render_benchmark_report(_latent_payload([projection] * 16))
+
+    # No per-thought record: the label chip stands, nothing is invented.
+    assert report.count('class="tok tok-latent">3 latent thoughts</span>') == 16
+    assert "tok-latent-thought" not in "".join(_streams(report))
+
+
 def test_render_benchmark_report_falls_back_to_stripped_text():
     payload = _payload()
     for attempt in payload["attempts"]:
