@@ -1,0 +1,324 @@
+"""Contracts of the H-Net family (CPU; GPU compile, causality and training run
+in test_hnet_gpu.py through mlq)."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+
+import pytest
+import torch
+
+from pretraining.engine.optim import OptimizerConfig, build_optimizers
+from pretraining.hnet.family import HNetFamily, boundary_behaviour
+from pretraining.hnet.model import (
+    Chunks,
+    HNetConfig,
+    MainConfig,
+    Merge,
+    PairRouter,
+    SelfRouter,
+    StageConfig,
+    UnaryRouter,
+    build_model,
+    capacity_grid,
+    chunk_slots,
+    chunks_from_ends,
+    ema_chunks,
+    initialize,
+    parse_layout,
+    pool_chunks,
+    ratio_loss,
+    stage_lr_scales,
+)
+from pretraining.hnet.variants import VARIANTS
+
+
+def test_layout_parsing_matches_upstream_casing():
+    assert parse_layout("a1k2T1") == (("a", False), ("k", False), ("k", False), ("t", True))
+    for bad in ("x2", "k", "k2 a1"):
+        with pytest.raises(ValueError):
+            parse_layout(bad)
+
+
+def test_kda8_main_layout_is_the_base():
+    layers = parse_layout(MainConfig().layout)
+    assert [m for m, _ in layers] == list("kkktkkkt")
+    assert [mlp for _, mlp in layers] == [False, False, False, True] * 2
+
+
+def reference_ema(z, weight, initial=None):
+    out = torch.zeros_like(z)
+    previous = torch.zeros_like(z[:, 0]) if initial is None else initial[:, 0]
+    for k in range(z.size(1)):
+        previous = weight[:, k, None] * z[:, k] + (1 - weight[:, k, None]) * previous
+        out[:, k] = previous
+    return out
+
+
+@pytest.mark.parametrize("length", [1, 2, 3, 64, 65, 200, 1024])
+@pytest.mark.parametrize("with_initial", [False, True])
+def test_ema_equals_the_recurrence_when_selected_p_exceeds_half(length, with_initial):
+    torch.manual_seed(length)
+    z = torch.randn(2, length, 8)
+    weight = 0.5 + 0.5 * torch.rand(2, length)
+    initial = torch.randn(2, 1, 8) if with_initial else None
+    got = ema_chunks(z, weight, initial)
+    torch.testing.assert_close(got, reference_ema(z, weight, initial), atol=1e-5, rtol=1e-5)
+
+
+def test_ema_at_exactly_half_stays_exact_at_length():
+    # The worst admissible weight: the tail after 6 doublings is 2**-64.
+    z = torch.randn(1, 4096, 4)
+    weight = torch.full((1, 4096), 0.5)
+    torch.testing.assert_close(ema_chunks(z, weight), reference_ema(z, weight), atol=1e-5, rtol=1e-4)
+
+
+def test_ratio_loss_algebra():
+    N = 6.0
+    p = torch.full((1, 600), 1 / N)
+    p[0, :100] = 0.75  # F = 1/6 from these
+    p.requires_grad_()
+    valid = torch.ones_like(p, dtype=torch.bool)
+    loss = ratio_loss(p, valid, N, "eq10", "batch")
+    F, G = 100 / 600, p.detach().mean().item()
+    assert loss.item() == pytest.approx(N / (N - 1) * ((N - 1) * F * G + (1 - F) * (1 - G)), rel=1e-5)
+    loss.backward()
+    # dL/dG = N/(N-1) (N F - 1) vanishes at F = 1/N: the paper's known property.
+    assert p.grad.abs().max() < 1e-5
+
+
+def test_ratio_loss_scopes_and_two_sided_gradient():
+    p = torch.tensor([[0.9, 0.1, 0.1, 0.1], [0.9, 0.9, 0.9, 0.1]], requires_grad=True)
+    valid = torch.ones_like(p, dtype=torch.bool)
+    assert ratio_loss(p, valid, 4.0, "eq10", "row").item() != pytest.approx(ratio_loss(p, valid, 4.0, "eq10", "batch").item())
+    ratio_loss(p, valid, 4.0, "two_sided", "batch").backward()
+    assert (p.grad > 0).all()  # mean p is high: everything is pushed down
+
+
+def test_ratio_loss_ignores_invalid_positions():
+    p = torch.tensor([[0.9, 0.1, 0.99, 0.99]])
+    valid = torch.tensor([[True, True, False, False]])
+    same = ratio_loss(p[:, :2], valid[:, :2], 4.0, "eq10", "batch")
+    assert ratio_loss(p, valid, 4.0, "eq10", "batch").item() == pytest.approx(same.item())
+
+
+def naive_layout(ends: torch.Tensor, capacity: int) -> tuple[list[list[int]], list[list[int]]]:
+    selected, routes = [], []
+    for row in ends.tolist():
+        at = [t for t, e in enumerate(row) if e]
+        selected.append(at + [0] * (capacity - len(at)))
+        count, route = 0, []
+        for e in row:
+            count += e
+            route.append(count)
+        routes.append(route)
+    return selected, routes
+
+
+def test_chunks_match_a_naive_layout():
+    torch.manual_seed(0)
+    ends = torch.rand(4, 50) < 0.3
+    ends[:, 0] = True
+    capacity = int(ends.sum(1).max()) + 3
+    chunks = chunks_from_ends(ends, capacity, "same")
+    selected, routes = naive_layout(ends, capacity)
+    assert chunks.end_index.tolist() == selected
+    assert chunks.route.tolist() == routes
+    assert chunks.valid.sum(1).tolist() == ends.sum(1).tolist()
+
+
+def test_a_position_reads_only_chunks_selected_at_or_before_it():
+    torch.manual_seed(1)
+    ends = torch.rand(3, 64) < 0.4
+    for alignment, slack in (("same", 0), ("delayed", 1)):
+        chunks = chunks_from_ends(ends, 64, alignment)
+        for b in range(3):
+            for t in range(64):
+                k = chunks.route[b, t].item()
+                if k:
+                    assert chunks.end_index[b, k - 1] <= t - slack
+    # Delayed: the firing position itself reads the previous chunk.
+    delayed = chunks_from_ends(ends, 64, "delayed")
+    same = chunks_from_ends(ends, 64, "same")
+    assert (delayed.route[:, 1:] == same.route[:, :-1]).all() and (delayed.route[:, 0] == 0).all()
+
+
+def test_previous_alignment_selects_the_byte_before_the_firing_one():
+    h = torch.arange(10.0).view(1, 10, 1)
+    ends = torch.tensor([[1, 0, 0, 1, 0, 1, 0, 0, 0, 0]], dtype=torch.bool)
+    chunks = chunks_from_ends(ends, 3, "previous")
+    assert pool_chunks(h, ends, chunks, "end", "previous").flatten().tolist() == [0, 2, 4]
+
+
+def test_mean_pool_averages_each_chunk():
+    h = torch.tensor([[1.0, 3.0, 5.0, 7.0, 9.0, 11.0]]).unsqueeze(-1)
+    ends = torch.tensor([[0, 1, 0, 0, 1, 0]], dtype=torch.bool)
+    chunks = chunks_from_ends(ends, 3, "same")
+    pooled = pool_chunks(h, ends, chunks, "mean", "same").flatten()
+    assert pooled[:2].tolist() == [2.0, 7.0]  # (1+3)/2, (5+7+9)/3
+
+
+@pytest.mark.parametrize("limit", [64, 300, 1024, 8192])
+def test_capacity_grid_is_bounded_and_fine(limit):
+    grid = capacity_grid(limit)
+    assert grid[-1] == limit and all(a < b for a, b in zip(grid, grid[1:]))
+    assert all(c % 64 == 0 for c in grid[:-1])
+    assert len(grid) <= 4 * math.ceil(math.log2(max(limit, 64) / 64)) + 8
+    assert all(b / a <= 2 for a, b in zip(grid, grid[1:]))
+
+
+def test_chunk_slots_bound():
+    assert chunk_slots(8192, 0.5) == 4096
+    assert chunk_slots(64, 0.5) == 64
+    assert chunk_slots(100, 1.0) == 100
+
+
+@pytest.mark.parametrize(
+    "cls, target", [(PairRouter, 6.0), (UnaryRouter, 4.57), (SelfRouter, 4.57)]
+)
+@pytest.mark.parametrize("first", ["forced", "start"])
+def test_routers_are_causal_and_shaped(cls, target, first):
+    torch.manual_seed(0)
+    router = cls(32, target, first)
+    router.reset()
+    h = torch.randn(3, 20, 32)
+    p = router(h)
+    assert p.shape == (3, 20) and ((p >= 0) & (p <= 1)).all()
+    if first == "forced":
+        assert (p[:, 0] == 1).all()
+    h2 = h.clone()
+    h2[:, 11:] = torch.randn(3, 9, 32)
+    assert (router(h2)[:, :11] == p[:, :11]).all()
+
+
+def test_rate_seeking_routers_start_firing_at_the_target():
+    """The rate that sets chunk counts is p > 1/2. A bias on mean p alone starts
+    with no chunks, and the ratio loss has nothing to act on."""
+    torch.manual_seed(0)
+    h = torch.randn(4, 2000, 256)
+    for cls in (UnaryRouter, SelfRouter):
+        for target in (2.0, 4.57, 6.0):
+            router = cls(256, target, "start")
+            router.reset()
+            assert (router(h) > 0.5).float().mean().item() == pytest.approx(1 / target, abs=0.05)
+
+
+def test_the_unary_start_satisfies_both_ratio_losses():
+    torch.manual_seed(0)
+    router = UnaryRouter(256, 4.57, "start")
+    router.reset()
+    p = router(torch.randn(4, 2000, 256))
+    assert p.mean().item() == pytest.approx(1 / 4.57, abs=0.08)
+    assert p[p > 0.5].mean() > 0.7 and p[p <= 0.5].mean() < 0.3
+
+
+def test_variants_are_distinct_and_v1_follows_the_paper():
+    configs = list(VARIANTS.values())
+    assert len({repr(c) for c in configs}) == len(configs)
+    assert VARIANTS["v1"].lr_mode == "eq11" and VARIANTS["v1_uniform"].lr_mode == "uniform"
+    assert VARIANTS["v1_2stage"].stages[1].encoder == "A1k4" and VARIANTS["v1_2stage"].stages[1].decoder == "k4A1"
+
+
+def test_pair_router_start_compares_against_a_learned_vector():
+    router = PairRouter(16, 4.0, "start")
+    router.reset()
+    p = router(torch.randn(2, 5, 16))
+    assert (p[:, 0] != 1).all()
+
+
+def test_merge_ste_keeps_the_forward_value_and_passes_gradient():
+    config = HNetConfig(stages=(StageConfig(16, "k1", "k1", 4.0),))
+    merge = Merge(16, config)
+    torch.nn.init.zeros_(merge.residual.weight)
+    torch.nn.init.zeros_(merge.residual.bias)
+    z = torch.randn(1, 3, 16)
+    weight = torch.ones(1, 3)
+    route = torch.tensor([[1, 1, 2, 3]])
+    c = torch.tensor([[0.9, 0.2, 0.7, 0.8]], requires_grad=True)
+    out = merge(z, weight, route, c, torch.zeros(1, 4, 16))
+    torch.testing.assert_close(out[0, 1], z[0, 0])  # EMA weight 1: the chunk itself
+    out.sum().backward()
+    assert c.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("confidence, scaled", [("direct", True), ("none", False)])
+def test_merge_confidence_modes(confidence, scaled):
+    config = HNetConfig(stages=(StageConfig(16, "k1", "k1", 4.0),), confidence=confidence)
+    merge = Merge(16, config)
+    torch.nn.init.zeros_(merge.residual.weight)
+    torch.nn.init.zeros_(merge.residual.bias)
+    z = torch.randn(1, 2, 16)
+    c = torch.tensor([[0.5, 0.5]], requires_grad=True)
+    out = merge(z, torch.ones(1, 2), torch.tensor([[1, 2]]), c, torch.zeros(1, 2, 16))
+    torch.testing.assert_close(out[0, 0], z[0, 0] * (0.5 if scaled else 1.0))
+    out.sum().backward()
+    assert (c.grad is not None) == scaled
+
+
+def test_merge_start_vector_serves_positions_before_the_first_chunk():
+    config = HNetConfig(stages=(StageConfig(8, "k1", "k1", 4.0),), first="start", dechunk="repeat", confidence="none")
+    merge = Merge(8, config)
+    torch.nn.init.zeros_(merge.residual.weight)
+    torch.nn.init.zeros_(merge.residual.bias)
+    torch.nn.init.ones_(merge.start)
+    z = torch.zeros(1, 1, 8)
+    out = merge(z, torch.ones(1, 1), torch.tensor([[0, 0, 1]]), torch.ones(1, 3), torch.zeros(1, 3, 8))
+    assert (out[0, 0] == 1).all() and (out[0, 2] == 0).all()
+
+
+def test_lr_scales_reproduce_eq11_ratios():
+    # 2stage_L: paper's rule gives (2.63, 1.52, 0.72); we normalize to the main.
+    config = HNetConfig(
+        stages=(StageConfig(1024, "k1", "k1", 3.0), StageConfig(1024, "k1", "k1", 3.0)),
+        main=MainConfig(dim=1536),
+    )
+    scales = stage_lr_scales(config, "eq11")
+    assert scales[-1] == 1.0
+    assert scales[0] == pytest.approx(2.63 / 0.72, rel=0.02)
+    assert scales[1] == pytest.approx(1.52 / 0.72, rel=0.02)
+    assert stage_lr_scales(config, "uniform") == (1.0, 1.0, 1.0)
+
+
+def test_inconsistent_configs_are_refused():
+    stage = StageConfig(256, "k1", "k1", 4.0)
+    with pytest.raises(ValueError, match="start"):
+        HNetConfig(stages=(stage,), alignment="delayed")
+    with pytest.raises(ValueError, match="shrink"):
+        HNetConfig(stages=(StageConfig(1024, "k1", "k1", 4.0),))
+    with pytest.raises(ValueError, match="router"):
+        HNetConfig(stages=(stage,), router="psychic")
+
+
+def test_boundary_behaviour_counts():
+    #        a  b sp  c  d  é1 é2  e
+    x = [97, 98, 32, 99, 100, 0xC3, 0xA9, 101]
+    inputs = torch.tensor([x])
+    ends = torch.tensor([[1, 1, 1, 1, 0, 1, 0, 0]], dtype=torch.bool)
+    counts = boundary_behaviour(inputs, ends, torch.ones_like(ends))
+    assert counts["ends"] == 5
+    assert counts["on_space"] == 1
+    assert counts["after_space"] == 1  # 'c' follows the space
+    assert counts["before_space"] == 1  # 'b' precedes it
+    assert counts["splits_utf8"] == 1  # inside 'é'
+    assert counts["first_byte_fires"] == 1
+
+
+@pytest.mark.parametrize("name", sorted(VARIANTS))
+def test_every_variant_builds_initializes_and_is_owned_once(name):
+    config = dataclasses.replace(VARIANTS[name], ngram_buckets=64)
+    model = build_model(config)
+    initialize(model, 0)
+    family = HNetFamily()
+    owned = family.partition(model, None)
+    build_optimizers(model, owned.lookup, owned.head, OptimizerConfig(), owned.lr_scale)
+    assert model.flop_costs["main"] > 0
+
+
+def test_lr_scale_assigns_stages():
+    model = build_model(VARIANTS["v2_unary_eq11"])
+    partition = HNetFamily().partition(model, None)
+    scales = stage_lr_scales(model.config, "eq11")
+    assert partition.lr_scale("stages.0.encoder.final_norm.gains") == scales[0]
+    assert partition.lr_scale("main.final_norm.gains") == scales[1]
+    assert partition.lr_scale("byte_embed.weight") == scales[0]

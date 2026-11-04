@@ -1,0 +1,809 @@
+"""H-Net: dynamic chunking from bytes, on the measured KDA8 main network.
+
+Hwang, Wang and Gu 2025 (v1, arXiv 2507.07955) and what Cartesia's 2026 "From
+Tokens to Bytes" posts disclose about its successor (v2). No v2 code or
+equations are public; `docs/hnet_notes_20261104.md` separates what is stated
+from what is inferred, and each inference here is a named `HNetConfig` choice
+rather than a fixed decision (`pretraining/hnet/variants.py` tabulates them).
+
+For stage ``s`` (paper eqs 1-3, upstream's forward order):
+
+    h = E(x)                      encoder, ends in RMSNorm
+    r = Linear(h)                 zero-init residual weight
+    p = router(h)                 end probability per position
+    b = p > 0.5                   deterministic, in training and in generation
+    x' = select(h, b)             pure selection of the firing positions
+    z' = next stage or M(x')      KDA8 ("k3T1k3T1") at the innermost stage
+    z = dechunk(z', p, b)         EMA over chunks, then plug back
+    out = D(z * confidence + r)   decoder, ends in RMSNorm
+
+Where this differs from upstream, and why:
+
+* KDA replaces Mamba-2. It is this repository's measured linear-time mixer and
+  it uses the same chunk-kernel machinery; `mamba_ssm` is not a dependency.
+* Dechunk computes ``zbar_k = P_k z_k + (1 - P_k) zbar_{k-1}`` by pointer
+  jumping instead of upstream's Mamba kernel with ``dt = -log(1 - p)``, which
+  divides by ``dt`` in bf16 and must clamp p. Selected p exceeds 1/2, so after m
+  doublings the truncated tail is below ``2 ** -(2 ** m)``: six are exact in
+  float32 at any length, and the shape is static.
+* Chunk slots are right padding in *causal* mixers, so a padded slot cannot
+  affect a real chunk and no attention mask is needed. Stage lengths come from
+  a geometric grid of capacities (`capacity_grid`), so a dynamic chunk count
+  means a bounded set of static graphs rather than dynamic-shape compilation.
+  Capacity depends on the microbatch but cannot leak: unlike a shared budget,
+  it never changes a decision, only how much padding follows it. The only
+  decision-changing limit is the per-row causal `max_chunk_fraction` guard, a
+  memory bound on the early-training spike with `dropped_end_fraction` logged.
+* Unary and self routers start *firing* at the target rate (see their `reset`).
+  Upstream's cosine router starts near half, which the ratio loss then brings
+  down; a bias on mean p alone would start these with no chunks at all.
+* Following this repository's byte models rather than upstream: bf16 residual
+  streams, a zero-init head, this repository's linear init, and no forced
+  boundary or EMA reset at a document start inside a row.
+
+Causality: the decoder state at position ``t`` scores byte ``t + 1``. It reads
+chunk ``k`` only if chunk ``k`` was selected at or before ``t``, and selection
+reads ``h`` at or before ``t``. A firing byte's own chunk is available at that
+byte under the ``same`` alignment; that is causal because the label is the next
+byte.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from functools import cached_property
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+from torch.nn.attention.flex_attention import BlockMask
+
+from pretraining.engine.layers import (
+    BYTE_VOCAB,
+    CausalSelfAttention,
+    KimiDeltaAttention,
+    Linear,
+    LocalAttention,
+    ReluSquaredMLP,
+    RMSNorm,
+    hashed_ngram_ids,
+    initialize_blocks,
+    normal_init,
+    poison_parameters,
+    require_initialized,
+    sliding_window_mask,
+    softcap,
+    zero_init,
+)
+
+ROUTERS = ("pair", "unary", "self")
+FIRST = ("forced", "start")
+ALIGNMENTS = ("same", "delayed", "previous")
+POOLS = ("end", "mean")
+DECHUNKS = ("ema", "repeat")
+CONFIDENCES = ("ste", "direct", "none")
+RATIO_FORMS = ("eq10", "two_sided")
+RATIO_SCOPES = ("batch", "row")
+LR_MODES = ("uniform", "eq11", "batch_only")
+
+# Bytes per GPT-2 token on the paper's corpus (N_GPT, eq 11).
+N_GPT = 4.6
+# Pointer-jumping doublings that make the EMA exact in float32 (see above).
+EMA_DOUBLINGS = 6
+# Router calibration: draws of unit-RMS states, the distribution an RMSNorm-ed
+# random embedding gives at initialization.
+CALIBRATION_STATES = 4096
+# Spread of a unary router's initial logits. At 2, the rate of p > 1/2 and the
+# mean of p nearly agree, so eq 10 and the two-sided loss both start satisfied.
+UNARY_LOGIT_STD = 2.0
+# Dynamo's per-code-object limit. Blocks share a code object and KDA's kernel
+# boundary splits their frames, so entries multiply: blocks x stage lengths x
+# grad modes. Past it dynamo would silently run eagerly, so that is an error.
+RECOMPILE_LIMIT = 4096
+_LAYOUT = re.compile(r"([kKaAtT])(\d+)")
+
+
+def parse_layout(spec: str) -> tuple[tuple[str, bool], ...]:
+    """``"a1k4"`` -> ``(mixer, mlp)`` per layer. Mixers: ``k`` KDA, ``a``
+    sliding-window attention, ``t`` global attention. Uppercase adds an MLP,
+    as in upstream's ``[mMtT]`` layouts."""
+    if _LAYOUT.sub("", spec):
+        raise ValueError(f"bad layout {spec!r}: expected repeated <mixer><count> with mixer in kKaAtT")
+    return tuple((m.lower(), m.isupper()) for m, n in _LAYOUT.findall(spec) for _ in range(int(n)))
+
+
+@dataclass(frozen=True)
+class StackConfig:
+    """Mixer settings shared by one stage's layers."""
+
+    dim: int
+    head_dim: int = 128
+    kda_heads: int = 2
+    mlp_hidden: int = 0  # 0 means 4 * dim
+    window: int = 1024
+    nope: bool = True  # global attention carries no position encoding, as in KDA8
+
+    def __post_init__(self):
+        if self.dim % self.head_dim:
+            raise ValueError(f"dim {self.dim} must be a multiple of head_dim {self.head_dim}")
+
+
+@dataclass(frozen=True)
+class StageConfig:
+    """One dynamic chunking stage, outermost first."""
+
+    dim: int
+    encoder: str
+    decoder: str
+    target: float  # N^s: nominal elements of this stage per chunk
+    kda_heads: int = 2
+    window: int = 1024
+
+    @property
+    def stack(self) -> StackConfig:
+        return StackConfig(self.dim, kda_heads=self.kda_heads, window=self.window)
+
+
+@dataclass(frozen=True)
+class MainConfig:
+    """The innermost network. Defaults are the measured KDA8 base."""
+
+    dim: int = 512
+    layout: str = "k3T1k3T1"
+    kda_heads: int = 3
+    mlp_hidden: int = 2070
+
+    @property
+    def stack(self) -> StackConfig:
+        return StackConfig(self.dim, kda_heads=self.kda_heads, mlp_hidden=self.mlp_hidden)
+
+
+@dataclass(frozen=True)
+class HNetConfig:
+    stages: tuple[StageConfig, ...]
+    main: MainConfig = field(default_factory=MainConfig)
+    seq_len: int = 8192
+    # H-Net's cosine of consecutive states (``pair``), an end-of-chunk
+    # classifier on the current state (``unary``), or the cosine of two views
+    # of the current state (``self``).
+    router: str = "pair"
+    # Before the first chunk: position 0 always fires (``forced``), or it may
+    # not and a learned vector stands in for the state (``start``).
+    first: str = "forced"
+    # ``same``: fire at t, select h_t, usable at t. ``delayed``: usable from
+    # t + 1. ``previous``: decide at t, select h_{t-1} (v1's reading of a
+    # boundary as the first byte of the next chunk; Hwang's negative control).
+    alignment: str = "same"
+    pool: str = "end"
+    dechunk: str = "ema"
+    confidence: str = "ste"
+    ratio_form: str = "eq10"
+    ratio_scope: str = "batch"
+    ratio_weight: float = 0.03
+    # Hard per-row bound on chunk slots, as a fraction of the stage's length.
+    max_chunk_fraction: float = 0.5
+    ngram_orders: tuple[int, ...] = ()
+    ngram_buckets: int = 65_536
+    lr_mode: str = "uniform"
+
+    def __post_init__(self):
+        for name, value, allowed in (
+            ("router", self.router, ROUTERS),
+            ("first", self.first, FIRST),
+            ("alignment", self.alignment, ALIGNMENTS),
+            ("pool", self.pool, POOLS),
+            ("dechunk", self.dechunk, DECHUNKS),
+            ("confidence", self.confidence, CONFIDENCES),
+            ("ratio_form", self.ratio_form, RATIO_FORMS),
+            ("ratio_scope", self.ratio_scope, RATIO_SCOPES),
+            ("lr_mode", self.lr_mode, LR_MODES),
+        ):
+            if value not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+        if not self.stages:
+            raise ValueError("an H-Net needs at least one chunking stage")
+        if self.alignment == "delayed" and self.first != "start":
+            raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
+        if self.pool != "end" and self.alignment == "previous":
+            raise ValueError("pooling is defined over whole chunks; 'previous' moves only the selected end")
+        dims = [s.dim for s in self.stages] + [self.main.dim]
+        if dims != sorted(dims):
+            raise ValueError(f"stage widths must not shrink inward: {dims}")
+        for stage in self.stages:
+            if stage.target <= 1:
+                raise ValueError("a chunking target must exceed 1")
+            parse_layout(stage.encoder), parse_layout(stage.decoder)
+        parse_layout(self.main.layout)
+        if not 0 < self.max_chunk_fraction <= 1:
+            raise ValueError("max_chunk_fraction must be in (0, 1]")
+
+    @property
+    def nominal_bytes_per_chunk(self) -> float:
+        return math.prod(s.target for s in self.stages)
+
+
+def capacity_grid(limit: int) -> tuple[int, ...]:
+    """Admissible stage lengths up to ``limit``: multiples of 64 (the KDA and
+    flex tile), about 2**(1/4) apart once that exceeds the tile, so padding
+    wastes under 19% at long lengths (up to half at the shortest) and a run
+    compiles a bounded number of graphs."""
+    grid = [64]
+    while grid[-1] < limit:
+        grid.append(min(limit, 64 * math.ceil(grid[-1] * 2**0.25 / 64)))
+    return tuple(grid)
+
+
+def chunk_slots(length: int, fraction: float) -> int:
+    """The per-row guard on chunks of a stage with ``length`` elements."""
+    return max(64, min(length, 64 * math.ceil(length * fraction / 64)))
+
+
+def stage_lr_scales(config: HNetConfig, mode: str) -> tuple[float, ...]:
+    """lambda^s per stage (outermost first) with the main network last.
+
+    ``eq11``: paper Appendix C,
+    ``sqrt(N_GPT * (prod_{i>=s} N^i / prod_i N^i) * (D^S / D^s))``. It sets LR
+    proportional to sqrt(batch) and inverse sqrt(width), and the paper calls it
+    a heuristic. ``batch_only`` drops the width term. Both are normalized so
+    the main network keeps the recipe's rate, since Muon's and Adam's base rates
+    here were measured on the main network alone.
+    """
+    S = len(config.stages)
+    if mode == "uniform":
+        return (1.0,) * (S + 1)
+    targets = [s.target for s in config.stages] + [1.0]
+    dims = [s.dim for s in config.stages] + [config.main.dim]
+    total = math.prod(targets)
+    raw = []
+    for s in range(S + 1):
+        batch = N_GPT * math.prod(targets[s:]) / total
+        raw.append(math.sqrt(batch * (dims[S] / dims[s] if mode == "eq11" else 1.0)))
+    return tuple(r / raw[-1] for r in raw)
+
+
+class Block(nn.Module):
+    """Prenorm mixer and optional MLP; names match the KDA8 trunk's blocks."""
+
+    def __init__(self, config: StackConfig, mixer: str, mlp: bool):
+        super().__init__()
+        self.windowed = mixer == "a"
+        self.norm1 = RMSNorm(config.dim)
+        if mixer == "k":
+            self.attn = KimiDeltaAttention(config.dim, config.head_dim, config.kda_heads)
+        elif mixer == "a":
+            self.attn = LocalAttention(config.dim, config.head_dim)
+        else:
+            self.attn = CausalSelfAttention(config.dim, config.head_dim, config.nope)
+        self.mlp = ReluSquaredMLP(config.dim, config.mlp_hidden or 4 * config.dim) if mlp else None
+        self.norm2 = RMSNorm(config.dim) if mlp else None
+
+    def forward(self, x: Tensor, mask: BlockMask | None) -> Tensor:
+        h = self.norm1(x)
+        x = x + (self.attn(h, mask) if self.windowed else self.attn(h))
+        if self.mlp is not None:
+            x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class Isotropic(nn.Module):
+    """A layer stack that ends in RMSNorm, upstream's norm balance."""
+
+    def __init__(self, config: StackConfig, layout: str):
+        super().__init__()
+        self.blocks = nn.ModuleList(Block(config, mixer, mlp) for mixer, mlp in parse_layout(layout))
+        self.final_norm = RMSNorm(config.dim)
+        self.windowed = any(block.windowed for block in self.blocks)
+        self.window = config.window
+
+    def forward(self, x: Tensor, mask: BlockMask | None) -> Tensor:
+        for block in self.blocks:
+            x = block(x, mask)
+        return self.final_norm(x)
+
+
+def cosine_probability(a: Tensor, b: Tensor) -> Tensor:
+    return ((1 - F.cosine_similarity(a, b, dim=-1)) / 2).clamp(0, 1)
+
+
+class PairRouter(nn.Module):
+    """v1: ``p_t = (1 - cos(q h_{t-1}, k h_t)) / 2`` with identity q, k, as in
+    upstream's code. With ``first='start'`` position 0 compares against a
+    learned vector instead of being forced."""
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.query = Linear(dim, dim, bias=False)
+        self.key = Linear(dim, dim, bias=False)
+        self.start_query = nn.Parameter(torch.zeros(dim)) if first == "start" else None
+
+    def forward(self, h: Tensor) -> Tensor:
+        q, k = self.query(h).float(), self.key(h).float()
+        p = cosine_probability(q[:, :-1], k[:, 1:])
+        if self.start_query is None:
+            return torch.cat([p.new_ones(p.size(0), 1), p], 1)
+        first = cosine_probability(self.start_query.float().expand(p.size(0), 1, -1), k[:, :1])
+        return torch.cat([first, p], 1)
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        self.query.weight.copy_(torch.eye(self.query.weight.size(0)))
+        self.key.weight.copy_(torch.eye(self.key.weight.size(0)))
+        if self.start_query is not None:
+            self.start_query.normal_()
+
+
+def calibration_states(dim: int, device) -> Tensor:
+    h = torch.randn(CALIBRATION_STATES, dim, device=device)
+    return h / h.square().mean(-1, keepdim=True).sqrt()
+
+
+class UnaryRouter(nn.Module):
+    """An end-of-chunk classifier on the current state, ``sigmoid(MLP(h_t))``.
+    It starts firing at the target rate with both modes of p populated, so the
+    first steps neither run a main network over half the row nor starve it."""
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.forced = first == "forced"
+        self.target = target
+        self.hidden = Linear(dim, dim // 2)
+        self.out = Linear(dim // 2, 1)
+
+    def forward(self, h: Tensor) -> Tensor:
+        p = torch.sigmoid(self.out(self.hidden(h).relu().square()).float().squeeze(-1))
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        normal_init(self.hidden.weight)
+        self.hidden.bias.zero_()
+        normal_init(self.out.weight)
+        self.out.bias.zero_()
+        h = calibration_states(self.hidden.weight.size(1), self.out.weight.device)
+        logits = self.out(self.hidden(h).relu().square()).squeeze(-1)
+        scale = UNARY_LOGIT_STD / logits.std()
+        self.out.weight.mul_(scale)
+        self.out.bias.fill_(-(scale * logits).quantile(1 - 1 / self.target).item())
+
+
+class SelfRouter(nn.Module):
+    """``p_t = (1 - cos(f h_t, g h_t)) / 2``: the cosine's bias without reading
+    any other position. With ``f = I`` and ``g = c I + W``, a state fires when
+    ``c < -h'Wh / h'h``, so ``c`` is the quantile that fires at the target rate."""
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.forced = first == "forced"
+        self.target = target
+        self.f = Linear(dim, dim, bias=False)
+        self.g = Linear(dim, dim, bias=False)
+
+    def forward(self, h: Tensor) -> Tensor:
+        p = cosine_probability(self.f(h).float(), self.g(h).float())
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        dim = self.f.weight.size(0)
+        w = torch.empty_like(self.g.weight).normal_(std=1 / dim**0.5)
+        h = calibration_states(dim, w.device)
+        crossing = -(h * (h @ w.T)).sum(-1) / h.square().sum(-1)
+        identity = torch.eye(dim, device=w.device)
+        self.f.weight.copy_(identity)
+        self.g.weight.copy_(crossing.quantile(1 - 1 / self.target) * identity + w)
+
+
+ROUTER_TYPES = {"pair": PairRouter, "unary": UnaryRouter, "self": SelfRouter}
+
+
+def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str) -> Tensor:
+    """Paper eq 10, ``N/(N-1) * ((N-1) F G + (1-F)(1-G))`` with F = rate of
+    ``p > 0.5`` (no gradient) and G = mean p; or a two-sided ``(N (G - 1/N))**2``.
+    ``batch`` takes F and G over the microbatch, ``row`` per row, then means."""
+    dim = None if scope == "batch" else 1
+    n = valid.sum(dim=dim).clamp(min=1).float()
+    g = torch.where(valid, p, 0).sum(dim=dim) / n
+    if form == "two_sided":
+        return (target * g - 1).square().mean()
+    f = (p.detach() > 0.5).logical_and(valid).sum(dim=dim) / n
+    return (target / (target - 1) * ((target - 1) * f * g + (1 - f) * (1 - g))).mean()
+
+
+def ema_chunks(z: Tensor, weight: Tensor, initial: Tensor | None = None) -> Tensor:
+    """``out_k = w_k z_k + (1 - w_k) out_{k-1}``, ``out_{-1} = initial or 0``.
+
+    Exact when every ``w_k >= 1/2`` (see the module docstring); a static number
+    of doublings keeps one graph per length."""
+    a = (1 - weight).unsqueeze(-1)
+    b = weight.unsqueeze(-1) * z.float()
+    if initial is not None:
+        b = torch.cat([b[:, :1] + a[:, :1] * initial.float(), b[:, 1:]], 1)
+    for i in range(min(EMA_DOUBLINGS, math.ceil(math.log2(z.size(1))))):
+        s = 1 << i
+        b = torch.cat([b[:, :s], b[:, s:] + a[:, s:] * b[:, :-s]], 1)
+        a = torch.cat([a[:, :s], a[:, s:] * a[:, :-s]], 1)
+    return b.type_as(z)
+
+
+@dataclass
+class Chunks:
+    """Where the chunks of a row end and what each position may read.
+
+    ``route[b, t]`` indexes ``[start, chunk_0, chunk_1, ...]``.
+    """
+
+    end_index: Tensor  # (B, K) position selected for each slot
+    valid: Tensor  # (B, K) real slots; the rest are trailing padding
+    route: Tensor  # (B, L)
+
+
+def chunks_from_ends(ends: Tensor, capacity: int, alignment: str) -> Chunks:
+    """Layout of a causal end mask with at most ``capacity`` ends per row."""
+    B, L = ends.shape
+    t = torch.arange(L, device=ends.device)
+    route = ends.long().cumsum(1)
+    # Non-ends scatter into a discarded extra column.
+    slot = torch.where(ends, route - 1, capacity)
+    end_index = torch.zeros(B, capacity + 1, dtype=torch.long, device=ends.device)
+    end_index = end_index.scatter(1, slot, t.expand(B, -1))[:, :capacity]
+    valid = torch.arange(capacity, device=ends.device) < route[:, -1:]
+    if alignment == "delayed":
+        route = F.pad(route, (1, 0))[:, :-1]
+    return Chunks(end_index, valid, route)
+
+
+def pool_chunks(h: Tensor, ends: Tensor, chunks: Chunks, mode: str, alignment: str) -> Tensor:
+    """Each slot's vector: the selected state, or the mean over its chunk."""
+    index = chunks.end_index
+    if alignment == "previous":
+        index = (index - 1).clamp(min=0)
+    selected = torch.gather(h, 1, index.unsqueeze(-1).expand(-1, -1, h.size(-1)))
+    if mode == "end":
+        return selected
+    total = h.float().cumsum(1)
+    upto = torch.gather(total, 1, index.unsqueeze(-1).expand(-1, -1, h.size(-1)))
+    before = F.pad(upto, (0, 0, 1, 0))[:, :-1]
+    length = (index - F.pad(index, (1, 0), value=-1)[:, :-1]).clamp(min=1).unsqueeze(-1)
+    return torch.where(chunks.valid.unsqueeze(-1), (upto - before) / length, selected.float()).type_as(h)
+
+
+class Merge(nn.Module):
+    """Dechunk, confidence and residual: everything between the inner network's
+    output and the decoder."""
+
+    def __init__(self, dim: int, config: HNetConfig):
+        super().__init__()
+        self.dechunk, self.confidence = config.dechunk, config.confidence
+        self.residual = Linear(dim, dim)
+        self.start = nn.Parameter(torch.zeros(dim)) if config.first == "start" else None
+
+    def forward(self, z: Tensor, weight: Tensor, route: Tensor, c: Tensor, h: Tensor) -> Tensor:
+        B, _, d = z.shape
+        start = None if self.start is None else self.start.expand(B, 1, -1)
+        if self.dechunk == "ema":
+            z = ema_chunks(z, weight, start)
+        first = z.new_zeros(B, 1, d) if start is None else start.type_as(z)
+        g = torch.gather(torch.cat([first, z], 1), 1, route.unsqueeze(-1).expand(-1, -1, d))
+        if self.confidence == "ste":  # forward value exactly unchanged
+            g = g + (c - c.detach()).unsqueeze(-1).type_as(g) * g
+        elif self.confidence == "direct":
+            g = g * c.unsqueeze(-1).type_as(g)
+        return g + self.residual(h)
+
+
+class Stage(nn.Module):
+    def __init__(self, stage: StageConfig, inner_dim: int, config: HNetConfig):
+        super().__init__()
+        self.config = stage
+        self.encoder = Isotropic(stage.stack, stage.encoder)
+        self.router = ROUTER_TYPES[config.router](stage.dim, stage.target, config.first)
+        self.merge = Merge(stage.dim, config)
+        self.decoder = Isotropic(stage.stack, stage.decoder)
+        # Upstream's pad_dimension: a shared learned suffix when width grows.
+        self.pad = nn.Parameter(torch.zeros(inner_dim - stage.dim)) if inner_dim > stage.dim else None
+
+
+@dataclass
+class StageTrace:
+    """One stage's decisions in the last forward, for telemetry."""
+
+    p: Tensor
+    ends: Tensor
+    natural: Tensor
+    valid: Tensor
+    capacity: int
+    length: int
+    chunks: Chunks
+
+
+class HNet(nn.Module):
+    def __init__(self, config: HNetConfig):
+        super().__init__()
+        self.config = config
+        d0 = config.stages[0].dim
+        # bf16 storage, like the token reference's embedding table.
+        self.byte_embed = nn.Embedding(BYTE_VOCAB, d0).bfloat16()
+        self.ngram_embed = (
+            nn.Embedding(len(config.ngram_orders) * config.ngram_buckets, d0).bfloat16() if config.ngram_orders else None
+        )
+        self.in_norm = RMSNorm(d0)
+        dims = [s.dim for s in config.stages] + [config.main.dim]
+        self.stages = nn.ModuleList(Stage(s, dims[i + 1], config) for i, s in enumerate(config.stages))
+        self.main = Isotropic(config.main.stack, config.main.layout)
+        self.head = Linear(d0, BYTE_VOCAB)
+        self.aux_scale = config.ratio_weight
+        self.aux_report = None  # the ratio loss is logged per stage in last_stats
+        self.last_stats: dict[str, Tensor] = {}
+        self.last_trace: list[StageTrace] = []
+        self.masks: dict[tuple[int, int], BlockMask] = {}
+        self.compiled: dict[object, object] = {}
+        self._compile = False
+        self._graphs: set[tuple] = set()
+
+    # -- compiled parts -----------------------------------------------------
+
+    def compile_parts(self) -> None:
+        """Compile on first use, one static graph per part and stage length."""
+        import torch._dynamo.config as dynamo_config
+
+        dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, RECOMPILE_LIMIT)
+        dynamo_config.accumulated_recompile_limit = max(dynamo_config.accumulated_recompile_limit, RECOMPILE_LIMIT)
+        dynamo_config.fail_on_recompile_limit_hit = True
+        self._compile = True
+        for s, stage in enumerate(self.stages):
+            self.compiled[("encoder", s)] = torch.compile(stage.encoder, dynamic=False)
+            self.compiled[("router", s)] = torch.compile(stage.router, dynamic=False)
+            self.compiled[("merge", s)] = torch.compile(stage.merge, dynamic=False)
+            self.compiled[("decoder", s)] = torch.compile(stage.decoder, dynamic=False)
+        self.compiled[("main",)] = torch.compile(self.main, dynamic=False)
+        self.compiled[("embed",)] = torch.compile(self.embed, dynamic=False)
+        self.compiled[("readout",)] = torch.compile(self.readout, dynamic=False)
+
+    def graphs_compiled(self) -> int:
+        return len(self._graphs)
+
+    @staticmethod
+    def grad_group(name: str) -> str:
+        """Telemetry: per stage and part, the shares the paper's residual-dominance
+        failure shows up in."""
+        return ".".join(name.split(".")[:3]) if name.startswith("stages.") else name.split(".")[0]
+
+    def part(self, key: tuple, length: int, default):
+        if not self._compile:
+            return default
+        # Dynamo guards on grad mode, so evaluation compiles its own graphs.
+        self._graphs.add((*key, length, torch.is_grad_enabled()))
+        return self.compiled[key]
+
+    def prepare(self, device, lengths: tuple[int, ...] = ()) -> None:
+        """Masks of the byte stage's known lengths, outside any compiled
+        region. Inner stages build theirs when a capacity first appears."""
+        for length in {self.config.seq_len, *lengths}:
+            self.mask_for(self.stages[0].encoder, length, device)
+            self.mask_for(self.stages[0].decoder, length, device)
+
+    def mask_for(self, stack: Isotropic, length: int, device) -> BlockMask | None:
+        if not stack.windowed:
+            return None
+        key = (stack.window, length)
+        if key not in self.masks:
+            self.masks[key] = sliding_window_mask(length, stack.window, device)
+        return self.masks[key]
+
+    # -- forward ------------------------------------------------------------
+
+    def embed(self, inputs: Tensor) -> Tensor:
+        h = self.byte_embed(inputs).float()
+        if self.ngram_embed is not None:
+            with torch.no_grad():
+                ids = hashed_ngram_ids(inputs, self.config.ngram_orders, self.config.ngram_buckets)
+            # A running sum lets Inductor fuse the gathers.
+            for order_ids in ids.unbind(0):
+                h = h + self.ngram_embed(order_ids).float()
+        return self.in_norm(h).bfloat16()
+
+    def readout(self, x: Tensor, targets: Tensor) -> Tensor:
+        logits = softcap(self.head(x).float())
+        return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none", ignore_index=-100).view_as(targets)
+
+    def select_ends(self, s: int, p: Tensor, live: Tensor | None) -> tuple[Tensor, Tensor, int]:
+        """(ends, natural, capacity). The one host sync per stage: the capacity
+        decides the next stage's static length, and never a decision. ``live``
+        masks an inner stage's padding; every byte of a row is real, including
+        unscored context, so the byte stage has none."""
+        natural = p > 0.5
+        if live is not None:
+            natural = natural & live
+        limit = chunk_slots(p.size(1), self.config.max_chunk_fraction)
+        ends = natural & (natural.long().cumsum(1) <= limit)
+        count = int(ends.sum(1).max().item())
+        capacity = next(c for c in capacity_grid(limit) if c >= max(count, 1))
+        return ends, natural, capacity
+
+    def run_stage(self, s: int, x: Tensor, valid: Tensor, ablate: bool, boundaries) -> tuple[Tensor, Tensor]:
+        """(stage output, summed ratio loss of this and inner stages). ``valid``
+        marks the elements the ratio loss and telemetry count."""
+        stage = self.stages[s]
+        L = x.size(1)
+        h = self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
+        p = self.part(("router", s), L, stage.router)(h)
+        rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope)
+        if boundaries is not None and s == 0:
+            p = boundaries(p)
+        ends, natural, capacity = self.select_ends(s, p, valid if s else None)
+        chunks = chunks_from_ends(ends, capacity, self.config.alignment)
+        selected = pool_chunks(h, ends, chunks, self.config.pool, self.config.alignment)
+        if stage.pad is not None:
+            selected = torch.cat([selected, stage.pad.type_as(selected).expand(*selected.shape[:2], -1)], -1)
+        if s + 1 < len(self.stages):
+            z, inner_rate = self.run_stage(s + 1, selected, chunks.valid, ablate, boundaries)
+            rate = rate + inner_rate
+        else:
+            mask = self.mask_for(self.main, capacity, x.device)
+            z = self.part(("main",), capacity, self.main)(selected, mask)
+        z = z[..., : stage.config.dim]
+        if ablate:
+            z = torch.zeros_like(z)
+        weight = torch.gather(p, 1, chunks.end_index)
+        c = torch.where(ends, p, 1 - p)
+        out = self.part(("merge", s), L * capacity, stage.merge)(z, weight, chunks.route, c, h)
+        out = self.part(("decoder", s), L, stage.decoder)(out, self.mask_for(stage.decoder, L, x.device))
+        self.last_trace.insert(0, StageTrace(p.detach(), ends, natural, valid, capacity, L, chunks))
+        return out, rate
+
+    def forward(
+        self, inputs: Tensor, targets: Tensor, ablate_global: bool = False, boundaries=None
+    ) -> tuple[Tensor, Tensor]:
+        """(per-position NLL in nats, per-position ratio loss).
+
+        ``ablate_global`` zeroes the first inner output: a knock-out the
+        decoder never trained with, an upper bound on what the inner stages
+        contribute. ``boundaries`` (diagnostic) replaces the byte stage's
+        ``p``, which sets both its decisions and its EMA weights, to test where
+        the router puts them.
+        """
+        self.last_trace = []
+        T = inputs.size(1)
+        valid = targets >= 0
+        x = self.part(("embed",), T, self.embed)(inputs)
+        out, rate = self.run_stage(0, x, valid, ablate_global, boundaries)
+        nll = self.part(("readout",), T, self.readout)(out, targets)
+        self.last_stats = self.stats(rate)
+        return nll, rate * valid
+
+    @torch.no_grad()
+    def stats(self, rate: Tensor) -> dict[str, Tensor]:
+        """Masked sums only: boolean indexing or a Python branch on a tensor
+        would add a host sync to every microbatch."""
+        stats: dict[str, Tensor] = {"ratio_loss": rate.detach()}
+        executed = 1.0
+        flops = 0.0
+        bytes_per_chunk = 1.0
+        for s, trace in enumerate(self.last_trace):
+            p = trace.p
+            n = trace.valid.sum().clamp(min=1)
+            hard = (p > 0.5) & trace.valid
+            rest = ~hard & trace.valid
+            per_chunk = n / (trace.ends & trace.valid).sum().clamp(min=1)
+            bytes_per_chunk = bytes_per_chunk * per_chunk
+            flops += executed * (self.flop_costs[f"stage{s}"] + self.slot_flop_costs[f"stage{s}"] * trace.length)
+            executed = executed * trace.capacity / trace.length
+            stats |= {
+                f"s{s}_elements_per_chunk": per_chunk,
+                f"s{s}_bytes_per_chunk": bytes_per_chunk,
+                f"s{s}_router_rate": hard.sum() / n,
+                f"s{s}_mean_p": torch.where(trace.valid, p, 0).sum() / n,
+                f"s{s}_mean_p_end": torch.where(hard, p, 0).sum() / hard.sum().clamp(min=1),
+                f"s{s}_mean_p_rest": torch.where(rest, p, 0).sum() / rest.sum().clamp(min=1),
+                f"s{s}_dropped_end_fraction": (trace.natural & ~trace.ends).sum() / trace.natural.sum().clamp(min=1),
+                f"s{s}_capacity": p.new_tensor(float(trace.capacity)),
+            }
+        main = self.flop_costs["main"] + self.slot_flop_costs["main"] * self.last_trace[-1].capacity
+        stats["flops_per_byte"] = p.new_tensor(float(flops + executed * main))
+        return stats
+
+    @cached_property
+    def flop_costs(self) -> dict[str, float]:
+        """Training matmul FLOPs (6 x weights touched) per element of each
+        stack, window attention scores included; KDA's recurrence is folded into
+        its projections, as in `pretraining.hbyte.model.flops_per_atom`."""
+
+        def stack_cost(stack: Isotropic) -> float:
+            windowed = sum(
+                12 * block.attn.head_dim * block.attn.num_heads * stack.window
+                for block in stack.blocks
+                if isinstance(block.attn, LocalAttention)
+            )
+            return 6 * sum(p.numel() for p in stack.parameters() if p.ndim == 2) + windowed
+
+        costs = {}
+        for s, stage in enumerate(self.stages):
+            own = sum(p.numel() for m in (stage.router, stage.merge) for p in m.parameters() if p.ndim == 2)
+            costs[f"stage{s}"] = stack_cost(stage.encoder) + stack_cost(stage.decoder) + 6 * own
+        costs["stage0"] += 6 * self.head.weight.numel()
+        costs["main"] = stack_cost(self.main)
+        return costs
+
+    @cached_property
+    def slot_flop_costs(self) -> dict[str, float]:
+        """Global attention's FLOPs per element per element of its stage's length."""
+
+        def stack_cost(stack: Isotropic) -> float:
+            return sum(
+                6 * block.attn.head_dim * block.attn.num_heads
+                for block in stack.blocks
+                if isinstance(block.attn, CausalSelfAttention)
+            )
+
+        costs = {f"stage{s}": stack_cost(stage.encoder) + stack_cost(stage.decoder) for s, stage in enumerate(self.stages)}
+        costs["main"] = stack_cost(self.main)
+        return costs
+
+
+def build_model(config: HNetConfig) -> HNet:
+    return HNet(config)
+
+
+@torch.no_grad()
+def initialize(model: HNet, seed: int) -> None:
+    torch.manual_seed(seed)
+    poison_parameters(model)
+    initialize_blocks(model)
+    model.byte_embed.weight.normal_()
+    if model.ngram_embed is not None:
+        model.ngram_embed.weight.normal_()
+    zero_init(model.head)
+    for stage in model.stages:
+        stage.router.reset()
+        # Upstream keeps this bias at nn.Linear's default; only the weight is
+        # zeroed, and that was the part the paper found to matter.
+        stage.merge.residual.weight.zero_()
+        bound = 1 / stage.merge.residual.bias.numel() ** 0.5
+        stage.merge.residual.bias.uniform_(-bound, bound)
+        if stage.merge.start is not None:
+            stage.merge.start.zero_()
+        if stage.pad is not None:
+            stage.pad.zero_()
+    require_initialized(model)
+
+
+def lookup_tables(model: HNet) -> list[nn.Parameter]:
+    tables = [model.byte_embed.weight]
+    if model.ngram_embed is not None:
+        tables.append(model.ngram_embed.weight)
+    return tables
+
+
+def direct_outputs(model: HNet) -> list[nn.Parameter]:
+    """Matrices with no Muon-appropriate shape meaning: the byte head and the
+    routers, whose decisions are per-position, as in hbyte's learned router."""
+    outputs = [model.head.weight]
+    for stage in model.stages:
+        outputs += [p for p in stage.router.parameters() if p.ndim == 2]
+    return outputs
+
+
+def parameter_report(model: HNet) -> dict[str, int]:
+    tables = {id(p) for p in lookup_tables(model)}
+    total = sum(p.numel() for p in model.parameters())
+    lookup = sum(p.numel() for p in model.parameters() if id(p) in tables)
+    report = {"total": total, "lookup": lookup, "compute": total - lookup, "main": sum(p.numel() for p in model.main.parameters())}
+    for s, stage in enumerate(model.stages):
+        report[f"stage{s}"] = sum(p.numel() for p in stage.parameters())
+    return report
+
+
+def flops_per_byte(model: HNet) -> dict[str, float]:
+    """Nominal training FLOPs per byte at the configured targets. The realized
+    figure is logged as ``flops_per_byte`` from the executed slots."""
+    report: dict[str, float] = {}
+    rate = 1.0
+    length = float(model.config.seq_len)
+    for s, stage in enumerate(model.stages):
+        report[f"stage{s}"] = rate * (model.flop_costs[f"stage{s}"] + model.slot_flop_costs[f"stage{s}"] * length)
+        rate /= stage.config.target
+        length /= stage.config.target
+    report["main"] = rate * (model.flop_costs["main"] + model.slot_flop_costs["main"] * length)
+    return report

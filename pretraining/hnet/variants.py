@@ -1,0 +1,84 @@
+"""The registered H-Net configurations.
+
+Each entry records one reading of a source. IDs in the comments are the variant
+dimensions of `docs/hnet_notes_20261104.md` section 4. The main network is the
+512-wide KDA8. The byte stage is half that (upstream's 1024 / 1536 is 2 / 3, but
+the 128-wide attention heads need a multiple of 128), and stage 0 runs on every
+byte, so its width and depth, not the main network's, set the training cost.
+
+``v1_*`` follow the paper and public code, including eq 11's per-stage learning
+rates; ``v1_uniform`` removes those so `v2_*`, whose blog states no rates, have a
+matched control (`v2_unary_eq11` is the converse). ``v2_*`` follow the blog's
+targets and layouts with the router, alignment and first-chunk readings it leaves
+open. Upper-case layout letters carry an MLP, as in upstream's ``T1``.
+``*_local`` add this repository's own measured lessons from `pretraining.hbyte`:
+hashed n-grams at the byte stage and an attention layer in the byte decoder (a
+KDA-only decoder cost about 0.08 BPB there). Neither is in either source.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from pretraining.hnet.model import HNetConfig, StageConfig
+
+NGRAMS = (3, 4, 5, 6, 7, 8)
+
+BYTE_STAGE = StageConfig(dim=256, encoder="k4", decoder="k4", target=6.0)
+BYTE_STAGE_V2 = replace(BYTE_STAGE, target=4.57)  # matched to the BPE rate
+# Paper 2-stage: inner stage T1m4 / m4T1, targets (3, 3), widths D0 = D1.
+TWO_STAGE = (
+    replace(BYTE_STAGE, target=3.0),
+    StageConfig(dim=256, encoder="A1k4", decoder="k4A1", target=3.0),
+)
+# Blog 2-stage: "targeting 4x and 2x", with a sliding-window attention block
+# and four more Mamba-2 layers on each side.
+TWO_STAGE_V2 = (
+    replace(BYTE_STAGE, target=4.0),
+    StageConfig(dim=256, encoder="A1k4", decoder="k4A1", target=2.0),
+)
+LOCAL_DECODER = "k3a1"
+
+
+def _local(config: HNetConfig) -> HNetConfig:
+    first, *rest = config.stages
+    return replace(config, stages=(replace(first, decoder=LOCAL_DECODER), *rest), ngram_orders=NGRAMS)
+
+
+V1 = HNetConfig(stages=(BYTE_STAGE,), lr_mode="eq11")  # R0 S1 F1 E0 T0 A0 L0: the paper
+V1_2S = HNetConfig(stages=TWO_STAGE, lr_mode="eq11")
+# The "strong auxiliary loss" of the blog's rate-matched ladder; its coefficient
+# is unstated, so 0.3 is a prior with `v2_*_a1` and `_a3` as the sweep.
+V2_UNARY = HNetConfig(stages=(BYTE_STAGE_V2,), router="unary", ratio_weight=0.3)  # R1 S1 F1
+V2_SELF = replace(V2_UNARY, router="self")  # R2 S1 F1
+
+VARIANTS: dict[str, HNetConfig] = {
+    "v1": V1,
+    "v1_uniform": replace(V1, lr_mode="uniform"),  # L1: the control for v2_*
+    "v1_2stage": V1_2S,
+    "v1_local": _local(V1),
+    "v1_2stage_local": _local(V1_2S),
+    # Paper's own ablations, kept as checks that the mechanisms still matter.
+    "v1_no_ema": replace(V1, dechunk="repeat"),  # E1
+    "v1_no_confidence": replace(V1, confidence="none"),  # T2
+    # S3, Hwang's "performs much worse": a negative control on the alignment.
+    "v1_previous": replace(V1, alignment="previous"),
+    "v1_mean_pool": replace(V1, pool="mean"),  # S4; paper E.1 found it on par
+    "v2_unary": V2_UNARY,
+    "v2_self": V2_SELF,
+    "v2_unary_start": replace(V2_UNARY, first="start"),  # R1 S1 F2: byte 0 is usually unforced
+    "v2_pair_start": replace(V2_UNARY, router="pair", first="start"),  # R3
+    "v2_unary_direct": replace(V2_UNARY, confidence="direct"),  # R1 S1 F1 T1
+    "v2_self_direct": replace(V2_SELF, confidence="direct"),  # R2 S1 F1 T1
+    "v2_unary_delayed": replace(V2_UNARY, first="start", alignment="delayed"),  # R1 S2 F2
+    "v2_unary_two_sided": replace(V2_UNARY, ratio_form="two_sided"),  # Af1
+    "v2_unary_row": replace(V2_UNARY, ratio_scope="row"),  # As1
+    "v2_unary_a1": replace(V2_UNARY, ratio_weight=0.1),
+    "v2_unary_a3": replace(V2_UNARY, ratio_weight=1.0),
+    "v2_unary_eq11": replace(V2_UNARY, lr_mode="eq11"),  # L0
+    "v2_unary_2stage": replace(V2_UNARY, stages=TWO_STAGE_V2),
+    "v2_self_2stage": replace(V2_SELF, stages=TWO_STAGE_V2),
+    "v2_unary_local": _local(V2_UNARY),
+    "v2_self_local": _local(V2_SELF),
+    "v2_unary_2stage_local": _local(replace(V2_UNARY, stages=TWO_STAGE_V2)),
+}
