@@ -327,6 +327,9 @@ def parse_args(argv=None):
     ap.add_argument("--draft-blocks", type=int, metavar="N", help="--draft-width's block count")
     ap.add_argument("--oracle-first-draft", action="store_true",
                     help="drafts: gold answers in the first block, uncredited (``drafts.OracleDraftEnv``). The reader's positive control; its panels are contaminated by design")
+    ap.add_argument("--oracle-content", choices=("answer", "last_step", "last_step_foreign"), default="answer",
+                    help="--oracle-first-draft: what block 0 holds; last_step is the expression's final reduction, never its result, last_step_foreign another same-module prompt's; both train on those prompts only")
+    ap.add_argument("--no-sealed-bench", action="store_true", help="end without the sealed bench, leaving that panel unread")
     ap.add_argument("--oracle-reliability", type=float, default=1.,
                     help="--oracle-first-draft: the share of prompts whose first block is gold; the rest hold a same-module wrong answer")
     ap.add_argument("--oracle-near-miss", action="store_true", help="--oracle-reliability's wrong answers: gold with one digit changed")
@@ -575,6 +578,8 @@ def parse_args(argv=None):
         ap.error("drafts need --think-slots N (2 + W), --noise-free-answers, --own-thought-rows, --think-positions 0, and no direct sigma")
     if args.oracle_first_draft and (args.draft_width is None or not args.gated_thoughts or not args.noise_free_thoughts):
         ap.error("--oracle-first-draft needs gated, noise-free drafts")
+    if args.oracle_content != "answer" and (not args.oracle_first_draft or args.oracle_reliability != 1. or args.oracle_near_miss or args.oracle_own_foil or not args.no_sealed_bench):
+        ap.error("--oracle-content last_step* is a full-reliability --oracle-first-draft with --no-sealed-bench")
     if args.think_positions is not None and args.arm != "latent":
         ap.error("--think-positions lays out the latent arm's thoughts")
     if args.think_slots and (args.estimator == "pathwise" or args.baseline in CRITIC_BASELINES or args.mask_score
@@ -1891,12 +1896,12 @@ def main(argv=None):
     draft_layout = None if args.draft_width is None else DraftLayout(args.draft_blocks, args.draft_width, args.draft_target == "reversed")
     if args.think_slots and args.thought_writer is None:
         plain_pool = len(env.train)
-        layout_kwargs = {"layout": draft_layout, "reliability": args.oracle_reliability, "near_miss": args.oracle_near_miss, "own_foil": args.oracle_own_foil} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
+        layout_kwargs = {"layout": draft_layout, "reliability": args.oracle_reliability, "near_miss": args.oracle_near_miss, "own_foil": args.oracle_own_foil, "content": args.oracle_content} if args.oracle_first_draft else {"draft_period": None if draft_layout is None else draft_layout.period}
         env = (OracleDraftEnv if args.oracle_first_draft else TextEnv)(
             env.corpus, env.max_answer, think=args.think_slots, think_positions=args.think_positions,
             think_window=args.think_window, thought_noise=not args.noise_free_thoughts,
             own_thought_rows=args.own_thought_rows, **layout_kwargs)
-        if len(env.train) != plain_pool:
+        if len(env.train) != plain_pool and args.oracle_content == "answer":
             raise SystemExit(f"{plain_pool - len(env.train)} train episodes do not fit with {args.think_slots} "
                              "thinking slots: the plan would differ from the zero-slot control's")
     env.static_kv = args.arm == "latent"  # latent rollouts on static caches and CUDA graphs (``decode``)
@@ -1997,7 +2002,7 @@ def main(argv=None):
                     "train_decoder", "pairing", "thought_baseline", "plan_start", "direct_sigma", "noise_free_answers", "decoder_residual", "prompt_views")} | ({"clip_low": args.clip_low, "clip_high": args.clip_high}
                                          if args.surrogate == "clipped" else {})}
     if draft_layout is not None:
-        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "oracle_reliability": args.oracle_reliability, "oracle_near_miss": args.oracle_near_miss, "oracle_own_foil": args.oracle_own_foil, "credit": args.draft_credit}
+        contract["think"]["drafts"] = draft_layout.contract() | {"oracle_first": args.oracle_first_draft, "oracle_reliability": args.oracle_reliability, "oracle_near_miss": args.oracle_near_miss, "oracle_own_foil": args.oracle_own_foil, "oracle_content": args.oracle_content, "no_sealed_bench": args.no_sealed_bench, "credit": args.draft_credit}
     if args.own_thought_rows:
         contract["think"]["thought_row_init"] = args.thought_row_init
         contract["think"]["gated"] = args.gated_thoughts
@@ -2826,7 +2831,8 @@ def main(argv=None):
         pending.pop(0)
     if pending:
         print(f"stopped at {it}: milestones {', '.join(map(str, pending))} not reached", flush=True)
-    bench("sealed")
+    if not args.no_sealed_bench:
+        bench("sealed")
     digest = run.save({"model": actor.state_dict(), "thought_std": std_head.state_dict() if std_head else None,
                        "decoder": decoder.state_dict() if args.train_decoder else None,
                        "critic": critic.state_dict() if critic else None,

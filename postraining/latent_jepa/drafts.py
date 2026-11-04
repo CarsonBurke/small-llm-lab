@@ -7,16 +7,22 @@ through no recorded latent. It omits each slot's effect on later slots, as the a
 replay pass, a query's attention still sends gradient to the keys and values it reads, as every answer query's does.
 
 ``OracleDraftEnv``: the reader's controls. The first block's latents are the encoder's for the gold answer; below full
-reliability, on the other prompts, for a same-module wrong gold answer, so copying blindly earns only the reliability."""
+reliability, on the other prompts, for a same-module wrong gold answer, so copying blindly earns only the reliability.
+With ``content="last_step"`` the block instead holds the expression's final reduction, its operands computed and its
+result never written: the most a non-answer thought could hold. ``"last_step_foreign"`` holds another same-module prompt's,
+that arm's matched control."""
 
 from __future__ import annotations
 
 import zlib
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import Tensor
 
+from .build_step_bank import steps_of
+from .chain_ceiling import EXPRESSION_MODULES, evaluate, parse, read_answer, verified
 from .env import TextEnv
 from .marginal import expected_exact_match
 from .text import episode_rollout, parse_answer, think_columns
@@ -90,6 +96,20 @@ def draft_answers(ro, decoder, vocab, layout: DraftLayout) -> list[list[str | No
     return [[a and a[::-1] for a in row] for row in answers] if layout.reversed else answers
 
 
+def last_step(module: str, question: str, answer: str) -> str | None:
+    """The question's final reduction, e.g. ``35 - 2``; None off the verified expression modules or if a step divides by zero."""
+    tree = verified(question, answer) if module in EXPRESSION_MODULES else None
+    steps = None if tree is None else steps_of(tree)
+    return steps[-1][0] if steps and read_answer(steps[-1][1]) == read_answer(answer) else None
+
+
+def step_leaks(step: str, answer: str) -> bool:
+    """The final reduction already shows the answer up to sign, as in ``7 + 0``, ``0 - 7`` for -7, or ``5/3`` for 5/3."""
+    tree, gold = parse(step), read_answer(answer)
+    sizes = abs(evaluate(tree.left)), abs(evaluate(tree.right))
+    return abs(gold) in sizes or (tree.op == "/" and sizes == (abs(gold.numerator), gold.denominator))
+
+
 def near_miss(answer: str, drawn: int) -> str | None:
     """``answer`` with one digit changed, chosen by ``drawn``, never a new leading zero; None without a digit to change."""
     digits = [i for i, c in enumerate(answer) if c.isdigit()]
@@ -104,10 +124,29 @@ class OracleDraftEnv(TextEnv):
     """``TextEnv`` with gold answers in block 0, so any panel it runs is contaminated by design: it asks whether a reader
     can use perfect content, never how accurate the policy is. Thoughts are noise-free, so a group's rows share them."""
 
-    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, own_foil: bool = False, deployed: bool = False, own_std: float = .1, **kwargs):
+    def __init__(self, *args, layout: DraftLayout, reliability: float = 1., near_miss: bool = False, own_foil: bool = False, deployed: bool = False, own_std: float = .1, content: str = "answer", **kwargs):
         super().__init__(*args, draft_period=layout.period, **kwargs)
+        self.content, self.row_start = content, super().thought_row_start()
+        if content != "answer":  # only these prompts have a block, so only they train the reader
+            self.train = self.train.select([i for i, (m, q, a) in enumerate(zip(self.train.modules, self.train.questions, self.train.answers)) if last_step(m, q, a) is not None])
+            modules = np.array(self.train.modules)
+            self.by_module = {m: np.flatnonzero(modules == m) for m in sorted(set(self.train.modules))}
         self.layout, self.reliability, self.near_miss, self.own_foil = layout, reliability, near_miss, own_foil
         self.deployed, self.own_std = deployed, own_std  # deployed: block 0 is the policy's own answer and gold is never read
+
+    def thought_row_start(self) -> int:
+        """The full pool's, so a restricted pool's thought rows match the other oracle arms'."""
+        return self.row_start
+
+    def foreign_step(self, module: str, question: str, step: str) -> str:
+        pool = self.by_module[module]
+        drawn = zlib.crc32(question.encode())
+        for at in range(drawn, drawn + len(pool)):
+            j = int(pool[at % len(pool)])
+            other = last_step(module, self.train.questions[j], self.train.answers[j])
+            if other != step:
+                return other
+        raise ValueError(f"module {module} has one final reduction")
 
     def candidate(self, prompts, i: int, own: list[str | None] | None = None) -> list[int]:
         """Prompt ``i``'s block 0 answer ids, the choice fixed by its question: gold, or a wrong answer: the policy's own
@@ -115,6 +154,11 @@ class OracleDraftEnv(TextEnv):
         if self.deployed:
             return prompts.vocab.encode_batch([own[i] or ""])[0]
         question, gold = prompts.questions[i], prompts.answers[i]
+        if self.content != "answer":
+            step = last_step(prompts.modules[i], question, gold)
+            if step is None:
+                return []
+            return prompts.vocab.encode_batch([step if self.content == "last_step" else self.foreign_step(prompts.modules[i], question, step)])[0]
         drawn = zlib.crc32(question.encode())
         if drawn / 2 ** 32 < self.reliability:
             return [*map(int, prompts.answer_ids[i])]

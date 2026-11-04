@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, residual_shares
+from postraining.latent_jepa.drafts import DraftLayout, OracleDraftEnv, draft_answers, draft_q, last_step, residual_shares, step_leaks
 from postraining.latent_jepa.env import TextEnv
 from postraining.latent_jepa.gated_reader import add_gates
 from postraining.latent_jepa.marginal import expected_exact_match
@@ -319,3 +319,34 @@ def test_specialist_shares_pay_one_block_per_module():
 def test_a_reversed_layout_records_its_target():
     assert DraftLayout(5, 18, True).contract()["reversed"]
     assert not DraftLayout(5, 18).contract()["reversed"]
+
+
+def test_last_step_holds_the_final_reduction_and_never_its_result():
+    module = "arithmetic__mixed"
+    assert last_step(module, "What is (3 + 4) * 5 - 2?", "33") == "35 - 2"
+    assert last_step("arithmetic__mixed", "What is 3 + 4?", "8") is None  # a wrong corpus answer does not verify
+    assert last_step("comparison__sort", "What is 3 + 4?", "7") is None
+    assert not step_leaks("35 - 2", "33")
+    assert step_leaks("7 + 0", "7")
+    assert not step_leaks("28/4", "7")
+    assert step_leaks("0 - 7", "-7")
+    assert step_leaks("5/3", "5/3")
+    assert step_leaks("-7 + 14", "7")
+
+
+def test_a_last_step_block_is_the_step_and_empty_off_the_expressions(tmp_path):
+    env = OracleDraftEnv.__new__(OracleDraftEnv)
+    env.content, env.deployed = "last_step", False
+    vocab = PROMPTS.vocab
+    prompts = type("P", (), {"vocab": vocab, "modules": ["arithmetic__mixed", "comparison__sort"], "questions": ["What is (3 + 4) * 5 - 2?", "Sort 2, 1."], "answers": ["33", "1, 2"]})
+    assert env.candidate(prompts, 0) == vocab.encode_batch(["35 - 2"])[0]
+    assert env.candidate(prompts, 1) == []
+
+
+def test_a_foreign_last_step_is_another_prompts_and_fixed_by_the_question():
+    env = OracleDraftEnv.__new__(OracleDraftEnv)
+    env.content, env.deployed = "last_step_foreign", False
+    env.train = type("T", (), {"questions": ["What is 3 + 4 - 2?", "What is 9 - 1 - 3?"], "answers": ["5", "5"]})
+    env.by_module = {"arithmetic__mixed": np.array([0, 1])}
+    assert env.foreign_step("arithmetic__mixed", "What is 3 + 4 - 2?", "7 - 2") == "8 - 3"
+    assert env.foreign_step("arithmetic__mixed", "anything", "8 - 3") == "7 - 2"
