@@ -11,9 +11,14 @@ import hashlib
 import itertools
 import json
 import math
+import sys
 from pathlib import Path
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from postraining.latent_jepa.frozen_paths import recorded_path
 
 
 FACTORS = ("transfer", "layout", "outer_tf32", "mode", "repeat")
@@ -115,7 +120,7 @@ def audit(run):
     compiled_sources = json.loads((run / "compiled_sources.json").read_text())
     for relative, digest in compiled_sources.items():
         require(sha256_file(run / relative) == digest, f"generated compiler source changed: {relative}")
-    snapshot = Path(protocol["source_snapshot"]["path"])
+    snapshot = recorded_path(protocol["source_snapshot"]["path"])
     require(sha256_file(snapshot / "snapshot.json") == protocol["source_snapshot"]["manifest_sha256"], "source snapshot manifest changed")
     for relative, digest in json.loads((snapshot / "snapshot.json").read_text())["sha256"].items():
         require(sha256_file(snapshot / relative) == digest, f"frozen source changed: {relative}")

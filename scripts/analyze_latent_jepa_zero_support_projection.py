@@ -11,9 +11,14 @@ import hashlib
 import json
 import math
 from collections import Counter
+import sys
 from pathlib import Path
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from postraining.latent_jepa.frozen_paths import recorded_path
 
 ESTIMATORS = ("score_loo", "pathwise", "hybrid_loo")
 
@@ -92,7 +97,7 @@ def audit(run):
     verify_artifacts(run, completion["artifacts"])
     compiled = read_json(run / "compiled_sources.json")
     verify_artifacts(run, compiled)
-    snapshot = Path(protocol["source_snapshot"]["path"])
+    snapshot = recorded_path(protocol["source_snapshot"]["path"])
     snapshot_manifest = snapshot / "snapshot.json" if snapshot.is_dir() else snapshot
     require(sha256_file(snapshot_manifest) == protocol["source_snapshot"]["manifest_sha256"], "source manifest changed")
     verify_artifacts(snapshot_manifest.parent, read_json(snapshot_manifest)["sha256"])

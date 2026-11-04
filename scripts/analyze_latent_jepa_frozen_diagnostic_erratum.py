@@ -14,10 +14,15 @@ from collections import Counter, defaultdict
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 import unicodedata
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from postraining.latent_jepa.frozen_paths import recorded_path
 
 
 FAMILIES = ("action", "mean")
@@ -96,10 +101,10 @@ def audit(directory):
     protocol_hash = sha256_file(directory / "protocol.json")
     require(manifest["protocol_sha256"] == protocol_hash, "protocol SHA differs from manifest")
     require(manifest["protocol"] == protocol, "protocol contents differ from manifest")
-    original_analyzer = Path(protocol["source_snapshot"]["path"]) / "scripts" / "analyze_latent_jepa_frozen_diagnostic.py"
+    original_analyzer = recorded_path(protocol["source_snapshot"]["path"]) / "scripts" / "analyze_latent_jepa_frozen_diagnostic.py"
     require(protocol["analyzer_sha256"] == ORIGINAL_ANALYZER_SHA256 == sha256_file(original_analyzer),
             "original analyzer source differs from predeclared protocol")
-    snapshot_manifest = Path(protocol["source_snapshot"]["path"]) / "snapshot.json"
+    snapshot_manifest = recorded_path(protocol["source_snapshot"]["path"]) / "snapshot.json"
     require(sha256_file(snapshot_manifest) == protocol["source_snapshot"]["manifest_sha256"],
             "original source snapshot manifest changed")
     step_bound = float(protocol["gradient"]["parity"]["step_projection_absolute_error_max"])
@@ -542,7 +547,7 @@ def validation_erratum_receipt(directory):
 
     directory = Path(directory)
     protocol = json.loads((directory / "protocol.json").read_text())
-    original_path = Path(protocol["source_snapshot"]["path"]) / "scripts" / "analyze_latent_jepa_frozen_diagnostic.py"
+    original_path = recorded_path(protocol["source_snapshot"]["path"]) / "scripts" / "analyze_latent_jepa_frozen_diagnostic.py"
     require(sha256_file(original_path) == protocol["analyzer_sha256"] == ORIGINAL_ANALYZER_SHA256,
             "original frozen analyzer identity changed")
     spec = importlib.util.spec_from_file_location("original_frozen_diagnostic_analysis", original_path)

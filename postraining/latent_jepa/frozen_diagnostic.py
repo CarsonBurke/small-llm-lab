@@ -20,6 +20,7 @@ from torch import nn
 
 from .critic import CODECS, Critic, event_support_reason
 from .env import TextEnv, load_pretrained
+from .frozen_paths import recorded_path
 from .gate import load_grader, own_wrong, select_wrong
 from .model import padded_layout
 from .runs import load_parent, main_checkout, sha256_file, source_hashes
@@ -324,7 +325,7 @@ def main(argv=None):
     validate_protocol(protocol)
     if "source_snapshot" not in protocol:
         raise SystemExit("protocol must bind a fixed source snapshot")
-    snapshot_path = Path(protocol["source_snapshot"]["path"])
+    snapshot_path = recorded_path(protocol["source_snapshot"]["path"])
     snapshot_manifest = snapshot_path / "snapshot.json" if snapshot_path.is_dir() else snapshot_path
     if sha256_file(snapshot_manifest) != protocol["source_snapshot"]["manifest_sha256"]:
         raise SystemExit("source snapshot manifest digest mismatch")

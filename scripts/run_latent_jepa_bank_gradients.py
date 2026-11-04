@@ -25,6 +25,7 @@ import postraining.latent_jepa.frozen_diagnostic as diagnostic_source
 from postraining.latent_jepa.gate import load_grader
 from postraining.latent_jepa.model import padded_layout
 from postraining.latent_jepa.runs import load_parent, main_checkout, sha256_file, source_hashes
+from postraining.latent_jepa.frozen_paths import recorded_path
 
 
 ESTIMATORS = ("score_loo", "pathwise", "hybrid_loo")
@@ -128,7 +129,7 @@ def main(argv=None):
     if protocol["training"] != {"actor_updates": 0, "critic_updates": 0, "sft_updates": 0,
                                 "training_data_passes": 0, "learned_v": False, "optimizer": None}:
         raise SystemExit("training is forbidden")
-    snapshot = Path(protocol["source_snapshot"]["path"])
+    snapshot = recorded_path(protocol["source_snapshot"]["path"])
     snapshot = snapshot / "snapshot.json" if snapshot.is_dir() else snapshot
     if sha256_file(snapshot) != protocol["source_snapshot"]["manifest_sha256"]:
         raise SystemExit("source snapshot manifest changed")

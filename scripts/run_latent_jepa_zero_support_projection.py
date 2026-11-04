@@ -54,6 +54,7 @@ from postraining.latent_jepa.runs import (
     sha256_file,
     source_hashes,
 )
+from postraining.latent_jepa.frozen_paths import recorded_path
 
 
 def certify_zero_support(prefix, bank, env):
@@ -154,7 +155,7 @@ def main(argv=None):
         or protocol["repeat_gradient_tiny"] != 1e-10
     ):
         raise SystemExit("predeclared estimand or numerical bounds differ")
-    snapshot = Path(protocol["source_snapshot"]["path"])
+    snapshot = recorded_path(protocol["source_snapshot"]["path"])
     snapshot = snapshot / "snapshot.json" if snapshot.is_dir() else snapshot
     if sha256_file(snapshot) != protocol["source_snapshot"]["manifest_sha256"]:
         raise SystemExit("source snapshot changed")
