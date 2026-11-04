@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> None:
     snapshot = build_snapshot()
     verify_snapshot(snapshot)
     full = mlq_command(snapshot, args.name, args.passthrough, command)
-    print(f"snapshot {snapshot}")
+    print(f"snapshot {snapshot}", flush=True)
     if args.dry_run:
         print(" ".join(full))
         return
