@@ -177,21 +177,42 @@ The source of truth is `postraining/math_prompt.py`.
 Every workload that executes a model on the local GPU must go through `mlq`,
 including training, rollout gates, evaluation, generation, preprocessing that
 uses a model, benchmarks, and profiler runs. Experiments share one RTX 5090,
-so always request one-at-a-time execution:
+so always request one-at-a-time execution. Queue experiments from a source
+snapshot, because a queued job can start hours later and read modules lazily
+while the checkout keeps moving:
 
 ```bash
-mlq submit \
+.venv/bin/python scripts/snapshot_submit.py \
   --name <descriptive_name> \
-  --cwd "$PWD" \
-  --max-parallel-runs 1 \
   -- \
   <command> [args...]
 ```
+
+It runs `mlq submit --max-parallel-runs 1` from a read-only, content-addressed
+copy of the source under `.snapshots/`, with artifact directories linked back to
+the checkout, and passes other `mlq` options through. Plain `mlq submit --name
+<name> --cwd "$PWD" --max-parallel-runs 1 -- <command>` is fine for short jobs
+whose result you will read before changing the code, such as GPU tests.
 
 Use `mlq status`, `mlq logs <job-id>`, and `mlq wait <job-id>` to inspect or
 wait for jobs. Do not bypass a busy queue because the device briefly appears
 idle. Read-only analysis, formatting, and tests that do not execute a model on
 the GPU may run directly.
+
+## Model Families and No Worktrees
+
+**Do not create git worktrees or long-lived experiment branches in this
+repository**, whatever a general workflow suggests. Parallel research lives on
+`main`: a new line of work is a family or a variant, and a job's isolation comes
+from its snapshot. `docs/families.md` explains the system and how to add a family.
+
+- `families/catalog.py` records each family's stages and how to recognize its
+  checkpoints. `python -m families` lists them.
+- Pretraining runs through one engine: `python -m pretraining.train --family <key>`.
+- Post-training reaches a backbone through its adapter in `postraining/vapo/model/`.
+  A family without one fails closed with `UnsupportedStage`.
+- Keep an abandoned line's code reachable through a tag and a `NOTES.md` entry
+  saying why it was dropped, rather than through a checkout.
 
 ## Optimizer Facts (Read Before Reasoning About Step Sizes)
 
@@ -248,7 +269,8 @@ teacher uplift alone. Make conclusions only as strong as the measurements.
   post-training experiments.
 - Prefer explicit schemas and invariant checks over backward-compatibility
   shims. Remove obsolete paths when their artifacts are intentionally retired.
-- Preserve unrelated changes in the dirty worktree.
+- Preserve unrelated uncommitted changes in the checkout. Others may be working
+  in it at the same time, so stage explicit paths rather than `git add -A`.
 - Use `pytest` for relevant CPU/static tests. Queue CUDA parity and all other
   model/GPU tests through `mlq`.
 - Use TensorBoard data written by the run and canonical JSONL as the durable

@@ -38,7 +38,8 @@ and retained base-model capability under matched evaluation settings.
 
 | Path | Contents |
 | --- | --- |
-| [`pretraining/`](pretraining/README.md) | Model lineages, corpus configuration, and pretraining recipes |
+| [`families/`](docs/families.md) | The catalog of model families, their stages, and how checkpoints identify them |
+| [`pretraining/`](pretraining/README.md) | The shared engine, model families and lineages, corpus configuration, and pretraining recipes |
 | [`postraining/`](postraining/README.md) | SFT, RL, verifiers, rollout engines, and evaluation; directory spelling retained for existing paths |
 | [`scripts/`](scripts/README.md) | Dataset builders, launchers, diagnostics, benchmarks, and reports |
 | [`tokenization/`](tokenization/README.md) | Tokenizer experiments |

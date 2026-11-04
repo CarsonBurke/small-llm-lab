@@ -1,3 +1,20 @@
+# Pretraining
+
+New families run on one engine, with matched clocks, manifests and telemetry:
+
+```bash
+.venv/bin/python -m families
+.venv/bin/python scripts/snapshot_submit.py --name <name> -- \
+  .venv/bin/python -m pretraining.train --family <key> --name <name> --time-budget 600
+```
+
+- [`docs/families.md`](../docs/families.md): the system, and how to add a family
+- [`hnet/FAMILY.md`](hnet/FAMILY.md): H-Net v1 and the v2 readings
+- [`hbyte/FAMILY.md`](hbyte/FAMILY.md): hierarchical byte models and their token control
+- [`nanogpt_mini/FAMILY.md`](nanogpt_mini/FAMILY.md): the KDA base lineage, with standalone trainers
+
+The rest of this guide records the K3-inspired campaign and older recipes.
+
 # K3-inspired pretraining campaign
 
 This is the longer off-challenge foundation-model campaign intended to produce

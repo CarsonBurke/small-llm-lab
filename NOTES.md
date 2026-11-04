@@ -19408,3 +19408,55 @@ the pathwise / causal-adjoint / Stein paths; the actor stays IEEE fp32
     - Gradients are closer to fp64 under per-group (0.56-0.66x).
   - Under the pre-registered rule (every quantity within 1.5x, max abs)
     it fails, so per-group stays opt-in and the default is unchanged.
+
+## Worktree consolidation (2026-11-04)
+
+Research no longer uses git worktrees. Parallel lines live on `main` as families
+and variants (`docs/families.md`), and a queued job's isolation comes from
+`scripts/snapshot_submit.py`. On this date, 48 registered worktrees were removed,
+4 frozen snapshots registered as worktrees were unregistered and kept, and 37 local
+branches were deleted.
+
+**Where things went.**
+- `.worktrees/<name>/` for non-checkout data is now `archive/worktree_era/<name>/`,
+  gitignored and moved by rename (32,853 files before and after). This covers
+  `latent-jepa-frozen/` (78 snapshots), `dg-critic-screen-inputs-20261014`,
+  `dg-full-runtime-inputs-20261015`, `src_baseline_20261019`, the critic-study
+  execution and handoff directories, `dg-author-sources` and `_scratch`.
+- Sealed protocols keep recording the old absolute paths, since their bytes are
+  hash-bound. Analyzers resolve them through
+  `postraining/latent_jepa/frozen_paths.py:recorded_path` and still verify content
+  digests. The dated `scripts/submit_*` and `scripts/resume_*` that name old paths
+  are records of what was run and were not edited.
+- Commits: 89 local `archive/*` tags cover every old branch tip and worktree HEAD.
+  They are local only; `git push` does not send them.
+- Uncommitted state at removal: `archive/worktree_era/_archive/<name>.patch`,
+  `.untracked.tar.gz`, `.manifest.txt`. Each patch's size matched a fresh diff
+  before removal, and ignored non-cache files went into `.ignored.tar.gz`.
+
+**Landed on main:** the latent-JEPA line (merge 6be43ff), the primitive CE gate
+(2798633), the draft reader (356fa26), the 26 mechanism commits 1530e08..6570b9d,
+and their docs, tests and run scripts (ba10d0c, 591d411, acb2ecf).
+
+**Archived, not landed.** Each tag is `archive/ljepa-<line>-<date>`, and the reason
+is the recorded result:
+- `scale-choice`: frozen gate 15544 failed as pre-registered, so it never trained.
+- `thought-head`, `probe-explore`: jobs 15604 and 15605 were "unresolved" under
+  the pre-registered bar.
+- `sigma-pathwise`: retired with the stein Q target by the `action_derivatives`
+  constraint in the same October entries.
+- `lattice-credit`: job 15678 failed its bar, so it never trained.
+- `shear`: job 15677 averaged -.43 pp against its control, below the 2 pp bar.
+- `covariance`: a measurement probe rather than a mechanism main needs.
+- `milestones`, `batch`, `perf`: `git cherry` shows every commit is
+  patch-equivalent to one already on main.
+- `carry-store`, `memory-write-*`, `latent-jepa-geometry-*` code: experimental lines
+  kept out of main. Uncommitted state, including 8 lines of belief-adjoint
+  instructions in memory-write-actor's `CLAUDE.md`, is in the archive patches.
+- `shared-replay` commit e952592 missed the 1e-5 equivalence contract and is left
+  for an explicit decision.
+- `docs/primitive-ce-dev-only-20261104.patch` is deliberately unapplied.
+
+Pointers for lines that end here: FM9, job 17136 and FM10 in
+`docs/flow-matching-notes-20261102.md`; DirectQ and the `dg_c*` runs in this file's
+October entries and `postraining/runs/`.
