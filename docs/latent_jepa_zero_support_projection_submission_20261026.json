@@ -1,0 +1,8 @@
+{
+  "job": 15126,
+  "state_at_submission": "queued",
+  "submitted_at": "2026-10-27T00:56:45.204677+00:00",
+  "protocol_sha256": "1dbaf4a8de51f90d1a86a518981e3966bccc1e4e32a0beac3054dabbea4968af",
+  "source_and_analysis_frozen_before_submission": true,
+  "no_training": true
+}

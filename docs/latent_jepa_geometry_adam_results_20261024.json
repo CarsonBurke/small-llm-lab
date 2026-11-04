@@ -1,0 +1,41 @@
+{
+  "runs": [
+    {
+      "arm": "line",
+      "seed": 0,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s0_adam1_20261024"
+    },
+    {
+      "arm": "line",
+      "seed": 1,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s1_adam1_20261024"
+    },
+    {
+      "arm": "line",
+      "seed": 2,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s2_adam1_20261024"
+    },
+    {
+      "arm": "token4",
+      "seed": 0,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token4_s0_adam1_20261024"
+    },
+    {
+      "arm": "token4",
+      "seed": 1,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token4_s1_adam1_20261024"
+    },
+    {
+      "arm": "token4",
+      "seed": 2,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token4_s2_adam1_20261024"
+    }
+  ],
+  "aggregates": {}
+}

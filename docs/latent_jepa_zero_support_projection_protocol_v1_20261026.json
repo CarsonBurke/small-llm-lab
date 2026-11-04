@@ -1,0 +1,130 @@
+{
+  "analysis": {
+    "coefficient": 1,
+    "detach": "All q, dq, rewards, baselines and action-gradient coefficients detached before actor VJP. No learned V or fitted coefficient.",
+    "estimators": {
+      "hybrid_loo": "dq(z)/dz + epsilon/sigma * ((R-q(z)) - within-prefix mean of other63 residuals)",
+      "pathwise": "dq(z)/dz",
+      "score_loo": "epsilon/sigma * (R - within-prefix mean of the other63 rewards)"
+    },
+    "no_hidden_cancellation": "Report per-prefix action errors beside pooled predictor error; small pooled norm can arise from cancellation and is not per-state validity.",
+    "paired": "Hybrid/pathwise per-state squared-error ratios where denominator positive, with denominator-zero counts; ratio of summed squared errors descriptive only.",
+    "primary": "Per-prefix sample-mean action-vector squared norms against known zero; retain all37 vectors/errors. Report mean, median, min/max, zero counts. Also report all three pooled predictor gradient squared norms and pairwise cosines.",
+    "stop": "One300s bounded diagnostic; no radius/checkpoint/coefficient tuning, no new outcomes, no automatic actor training or data passes.",
+    "truth": "The target conditional action gradient and fixed-history predictor pullback are exactly zero. Only this null-control error is evaluated.",
+    "uncertainty": "One existing finite noise bank. Realized errors only: no estimated variance, population MSE, MCSE, bootstrap, unbiasedness proof, general estimator winner or actor-learning claim. LOO samples coupled; any action dispersion is descriptive only.",
+    "zero_score": "SF+LOO is exactly zero at finiteC because every reward is zero. It is a constant-reward reference, not evidence SF is generally superior."
+  },
+  "compiler_cache_root": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/.compiler_cache/ljepa_zero_support_projection_v1_20261026",
+  "continuations": 64,
+  "contract": {
+    "actor_projection": "Three fresh VJPs through the same compiled IEEE predictor graph, fixed packed histories, same parameter set, same grad flags and equal-prefix normalization. Predictor-only current-action Jacobian. Histories, encoder/prototypes/decoder fixed. No optimizer.",
+    "drift": "Actions remain anchored at stored TF32 means. Record IEEE actor means versus saved centers. This is a defined common local error projection, not the exact current-policy gradient. The exact-zero reference holds for any Jacobian/center.",
+    "fresh_query": "q and dq share one grad-enabled compiled IEEE forward, exact saved numerical actions, fixed cache, masks, positions, target symbols and weights. Save all boundary tensors and outputs before moving to the next prefix.",
+    "historical": "Report every original JSON gold-logp difference and unchanged historical1e-5 pass/fail. It is NOT acceptance for this new zero-truth estimand: old q is not part of its definition.15091 and old historical failures are not rescued.",
+    "provenance": "Protocol/source/parents/full input artifacts hashed; exact query/cache tensors saved; repeat and parity records; before/after model state hashes; compiler flags and disjoint cache root; copied Python sources explicitly not a complete portable kernel snapshot.",
+    "replay": "Two identical current-process queries; logp absolute1e-5 unchanged; raw-gradient relative-vector error\u2264.02 and cosine\u2265.99 above norm1e-10. Zero/nonzero mismatch fails; both-tiny cases are explicitly recorded. Original cached/full critic parity bounds unchanged."
+  },
+  "critic": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/final.pt",
+  "critic_sha256": "60c484ec02fcc82eef27b09c2d23f5990cd75801b46a1eb616378135c8812349",
+  "estimators": [
+    "score_loo",
+    "pathwise",
+    "hybrid_loo"
+  ],
+  "expected_prefix_count": 37,
+  "frozen_at": "2026-10-27T00:54:37.417115+00:00",
+  "historical_logp_atol": 1e-05,
+  "information_goal": "Measure realized critic estimator error on exactly impossible fixed-past gold events, and whether that error survives a shared predictor-parameter pullback. This is a new null-control estimand, not a retry or validation of15091.",
+  "input_completion_sha256": "fb3aeab601e10831c33e04f37fa2709e68659558ef6db4c559fa5e6eaac00274",
+  "input_qualification": {
+    "no_onepass_frozen_unfrozen_conclusion": true,
+    "preregistered_audit_passed": false,
+    "reason": "Original signed analyzer scalar norm check rejected2 records; declared-vector-bound audit erratum disclosed. Raw bank unchanged."
+  },
+  "input_run": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_frozen_critic_signed_v3_20261026",
+  "max_batch_rows": 1024,
+  "numerical_evidence": {
+    "completion_sha256": "632966dd14bd4a30bc51a8dadcc4abd02f67e0411d22579bde708e736abd76eb",
+    "conclusion": "Three states were internally bit-stable across96 query-factor cells; historical1e-5 remained failed on two states. No particular historical kernel/process cause established.",
+    "job": 15120
+  },
+  "original_gate": {
+    "decision_unchanged": true,
+    "pass": false,
+    "path": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/gate.json",
+    "sha256": "197297befa79d31b89879feab23c18d412f06fdde4180829cd896d3a8805f479"
+  },
+  "output_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_zero_support_projection_v1_20261026",
+  "population": {
+    "measurement": "Use original64 saved measurement noises per prefix and original stored conditional means; no new random draws or rollouts. Saved reward must be zero on every continuation.",
+    "proof": "Recompute actual loaded vocabulary/parser support. For all37 no end_answer may already appear in fixed past. Incompatible UTF8 byte prefix cannot become exact gold by appending. A special token before terminator makes parsing fail. Save proof details for every state.",
+    "selection": "Exactly the previously defined37 recoverable=False prefixes, all later-role; no selection by measured estimator error. Exclude the other170 states entirely.",
+    "support_reasons": {
+      "incompatible_answer_prefix": 34,
+      "special_in_fixed_prefix": 3
+    }
+  },
+  "precision": "actor_fp32_ieee_critic_fp32_ieee",
+  "prefix_ids": [
+    "p007_later_t1",
+    "p010_later_t4",
+    "p020_later_t4",
+    "p021_later_t15",
+    "p034_later_t2",
+    "p039_later_t4",
+    "p041_later_t4",
+    "p045_later_t4",
+    "p046_later_t1",
+    "p047_later_t1",
+    "p048_later_t5",
+    "p050_later_t1",
+    "p052_later_t3",
+    "p053_later_t4",
+    "p054_later_t1",
+    "p056_later_t2",
+    "p057_later_t2",
+    "p058_later_t1",
+    "p059_later_t3",
+    "p068_later_t2",
+    "p071_later_t1",
+    "p074_later_t5",
+    "p084_later_t17",
+    "p085_later_t5",
+    "p086_later_t17",
+    "p087_later_t11",
+    "p091_later_t1",
+    "p093_later_t1",
+    "p094_later_t1",
+    "p101_later_t1",
+    "p103_later_t1",
+    "p104_later_t1",
+    "p108_later_t3",
+    "p109_later_t2",
+    "p111_later_t2",
+    "p122_later_t3",
+    "p124_later_t5"
+  ],
+  "pretrain": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt",
+  "pretrain_sha256": "c831299b8fec7ba0d3d6b68d7fd09a668c5f46a3d30c311adbcb9cabb0c76a45",
+  "protocol_seconds": 300,
+  "redteam": "Independent frozen_protocol_redteam approved distinct null-control estimand, actual parser proof, same-forward q/dq, detached within-prefix LOO, per-state errors and pooled predictor projection. Final source SHA7c60b80c9980e87c8363b3439f378527f914144b4658606323e2c12bad6b6a6a reviewed after metadata additions; six pure tests pass. No historical endpoint is rescued.",
+  "repeat_gradient_cosine_min": 0.99,
+  "repeat_gradient_rtol": 0.02,
+  "repeat_gradient_tiny": 1e-10,
+  "repeat_logp_atol": 1e-05,
+  "scale": 0.05,
+  "schema": "latent_jepa_zero_support_projection/v1",
+  "source_snapshot": {
+    "manifest_sha256": "853a9e8009158418eee35ce26f1c56df345cfb0a47c1acbaa6ff3fb3a68df30b",
+    "path": "/home/marvin/Documents/repositories/parameter-golf/.worktrees/latent-jepa-frozen/zero_support_projection_v1_20261026"
+  },
+  "training": {
+    "actor_updates": 0,
+    "critic_updates": 0,
+    "learned_v": false,
+    "optimizer": null,
+    "sft_updates": 0,
+    "training_data_passes": 0
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "job": 15118,
+  "state_at_submission": "queued",
+  "time": "2026-10-27T00:37:41.123764+00:00",
+  "protocol_sha256": "1527415af235af256e9b430d052a9b4f76f83b9aad89129b86878023f8ae75b7",
+  "original15091_failed": true,
+  "no_automatic_estimator_expansion": true,
+  "prior_cancelled_job": 15117,
+  "prior_attempts": 0,
+  "cancellation_reason": "Lead checked an earlier source revision and cancelled prematurely; final frozen source already reserved output before compile initialization. No source/protocol change, zero GPU time.",
+  "replacement_time": "2026-10-27T00:39:30.627194+00:00"
+}

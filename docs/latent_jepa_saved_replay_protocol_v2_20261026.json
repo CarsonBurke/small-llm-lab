@@ -1,0 +1,119 @@
+{
+  "analysis": {
+    "historical_limit": "Historical exact action/cache bytes and compiled artifacts were not saved. Test mathematical reconstruction; do not assert old-process arithmetic identity.",
+    "no_gate_replacement": true,
+    "no_partial_scientific_inference": true,
+    "no_posthoc_relaxation": true,
+    "primary": "Identify which factors alter outputs for identical first 64 actions, and whether historical row reconstruction restores the historical 1e-5 endpoint.",
+    "stop": "One bounded characterization attempt. Any follow-up requires an observed mechanism and separately frozen, reviewed contract. User authorizes continued narrow diagnostics, no broad training.",
+    "unit": "Fixed prefix by predeclared factor cell; report every cell."
+  },
+  "construction": {
+    "conditions": "Original baseline 64 plus first 15 signed conditions gives 1024 rows. Order: gold, wrong, random; radii .005, .01, .02, .2; negative then positive.",
+    "history": "Stored history and validity; position equals total valid history. Original padded_layout. Grad-enabled IEEE critic prefill, detached caches. No new actor states.",
+    "noise": "Use unchanged persisted banks and hashes; no RNG regeneration.",
+    "outer_tf32": "The historical outer context allowed TF32; failed15091 disabled it. Test both outer contexts with the critic always scoped to IEEE, using the same saved cache and actions. Report this as a factor, not assumed equivalent compilation.",
+    "provenance": "Persist exact query and cache tensors with content hashes, strides, dtypes, offsets, masks, positions, targets; logp, q and dq outputs; model state hashes; Torch/CUDA/device/backend/compile flags; RNG states and compiler cache provenance.",
+    "repeat_order": "Retain initial and final canonical mixed-query anchors across the entire factor sequence, in addition to two identical calls per cell. This observes call/compile history drift.",
+    "scope_caveats": "Gold-only VJP differs from15091 gold-plus-wrong duplicated-copy objective; forward inputs remain matched. Selected later-role warmup omits other historical first-role prefixes. No exact historical process reproduction claimed.",
+    "selection": "Failing p001, preceding p000 and first later-role p007 fixed before outputs; no outcome selection.",
+    "units": "Gold/wrong JSON vectors are raw FP32 mean gradients. Divide by the saved Python double norm using original FP32 arithmetic. Random is already a unit vector and must not be normalized again.",
+    "warmup": "Reconstructed critic order: prefill, D128 direction query and VJP, first-role parity, all action chunks, mean factor queries. Historical actor rollouts, allocator state and full compile history are unavailable; exact historical process reproduction is not claimed."
+  },
+  "continuations": 64,
+  "critic": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/final.pt",
+  "critic_sha256": "60c484ec02fcc82eef27b09c2d23f5990cd75801b46a1eb616378135c8812349",
+  "endpoints": {
+    "derivatives": "Raw gold VJP sums probability over the first 64 independent rows. Frozen critic weights. Compare forward versus VJP and mixed versus duplicate layouts; original cached/full parity checks remain unchanged.",
+    "failure": "Fail incomplete for changed input identities, unmatched weights, training, state changes, origin mismatch or original parity failure. Characterization may complete with a failed historical endpoint; this records failure and does not alter its tolerance. No automatic expansion to all 207 prefixes or estimator evaluation.",
+    "historical": "All 64 gold log probabilities against the original first mean chunk JSON: absolute tolerance 1e-5, relative tolerance zero. Report each factor separately. Same-process success cannot rescue historical failure.",
+    "numerical_parity": "Original v3 bounds: logp atol/rtol .002; gradient atol 2e-5, rtol .002; cosine minimum .99; relative vector error maximum .02; tiny norm floor 1e-10.",
+    "preprocessing": "Require bit-identical 64 origins from full measurement bank copied to CUDA then sliced versus CPU slice copied to CUDA. Save hashes and strides. No regenerated noise.",
+    "same_process": "Identical inputs, caches, targets and masks repeated in this process: log probability absolute tolerance 1e-5, relative tolerance zero. Keep distinct from historical replay."
+  },
+  "frozen_at": "2026-10-27T00:36:49.385926+00:00",
+  "information_goal": "Resolve15091crossprocess replay failure by reconstructing historical fixed query rows and separating mathematical input identity, numerical layout/compile/call provenance, and same-process determinism. No estimator/actor-learning conclusion from this characterization.",
+  "input_completion_sha256": "fb3aeab601e10831c33e04f37fa2709e68659558ef6db4c559fa5e6eaac00274",
+  "input_qualification": {
+    "no_onepass_frozen_unfrozen_conclusion": true,
+    "preregistered_audit_passed": false,
+    "reason": "Original signed analyzer scalar norm check rejected2 records; declared-vector-bound audit erratum disclosed. Raw bank unchanged."
+  },
+  "input_run": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_frozen_critic_signed_v3_20261026",
+  "layouts": [
+    "mixed_v3",
+    "duplicate_pad"
+  ],
+  "logp_atol": 1e-05,
+  "max_batch_rows": 1024,
+  "modes": [
+    "forward",
+    "gold_vjp"
+  ],
+  "original_gate": {
+    "decision_unchanged": true,
+    "pass": false,
+    "path": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/gate.json",
+    "sha256": "197297befa79d31b89879feab23c18d412f06fdde4180829cd896d3a8805f479"
+  },
+  "outer_tf32": [
+    true,
+    false
+  ],
+  "output_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_saved_replay_v2_20261026",
+  "ownership": "Session 49a35894 owns continuation. Other PG sessions Idle; latest actual Claude native fe737dc3 ends at 13:16 session limit. No active or queued competing PG diagnostic; only historical held 14180. Inbox empty.",
+  "precision": "critic_fp32_ieee_compiled",
+  "predictions": {
+    "historical_process": "Exact historical query/cache bytes and code artifacts are missing. Successful same-process identity does not establish cross-process numerical portability.",
+    "mode_factor": "Forward-only and gold VJP both use grad-enabled inputs. Calling backward after saving outputs should not change those forward outputs.",
+    "outer_flag": "Critic context disables TF32 in both outer settings. Mathematical equality is expected; compilation or backend provenance differences are an explicit diagnostic endpoint.",
+    "row_factor": "Critic operations are independent across batch rows. With identical first64 inputs, cache rows, masks, targets and generated kernels, changing only other rows should not alter the mathematical result. Any numerical differences require investigation; no semantic coupling is expected.",
+    "transfer_factor": "The saved noise values are identical. Full-bank transfer versus packed-slice transfer is expected to produce identical origins; test exact equality on GPU before query."
+  },
+  "prefix_ids": [
+    "p000_first_t0",
+    "p001_first_t0",
+    "p007_later_t1"
+  ],
+  "pretrain": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt",
+  "pretrain_sha256": "c831299b8fec7ba0d3d6b68d7fd09a668c5f46a3d30c311adbcb9cabb0c76a45",
+  "prior_failure": {
+    "attempt": 12035,
+    "job": 15091,
+    "max_abs_logp_error": 1.049041748046875e-05,
+    "no_partial_scientific_comparison": true,
+    "predeclared_logp_atol": 1e-05,
+    "status_preserved": "failed"
+  },
+  "protocol_seconds": 300,
+  "radii": [
+    0.005,
+    0.01,
+    0.02,
+    0.2
+  ],
+  "redteam": "Independent frozen_protocol_redteam approved exact construction, cache reuse, grad-enabled forward, full-sequence anchors, separate unchanged endpoints and no automatic estimator expansion. Six pure tests pass.",
+  "repeats": 2,
+  "scale": 0.05,
+  "schema": "latent_jepa_saved_replay/v1",
+  "source_snapshot": {
+    "manifest_sha256": "ed51e508b8f16e1642b751a3d2562176e29b105b027cd73d00aa39d86b5ccf7b",
+    "path": "/home/marvin/Documents/repositories/parameter-golf/.worktrees/latent-jepa-frozen/saved_replay_v2_20261026"
+  },
+  "static_audit": {
+    "path": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_saved_query_reconstruction_20261026/static_audit.json",
+    "sha256": "83c6759f3f3224669b58abf2f4329ca95e808e00f45d3d4eb9813e0073892492"
+  },
+  "training": {
+    "actor_updates": 0,
+    "critic_updates": 0,
+    "learned_v": false,
+    "optimizer": null,
+    "sft_updates": 0,
+    "training_data_passes": 0
+  },
+  "transfer_modes": [
+    "full_then_slice",
+    "slice_then_transfer"
+  ]
+}

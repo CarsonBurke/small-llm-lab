@@ -1,0 +1,9 @@
+{
+  "time": "2026-10-27T00:43:23.642282+00:00",
+  "analyzer_sha256": "23aeb7375a8bf2291bb43d85291d88bec71675ea01c90557b90887f7f2796fdc",
+  "source": "/home/marvin/Documents/repositories/parameter-golf/.worktrees/latent-jepa-frozen/saved_replay_analysis_v2_20261026/analyze_latent_jepa_saved_replay.py",
+  "protocol_sha256": "0604fdff8cb71657bf6fafb5a978227fb7fc6afa02e4d0d0a4b8be52e73f41f8",
+  "v3_job_submitted": false,
+  "outputs_seen": false,
+  "prior15118": "failed before model execution; no numeric outputs"
+}

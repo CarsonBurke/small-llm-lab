@@ -760,3 +760,61 @@ Difficulty strata come from the shared parent's iteration-0 bench. The parent's 
     - |α|, |β| < 0.01, so the baseline is essentially MaxRL's own level.
   - So C's margin over N is more plausibly the warmup's, or optimizer-trajectory noise, than the critic's. This is untested: the default keeps the critic because the user chose C's recipe, not because the critic was shown to help.
   - The isolating contrast would be C with `--baseline group`.
+- **Final (MLQ 15412, plateau-culled at 7500).** No dev greedy gain above 0.005 since the 3500 record (0.2470). The 6500 bench (0.2511) fell 0.0009 short of the threshold.
+  - Dev greedy / sampled / pass@8 from 4500 to 7500: .233/.215/.392, .246/.225/.401, .248/.231/.400, .243/.230/.400, .251/.230/.405, .239/.222/.398, .242/.227/.400.
+  - Sealed (once, at 7500): .1174 / .1036 / .2103.
+  - M, MQ and N were cancelled before a sealed bench, so no sealed comparison exists.
+  - The critic stayed ineffective throughout: held-out action R² was negative at every iteration, and |α|, |β| ≤ 0.01.
+- **CUDA validation of the default** (MLQ 15413, snapshot `default_recipe_15412_v1_20261028`): 128 passed, including `test_default_recipe_runs_end_to_end`, the bare invocation run end to end.
+
+## Amendment: Q(s, a) in place of the return, and its frozen probe (user steering, 2026-10-28; written before any run)
+
+- **Requested estimator** (`--q-credit action_value`, opt-in; the default stays `control_variate`): the actor coefficient w (Q(s_t, a_t) − m), with MaxRL's w = N c_i and m_i (functions of the other rows only).
+  - Q is the served, pre-fit, detached BackboneQ value.
+  - The decoder term N c_i ∇q_i and the critic's target E[R | z] are unchanged.
+- **Its expectation.** By Stein's lemma, under Q = c + u·ε:
+  - The mean step is w (u/σ)·∇μ. The c − m part is zero-mean noise, and the std head's expected step is zero.
+  - The bias is w E[(Q − Q^π) score].
+  - A fresh, zero-head critic gives −w m on every action: no expected signal until u learns.
+- **Blocker read from 15412.** u has never predicted G out of sample: held-out action R² was −0.11 to −0.08 at every iteration. No run follows until a frozen probe shows the action signal exists.
+- **Probe** (`q_credit_probe.py`, MLQ 15415 after validation 15414; inputs pinned at `runs/ljepa_q_credit_probe_inputs_20261028/run15412_iter006000.pt`).
+  - Data: 64 fresh batches of 64 × 16 from the run's plan past iteration 6000, unseen by the checkpoint. Nothing is fitted on them.
+  - Credits compared: return (N a_i), action_value, action_advantage w(Q − c), control_variate, qprop and value_td.
+    - qprop is w(G − Q)·score + w(u/σ)·∇μ, unbiased for any u.
+    - value_td is w(c_{t+1} − c_t), with G after the last action.
+  - Gradient statistics: U-statistic |E g|², SNR, cos(E g, E g_return) and ascent, with jackknife SEs, over the actor's and the std head's parameters.
+  - Also: calibration, and head capacity (linear and MLP Q against their own V on the frozen critic states, held out by prompt).
+  - **Built-in check.** The unbiased credits (control_variate, qprop) must have cos ≈ 1 with return. If they do not, the probe is not resolving the expected gradient.
+
+## Result: action_value (MLQ 15416), cancelled after the 1500 bench
+
+- **Benches**, greedy / sampled / pass@8, against the default recipe C (MLQ 15412) at the same iteration:
+
+  | iteration | 15416 action_value | 15412 C |
+  |---|---|---|
+  | 500 | .1144 / .1028 / .2645 | .1968 / .1653 / .3535 |
+  | 1000 | .1341 / .1119 / .2882 | .2231 / .1932 / .3850 |
+  | 1500 | .1328 / .1164 / .2721 | .2242 / .1992 / .3798 |
+
+- **Telemetry.** The critic's held-out action R² stayed at −0.10 to −0.12. The per-batch cosine with MaxRL's gradient was about 0.
+  - That per-batch cosine does not show the expected gradients are orthogonal: probe 15415 left E g_return unresolved (|E g|² = 24 ± 51).
+  - What 15415 does resolve: at least about 98% of action_value's expected step is critic error.
+- **Why it stopped.** Root cancelled it at about iteration 1733. The stop rests on the measured underperformance. The run's checkpoint and reports are kept.
+
+## Amendment: action_value after a 12-minute critic-only warmup (user order, 2026-10-28; written before the run)
+
+- **Request.** Retry the exact w_i (Q(s, a) − m_i) run (`--q-credit action_value`, MLQ 15416's command) with about 720 s of wall-clock critic-only pretraining before any actor update (`--q-warmup-seconds 720`). The only change from 15416 is the warmup; the Q signature is unchanged (Q = c(s) + u(s)·ε, linear head, own backbone).
+- **During the warmup, frozen:** actor, encoder, decoder and std head. The rollouts, critic forward, target and `q_step` are exactly the joint loop's:
+  - fresh on-policy batches of 64 prompts × 16;
+  - the target is the exact decoder marginal E[R | z];
+  - one q_step per batch, with the backbone on PE NorMuon / Adam at the recipe's rates, WD 0;
+  - the critic's NorMuon momentum warms over its own update count.
+- **Prompts.** The warmup consumes the one-pass plan's first batches, each once. The actor's iteration it then reads plan batch (warmup batches + it), so joint RL never sees a warmup prompt.
+  - Dev and sealed stay disjoint, as the plan excludes them. The critic never fits on them.
+  - The warmup's rollouts use their own seed domain (5 << 60).
+- **Transition.** When the time is spent, after the step in flight, `q_warmup.pt` (sha256-recorded) holds the critic and its optimizer states, and `q_warmup.json` records:
+  - actual elapsed seconds, updates and unique prompts;
+  - plan batches;
+  - held-out diagnostics. Each batch's critic error before its own step is on unseen prompts: MSE of Q and c, action R² by region, prompt-value error and the leave-one-out reference.
+  The warmup also checks the frozen modules are bit-identical. The joint run then carries the critic and its optimizers forward; the actor, matrix and std optimizers start fresh. Per-batch warmup telemetry goes to `q_warmup.jsonl` and TensorBoard `q_warmup/`.
+- **Comparison.** Against 15416, same settings without the warmup, and C (15412), the default, at matched iterations. The default recipe stays C unless this run beats it on matched benches.

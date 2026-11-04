@@ -1,0 +1,251 @@
+{
+  "actor_reference_target_kl": 0.02,
+  "analysis": {
+    "bootstrap_draws": 2000,
+    "bootstrap_seed": 0,
+    "central_difference_denominator": "2*radius; report unscaled contrast alongside derivative estimate",
+    "interval_limits": "prompt heterogeneity and realized measurement banks; no independent bank/fit-seed replication; split-half direction agreement reported separately",
+    "irrecoverable": "gold event incompatible with fixed bytes/horizon has structurally zero reach; retain critic p/norm diagnostics separately and assert measured gold rewards zero there; do not treat zero contrast as useful derivative evidence",
+    "no_additional_run_for_inconclusive_result": true,
+    "no_radius_or_checkpoint_selection": true,
+    "no_replacement_gate_pass": true,
+    "primary_cohorts": "gold all retained prefixes, accompanied by fixed-past structurally recoverable and irrecoverable cohorts; wrong supported named-event cohort only, with all abstentions/counts retained",
+    "primary_directions": [
+      "gold",
+      "wrong"
+    ],
+    "primary_family": "mean",
+    "primary_outcome": "own-target paired signed central contrast: reward(+delta)-reward(-delta)",
+    "primary_radius": 0.01,
+    "random_control": "one fixed independent random unit direction per prefix, shared across families, paired signs; descriptive paired direction-minus-random contrasts",
+    "resolution": "C64; paired discordance counts and intervals; no observed change or interval including0 is unresolved, not proof of zero derivative",
+    "secondary": [
+      "positive_and_negative_baseline_relative_changes",
+      "action_vs_mean_same_named_event",
+      "small_radius_sensitivity_0.005_0.02",
+      "overshoot_reference_0.2",
+      "critic_probability_vs_outcome_changes",
+      "decoder_crossings",
+      "gradient_stability",
+      "independent_selection_headroom_strata"
+    ],
+    "strata": "all prefixes; independently selected headroom/recoverable strata only; never filter by measured intervention deltas",
+    "unit": "prompt; average retained prefixes within prompt, then equal prompt mean",
+    "unsupported_wrong": "retain as explicit abstentions/counts; do not replace with NULL or silently drop",
+    "zero_directions": "retain and report; zero displacement distinct from decoder-flat response"
+  },
+  "analyzer_sha256": "1386b89d265436f28112ab91a825ed6ec798e128a31355bef798fe0c9029b8c1",
+  "continuations": 64,
+  "correction_of": {
+    "cause": "compiled donated buffers reject retained-graph multi-goal VJPs; corrected to mathematically equivalent one-VJP independent goal copies",
+    "combined_attempt_wall_allowance_seconds": 900,
+    "intervention_records_written": 0,
+    "job": 15073,
+    "protocol_sha256": "96c0eb6a1c38141e302a5eeeb46e3c78eea55a5c9e94c10b72a64dd2b6a7e93d",
+    "statistical_analysis_unchanged": true,
+    "wall_time_limit_seconds": 840
+  },
+  "critic": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/final.pt",
+  "critic_sha256": "60c484ec02fcc82eef27b09c2d23f5990cd75801b46a1eb616378135c8812349",
+  "design_proxy": {
+    "at_z0": {
+      "gold": 0.3333333333333333,
+      "gold_gradient": 0.1111111111111111,
+      "gold_minus_wrong_direction_gain": 0,
+      "wrong": 0.3333333333333333,
+      "wrong_gradient": 0.1111111111111111
+    },
+    "gold": "exp(z)/(1+2*exp(z))",
+    "implication": "disjoint goals may have identical correct positive gradients against a third event; do not require gradient opposition",
+    "other": "1/(1+2*exp(z))",
+    "type": "deterministic three-class exact probabilities, no neural model",
+    "wrong": "exp(z)/(1+2*exp(z))"
+  },
+  "direction_samples": 64,
+  "directions": [
+    "gold",
+    "wrong",
+    "random"
+  ],
+  "families": [
+    "action",
+    "mean"
+  ],
+  "frozen_at": "2026-10-26T15:00:37.738990-07:00",
+  "gradient": {
+    "actor_frozen": true,
+    "critic_input_grad_enabled_for_all_value_and_gradient_queries": true,
+    "critic_weights_frozen": true,
+    "decoder_frozen": true,
+    "matched_batch_arithmetic": "pad condition chunks to constant max_batch_rows with duplicate/no-op measurement rows, discard padding; duplicated baseline scenarios audit numerical drift across chunks; no added independent samples",
+    "mean_direction": "average raw action gradients over independent direction samples, then normalize",
+    "norm_accumulation": "float64 norm/cosine reductions of float32 raw gradients; no alternate objective or log-gradient substitution",
+    "padding": "all continuation and cached-critic current-action queries padded to max_batch_rows1024 with exact duplicated real rows/noise, discardpads; prefill fixed once; gradients sum retained outputs only",
+    "parity": {
+      "duplicate_baseline": "samebank duplicated baseline in every condition chunk; exact binary/tokens/answers and logp_atol1e-5",
+      "failure": "fail incomplete; no publishable complete diagnostic",
+      "first_prefix_full_vs_cached": "same frozen critic, same grad-enabled input path, fixed padded neural batch",
+      "full_gradient_norm_floor_for_relative_tests": 1e-10,
+      "gradient_cosine_min": 0.99,
+      "log_probability_atol": 0.002,
+      "log_probability_rtol": 0.002,
+      "relative_gradient_vector_error_max": 0.02,
+      "step_projection_absolute_error_max": 1e-05,
+      "tiny_gradient_policy": "explicitly flag; do not silently normalize as reliable direction"
+    },
+    "record_gold_wrong_cosine": true,
+    "same_random_direction_across_families": true,
+    "split_half_norm_and_cosine": true
+  },
+  "interpretation": {
+    "boundary_distances": "analytical nearest-prototype ray geometry; implemented TF32 token flips are authoritative, not analytically certified by these distances",
+    "compiled_bank_is_new_diagnostic_not_historical_rerun": true,
+    "disjoint_goal_gradients_can_align": true,
+    "history_mean_replay_error": "record recomputed mean versus compiled-base mean; new cached conditional mean is authoritative for M; no exact historical-state or A/M numerical equivalence claim",
+    "large_action_radius_is_not_actual_policy_KL": true,
+    "no_actor_learning_claim": true,
+    "no_onepass_frozen_unfrozen_claim": true,
+    "positive_gold_along_wrong_not_intrinsic_specificity_failure": true
+  },
+  "max_answer": 32,
+  "max_batch_rows": 1024,
+  "measurement_continuations": 64,
+  "noise": {
+    "auxiliary_independent_streams": [
+      "random"
+    ],
+    "common_across": [
+      "family",
+      "direction",
+      "sign",
+      "radius"
+    ],
+    "independent_streams": true,
+    "measurement_index": [
+      "prefix_id",
+      "continuation_id",
+      "absolute_answer_slot",
+      "latent_coordinate"
+    ],
+    "no_draw_count_or_batch_order_dependence": true,
+    "persist_exact_bank_or_verified_content_hash": true,
+    "streams": [
+      "selection",
+      "direction",
+      "measurement"
+    ]
+  },
+  "observability": [
+    "exact_targets_and_codec_symbols",
+    "wrong_selection_source_and_exclusion_reasons",
+    "selection_and_measurement_absolute_baseline_counts",
+    "all_paired_continuation_returns",
+    "critic_gold_and_wrong_probabilities",
+    "raw_gradient_norms_vectors_and_zero_flags",
+    "mean_gradient_split_half_agreement",
+    "gold_wrong_gradient_cosine",
+    "step_norm",
+    "current_decoder_token_and_directional_boundary_distances",
+    "decoder_and_answer_discordances",
+    "fixed_history_latents_and_mu",
+    "noise_bank_identity",
+    "before_after_model_state_hashes",
+    "complete_condition_cartesian_product",
+    "old_style_action_wrong_target_support_reason",
+    "mean_replay_error_vs_primary_radius",
+    "duplicate_baseline_coupling_checks",
+    "actual_loaded_grammar_mask",
+    "actual_signed_displacement_projection"
+  ],
+  "original_gate": {
+    "decision_unchanged": true,
+    "pass": false,
+    "path": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/gate.json",
+    "sha256": "197297befa79d31b89879feab23c18d412f06fdde4180829cd896d3a8805f479"
+  },
+  "owner_session": "49a35894-5e49-4777-bc77-17168ee49f04",
+  "ownership_evidence": "2026-10-26 14:34 Vancouver: all Parameter Golf Claude sessions Idle; latest native fe737dc3 ends 13:16 Vancouver usage-limit reset15:40; no active successor across all matching native project directories.",
+  "panel_prompts": 128,
+  "population": {
+    "base_seed": 11,
+    "exact_historical_latent_or_207_prefix_reproduction_claimed": false,
+    "fallback_and_role_rng": "env.wrong(panel, CUDA generator seeded seed+12) once; role_positions consumes same generator afterward; recorded new compiled bank is not asserted historical-identical",
+    "panel_seed": 5,
+    "prefix_rule": "one compiled frozen-policy base trajectory; all eligible first/later roles; no outcome-based prefix inclusion or regeneration",
+    "roles": [
+      "first",
+      "later"
+    ],
+    "sealed_used": false,
+    "split": "dev"
+  },
+  "precision": "fp32_tf32",
+  "pretrain": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt",
+  "pretrain_sha256": "c831299b8fec7ba0d3d6b68d7fd09a668c5f46a3d30c311adbcb9cabb0c76a45",
+  "primary_radius": 0.01,
+  "protocol_seconds": 780,
+  "radii": [
+    0.005,
+    0.01,
+    0.02,
+    0.2
+  ],
+  "redteam": "Independent reviewer frozen_protocol_redteam approved viability subject to these recorded conditions; implementation parity/coupling tests required before measurement.",
+  "reference_mean_shift_radius": 0.01,
+  "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_frozen_critic_signed_v2_20261026",
+  "scale": 0.05,
+  "schema": "latent_jepa_frozen_diagnostic/v1",
+  "seed": 0,
+  "selection_continuations": 64,
+  "source_snapshot": {
+    "manifest_sha256": "844fb5e72315bdb85bb9b2a1d2a79669c760e42290c8b6addb48c8701ce35faa",
+    "path": "/home/marvin/Documents/repositories/parameter-golf/.worktrees/latent-jepa-frozen/signed_diagnostic_v2_20261026"
+  },
+  "sources": {
+    "__init__.py": "8e617797881ee4e850c6d0b06184234a5982da1e9ba600a9842af9068b56c3e0",
+    "bench.py": "2bfc95018aa18eff018613d792d8ea31da6845b472ef34390d898d60a1940127",
+    "build_corpus.py": "bf93d4862c0813b7e61ca83c9aa6b3a05449ef9b1955c47e5f2ec37e9511ac33",
+    "build_token_corpus.py": "f208f9cc7e9857131d243249bdc14a840e8afb9aaad1de2e48ce32e65d7b99a1",
+    "critic.py": "5c4ed0728593f68683471167c16f2095cf641f0fe5f7922b4d04dfed6a0c2f96",
+    "decoder.py": "eff2431eebedd4283acf921e8a43defc3309971d7019b84cabcc4c88cd2e92b5",
+    "env.py": "c35537b357cd6fa2abd3d365492d1a57980178f275dd416f17b478e3e5f5cbe9",
+    "evaluate.py": "e84ef09bc2616137b2c57bcb2e065027940ac049f9379bcb64e759542d4257fc",
+    "frozen_diagnostic.py": "fc2ddd357d2c80b21bda679b03db0882d22bc19572dc2babffe57bdcefc625c5",
+    "gate.py": "0ba7b30f86fe85c9c022d618b38d73067eb7b7eece84a5c18fc89399123081a2",
+    "linear_ce.py": "f85b02dd55111e586ee42a062d78730aceaf27953942d29826a99dc0b78ac83e",
+    "lookup.py": "dbf20aa0f5cb5891f6c08bea0e740407f07ec35f2410e3c9d7349d4e0bff97ba",
+    "model.py": "fd16fd7a60c6ecf472c6147d0f85aff9e452b9119c6e871c13571208ccc34049",
+    "optim.py": "e4b621570b2c82e6fb78d007e99c4c3b37a9475892ee680428d9dea1fdfacf97",
+    "pretrain.py": "0098f838dd977e319dda37e223fc6131f2fd21b2c083a12b8e08ace594767919",
+    "rl.py": "265eb6182c03155372658be1ee242ad074de607845d6faa5253de1c0ae3693d9",
+    "runs.py": "9c3b33fdef99e74f72a44ee39f01146f590a379444429692fbe321e56531ad54",
+    "scan.py": "e0ed02977a536ef34f7eeba4b813b883d512678836b12db69c938877d7be65e3",
+    "sft_onepass.py": "b4017ca21411eb66a2b4ee0c54ea754e6d80bc2e8ec2179ffd5a17632bb690cd",
+    "sketch.py": "d6adee94805ccb67cc090e89161932558403f5acfed9590e5876b9d65eede142",
+    "task.py": "1014a92350f02bbc60e57394b31380f350d1f7420ceb3140cffec2ad70025b34",
+    "text.py": "9c28cb5ad2c5b68ced3bd3fe25d61f30046060e66d649b7f5b8bc1a985e34c4b",
+    "vocab.py": "1e9f557f00050418039dfdcfd8e6a8ce4e20a50bd472321966c531c8b7e26f6a"
+  },
+  "targets": {
+    "action_selection_headroom": "independent fixed-realized-action continuation draw; same common wrong event",
+    "fallback": "one original same-module env.wrong candidate per prompt from seed+12, generated before base roles; used only if no eligible selection-bank own mode; validate codec/loaded grammar/fixed prefix/horizon, else abstain without resampling",
+    "gold": "exact reference answer",
+    "shared_across_families_signs_radii": true,
+    "supports": [
+      "exact_codec_event",
+      "actual_loaded_grammar",
+      "fixed_UTF8_byte_prefix",
+      "remaining_answer_horizon"
+    ],
+    "unsupported_condition_plan": "prefix lists active directions and all omitted wrong-condition keys/count with abstention reason; omitted conditions are not zero-imputed; primary wrong analysis uses supported named-event cohort only",
+    "wrong": "one valid named wrong event per prefix, own mode under independent pre-action Gaussian-policy selection; supported fallback or explicit abstention"
+  },
+  "training": {
+    "actor_updates": 0,
+    "critic_updates": 0,
+    "learned_v": false,
+    "optimizer": null,
+    "sft_updates": 0,
+    "training_data_passes": 0
+  }
+}

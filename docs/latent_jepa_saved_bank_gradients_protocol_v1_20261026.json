@@ -1,0 +1,81 @@
+{
+  "analysis": {
+    "actor_projection": "Same packed histories, grad flags, compiled IEEE graph, predictor parameters, cohort normalization for9 fresh VJPs. Fixed-history credit only. Actions remain stored TF32 center+saved noise; log actor IEEE center drift. Reachable projections common local tangent diagnostics.",
+    "coefficient": 1,
+    "derivatives": "Detach estimated action vectors before VJP; no gradients through observed rewards/baselines/critic coefficients.",
+    "estimators": {
+      "hybrid_loo": "dq(z)/dz + epsilon/sigma * ((R-q(z)) - mean(other R-q within prefix))",
+      "pathwise": "dq(z)/dz",
+      "score_loo": "epsilon/sigma * (R - mean(other R within prefix))"
+    },
+    "known_zero_comparator": "Reward score estimator exactly zero at finite C: all rewards zero. Diagnoses critic error and correction noise, not fair global variance contest.",
+    "primary": "37 impossible fixed-past events have exactly zero true conditional gradient. Report per-prefix mean-vector squared norm and cohort mean/median, actor-pullback squared norm.",
+    "secondary": "All207 and independent unreached recoverable103 descriptive norms/cosines; score estimates noisy, not truth.",
+    "state_weights": "Equal prefix weights within each fixed cohort for all methods; differs from previous signed prompt weighting.",
+    "stopping": "One bounded attempt, no new outcomes or rerun for inconclusive result. Original failed gate preserved.",
+    "uncertainty": "One existing bank. LOO samples coupled: per-action dispersion descriptive only, never divided by C or labeled MCSE. No bootstrap, tuning, replication or threshold selection."
+  },
+  "baseline_logp_atol": 1e-05,
+  "cohorts": [
+    "all",
+    "structurally_irrecoverable",
+    "independent_unreached_recoverable"
+  ],
+  "critic": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/final.pt",
+  "critic_sha256": "60c484ec02fcc82eef27b09c2d23f5990cd75801b46a1eb616378135c8812349",
+  "estimators": [
+    "score_loo",
+    "pathwise",
+    "hybrid_loo"
+  ],
+  "expected_counts": {
+    "all": 207,
+    "independent_unreached_recoverable": 103,
+    "structurally_irrecoverable": 37
+  },
+  "frozen_at": "2026-10-26T22:38:34.621495+00:00",
+  "information_goal": "Quantify critic action-gradient error on exact-zero fixed-past events, coefficient-one score-residual correction error/noise, and survival through actor Jacobian projection; no policy performance claim.",
+  "input_completion_sha256": "fb3aeab601e10831c33e04f37fa2709e68659558ef6db4c559fa5e6eaac00274",
+  "input_qualification": {
+    "no_onepass_frozen_unfrozen_conclusion": true,
+    "preregistered_audit_passed": false,
+    "reason": "Original signed analyzer scalar norm check rejected2 records; declared-vector-bound audit erratum disclosed. Raw bank unchanged."
+  },
+  "input_run": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_frozen_critic_signed_v3_20261026",
+  "max_batch_rows": 1024,
+  "measurement_continuations": 64,
+  "original_gate": {
+    "decision_unchanged": true,
+    "pass": false,
+    "path": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_gate_bpe_latent_90k_s0.05_v1_20261026/gate.json",
+    "sha256": "197297befa79d31b89879feab23c18d412f06fdde4180829cd896d3a8805f479"
+  },
+  "output_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_saved_bank_gradients_v1_20261026",
+  "precision": "actor_fp32_ieee_critic_fp32_ieee",
+  "pretrain": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_bpe_latent_w3_v11recipe_90k_v1_20261026/final.pt",
+  "pretrain_sha256": "c831299b8fec7ba0d3d6b68d7fd09a668c5f46a3d30c311adbcb9cabb0c76a45",
+  "protocol_seconds": 300,
+  "proxy_prediction": {
+    "case": "R identically0, linear q gradient b, iid Gaussian epsilon,d64,C64",
+    "expected_hybrid_to_pathwise_squared_error_ratio": 1.0317460317460319,
+    "hybrid_loo": "b - unbiased sample_covariance(epsilon)*b",
+    "implication": "Fixed correction need not reduce realized zero-state error; parameter projection may differ.",
+    "pathwise": "b",
+    "score_loo": "exactly0"
+  },
+  "redteam": "Independent frozen_protocol_redteam math/source review; removed invalid variance/C for coupled LOO before launch; final approval recorded separately.",
+  "scale": 0.05,
+  "schema": "latent_jepa_bank_gradients/v1",
+  "source_snapshot": {
+    "manifest_sha256": "c07421ecbe010367c0dfc4703dbac4e9f70117385aae818b02e61975412a0858",
+    "path": "/home/marvin/Documents/repositories/parameter-golf/.worktrees/latent-jepa-frozen/bank_gradients_v1_20261026"
+  },
+  "training": {
+    "actor_updates": 0,
+    "critic_updates": 0,
+    "learned_v": false,
+    "optimizer": null,
+    "sft_updates": 0,
+    "training_data_passes": 0
+  }
+}

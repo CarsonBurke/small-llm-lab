@@ -1,0 +1,1314 @@
+{
+  "runs": [
+    {
+      "arm": "line",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.0979817733168602,
+      "free_mean/accuracy": 0.0126953125,
+      "direct/partial_units": 0.0986328125,
+      "direct_free/accuracy": 0.009765625,
+      "direct/partial_units_mae": 2.509765625,
+      "direct/partial_units_cyclic_mae": 2.509765625,
+      "geometry": {
+        "geometry_target/numeric_corr": 1.0,
+        "geometry_target/circular_corr": 0.5078125,
+        "geometry_target/separation": 10555856.0,
+        "geometry_predicted/numeric_corr": -0.1884765625,
+        "geometry_predicted/circular_corr": 0.046875,
+        "geometry_predicted/separation": 0.0994642972946167,
+        "geometry_hidden/numeric_corr": -0.1396484375,
+        "geometry_hidden/circular_corr": 0.1337890625,
+        "geometry_hidden/separation": 0.0694129690527916
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.0979817733168602,
+          "free": 0.0
+        },
+        {
+          "step": 10000,
+          "units": 0.1009114608168602,
+          "free": 0.009765625
+        },
+        {
+          "step": 15000,
+          "units": 0.1018880233168602,
+          "free": 0.00390625
+        },
+        {
+          "step": 20000,
+          "units": 0.1100260466337204,
+          "free": 0.0078125
+        },
+        {
+          "step": 25000,
+          "units": 0.0963541716337204,
+          "free": 0.009765625
+        },
+        {
+          "step": 30000,
+          "units": 0.0979817733168602,
+          "free": 0.0126953125
+        }
+      ],
+      "train_seconds": 259.4010996480938,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "line",
+      "seed": 1,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s1_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.1009114608168602,
+      "free_mean/accuracy": 0.0087890625,
+      "direct/partial_units": 0.0992838591337204,
+      "direct_free/accuracy": 0.01171875,
+      "direct/partial_units_mae": 3.0166015625,
+      "direct/partial_units_cyclic_mae": 2.6422526836395264,
+      "geometry": {
+        "geometry_target/numeric_corr": 1.0,
+        "geometry_target/circular_corr": 0.5078125,
+        "geometry_target/separation": 10555856.0,
+        "geometry_predicted/numeric_corr": 0.9375,
+        "geometry_predicted/circular_corr": 0.4609375,
+        "geometry_predicted/separation": 0.4097127616405487,
+        "geometry_hidden/numeric_corr": 0.66015625,
+        "geometry_hidden/circular_corr": 0.267578125,
+        "geometry_hidden/separation": 0.10032415390014648
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.09765625,
+          "free": 0.0087890625
+        },
+        {
+          "step": 10000,
+          "units": 0.0986328125,
+          "free": 0.0087890625
+        },
+        {
+          "step": 15000,
+          "units": 0.107421875,
+          "free": 0.0068359375
+        },
+        {
+          "step": 20000,
+          "units": 0.1722005307674408,
+          "free": 0.0107421875
+        },
+        {
+          "step": 25000,
+          "units": 0.10546875,
+          "free": 0.0029296875
+        },
+        {
+          "step": 30000,
+          "units": 0.1009114608168602,
+          "free": 0.0087890625
+        }
+      ],
+      "train_seconds": 191.58100385952275,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "line",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_line_s2_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.1041666716337204,
+      "free_mean/accuracy": 0.01171875,
+      "direct/partial_units": 0.0979817733168602,
+      "direct_free/accuracy": 0.009765625,
+      "direct/partial_units_mae": 2.505859375,
+      "direct/partial_units_cyclic_mae": 2.505859375,
+      "geometry": {
+        "geometry_target/numeric_corr": 1.0,
+        "geometry_target/circular_corr": 0.5078125,
+        "geometry_target/separation": 10555856.0,
+        "geometry_predicted/numeric_corr": -0.1826171875,
+        "geometry_predicted/circular_corr": 0.126953125,
+        "geometry_predicted/separation": 0.07614617794752121,
+        "geometry_hidden/numeric_corr": -0.045166015625,
+        "geometry_hidden/circular_corr": 0.09619140625,
+        "geometry_hidden/separation": 0.07662355154752731
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.0992838591337204,
+          "free": 0.0
+        },
+        {
+          "step": 10000,
+          "units": 0.10546875,
+          "free": 0.0048828125
+        },
+        {
+          "step": 15000,
+          "units": 0.0999348983168602,
+          "free": 0.001953125
+        },
+        {
+          "step": 20000,
+          "units": 0.0973307341337204,
+          "free": 0.0107421875
+        },
+        {
+          "step": 25000,
+          "units": 0.1051432341337204,
+          "free": 0.0107421875
+        },
+        {
+          "step": 30000,
+          "units": 0.1041666716337204,
+          "free": 0.01171875
+        }
+      ],
+      "train_seconds": 176.90576753910864,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "circle",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_circle_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.1389974057674408,
+      "free_mean/accuracy": 0.0,
+      "direct/partial_units": 0.1341145932674408,
+      "direct_free/accuracy": 0.0107421875,
+      "direct/partial_units_mae": 2.9127604961395264,
+      "direct/partial_units_cyclic_mae": 2.1393229961395264,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.52734375,
+        "geometry_target/circular_corr": 0.96875,
+        "geometry_target/separation": 9391992.0,
+        "geometry_predicted/numeric_corr": 0.984375,
+        "geometry_predicted/circular_corr": 0.494140625,
+        "geometry_predicted/separation": 0.8562163710594177,
+        "geometry_hidden/numeric_corr": 0.07177734375,
+        "geometry_hidden/circular_corr": 0.267578125,
+        "geometry_hidden/separation": 0.09420784562826157
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1067708358168602,
+          "free": 0.00390625
+        },
+        {
+          "step": 10000,
+          "units": 0.103515625,
+          "free": 0.0048828125
+        },
+        {
+          "step": 15000,
+          "units": 0.115234375,
+          "free": 0.0068359375
+        },
+        {
+          "step": 20000,
+          "units": 0.10546875,
+          "free": 0.0107421875
+        },
+        {
+          "step": 25000,
+          "units": 0.1051432341337204,
+          "free": 0.013671875
+        },
+        {
+          "step": 30000,
+          "units": 0.1389974057674408,
+          "free": 0.0
+        }
+      ],
+      "train_seconds": 194.15544487681473,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "circle",
+      "seed": 1,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_circle_s1_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.3512369990348816,
+      "free_mean/accuracy": 0.015625,
+      "direct/partial_units": 0.345703125,
+      "direct_free/accuracy": 0.0205078125,
+      "direct/partial_units_mae": 1.4303386211395264,
+      "direct/partial_units_cyclic_mae": 1.3059896230697632,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.52734375,
+        "geometry_target/circular_corr": 0.96875,
+        "geometry_target/separation": 9391992.0,
+        "geometry_predicted/numeric_corr": 0.81640625,
+        "geometry_predicted/circular_corr": 0.875,
+        "geometry_predicted/separation": 1.5295531749725342,
+        "geometry_hidden/numeric_corr": 0.984375,
+        "geometry_hidden/circular_corr": 0.51171875,
+        "geometry_hidden/separation": 0.27438241243362427
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.09765625,
+          "free": 0.009765625
+        },
+        {
+          "step": 10000,
+          "units": 0.0950520858168602,
+          "free": 0.0009765625
+        },
+        {
+          "step": 15000,
+          "units": 0.103515625,
+          "free": 0.013671875
+        },
+        {
+          "step": 20000,
+          "units": 0.1295572966337204,
+          "free": 0.009765625
+        },
+        {
+          "step": 25000,
+          "units": 0.2307942807674408,
+          "free": 0.0146484375
+        },
+        {
+          "step": 30000,
+          "units": 0.3512369990348816,
+          "free": 0.015625
+        }
+      ],
+      "train_seconds": 178.21903986029793,
+      "peak_vram_allocated_mib": 1182.07177734375
+    },
+    {
+      "arm": "circle",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_circle_s2_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.0016276042442768812,
+      "free_mean/accuracy": 0.005859375,
+      "direct/partial_units": 0.0930989608168602,
+      "direct_free/accuracy": 0.0087890625,
+      "direct/partial_units_mae": 3.5074870586395264,
+      "direct/partial_units_cyclic_mae": 2.4931640625,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.52734375,
+        "geometry_target/circular_corr": 0.96875,
+        "geometry_target/separation": 9391992.0,
+        "geometry_predicted/numeric_corr": -0.0830078125,
+        "geometry_predicted/circular_corr": 0.10205078125,
+        "geometry_predicted/separation": 0.07436317950487137,
+        "geometry_hidden/numeric_corr": -0.265625,
+        "geometry_hidden/circular_corr": -0.09619140625,
+        "geometry_hidden/separation": 0.07671310007572174
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1061197966337204,
+          "free": 0.0029296875
+        },
+        {
+          "step": 10000,
+          "units": 0.1048177108168602,
+          "free": 0.005859375
+        },
+        {
+          "step": 15000,
+          "units": 0.0983072966337204,
+          "free": 0.0048828125
+        },
+        {
+          "step": 20000,
+          "units": 0.1012369841337204,
+          "free": 0.0126953125
+        },
+        {
+          "step": 25000,
+          "units": 0.001953125,
+          "free": 0.0126953125
+        },
+        {
+          "step": 30000,
+          "units": 0.0016276042442768812,
+          "free": 0.005859375
+        }
+      ],
+      "train_seconds": 199.0534012519056,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "simplex",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_simplex_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.1419270932674408,
+      "free_mean/accuracy": 0.0341796875,
+      "direct/partial_units": 0.1692708432674408,
+      "direct_free/accuracy": 0.044921875,
+      "direct/partial_units_mae": 2.8580729961395264,
+      "direct/partial_units_cyclic_mae": 1.95703125,
+      "geometry": {
+        "geometry_target/numeric_corr": -0.12255859375,
+        "geometry_target/circular_corr": 0.009033203125,
+        "geometry_target/separation": 9450735.0,
+        "geometry_predicted/numeric_corr": 0.91015625,
+        "geometry_predicted/circular_corr": 0.66015625,
+        "geometry_predicted/separation": 0.9865877628326416,
+        "geometry_hidden/numeric_corr": 0.9921875,
+        "geometry_hidden/circular_corr": 0.5078125,
+        "geometry_hidden/separation": 0.3203258514404297
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.09375,
+          "free": 0.0048828125
+        },
+        {
+          "step": 10000,
+          "units": 0.0953776091337204,
+          "free": 0.001953125
+        },
+        {
+          "step": 15000,
+          "units": 0.0953776091337204,
+          "free": 0.009765625
+        },
+        {
+          "step": 20000,
+          "units": 0.0953776091337204,
+          "free": 0.0234375
+        },
+        {
+          "step": 25000,
+          "units": 0.1380208432674408,
+          "free": 0.03125
+        },
+        {
+          "step": 30000,
+          "units": 0.1419270932674408,
+          "free": 0.0341796875
+        }
+      ],
+      "train_seconds": 218.1909633821342,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "simplex",
+      "seed": 1,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_simplex_s1_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.2962239682674408,
+      "free_mean/accuracy": 0.0634765625,
+      "direct/partial_units": 0.3317057490348816,
+      "direct_free/accuracy": 0.0732421875,
+      "direct/partial_units_mae": 1.0413411855697632,
+      "direct/partial_units_cyclic_mae": 1.0192058086395264,
+      "geometry": {
+        "geometry_target/numeric_corr": -0.12255859375,
+        "geometry_target/circular_corr": 0.009033203125,
+        "geometry_target/separation": 9450735.0,
+        "geometry_predicted/numeric_corr": 0.95703125,
+        "geometry_predicted/circular_corr": 0.63671875,
+        "geometry_predicted/separation": 2.3873331546783447,
+        "geometry_hidden/numeric_corr": 1.0,
+        "geometry_hidden/circular_corr": 0.515625,
+        "geometry_hidden/separation": 0.48744896054267883
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1012369841337204,
+          "free": 0.01171875
+        },
+        {
+          "step": 10000,
+          "units": 0.0960286483168602,
+          "free": 0.0087890625
+        },
+        {
+          "step": 15000,
+          "units": 0.1022135466337204,
+          "free": 0.01953125
+        },
+        {
+          "step": 20000,
+          "units": 0.0947265625,
+          "free": 0.056640625
+        },
+        {
+          "step": 25000,
+          "units": 0.2685546875,
+          "free": 0.068359375
+        },
+        {
+          "step": 30000,
+          "units": 0.2962239682674408,
+          "free": 0.0634765625
+        }
+      ],
+      "train_seconds": 192.56024680787232,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "simplex",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_simplex_s2_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.009440104477107525,
+      "free_mean/accuracy": 0.07421875,
+      "direct/partial_units": 0.1087239608168602,
+      "direct_free/accuracy": 0.0732421875,
+      "direct/partial_units_mae": 3.6324870586395264,
+      "direct/partial_units_cyclic_mae": 2.4742839336395264,
+      "geometry": {
+        "geometry_target/numeric_corr": -0.12255859375,
+        "geometry_target/circular_corr": 0.009033203125,
+        "geometry_target/separation": 9450735.0,
+        "geometry_predicted/numeric_corr": -0.1455078125,
+        "geometry_predicted/circular_corr": -0.1220703125,
+        "geometry_predicted/separation": 0.09191642701625824,
+        "geometry_hidden/numeric_corr": -0.0213623046875,
+        "geometry_hidden/circular_corr": -0.02734375,
+        "geometry_hidden/separation": 0.08133813738822937
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1018880233168602,
+          "free": 0.0048828125
+        },
+        {
+          "step": 10000,
+          "units": 0.1018880233168602,
+          "free": 0.013671875
+        },
+        {
+          "step": 15000,
+          "units": 0.1044921875,
+          "free": 0.0185546875
+        },
+        {
+          "step": 20000,
+          "units": 0.1018880233168602,
+          "free": 0.033203125
+        },
+        {
+          "step": 25000,
+          "units": 0.1048177108168602,
+          "free": 0.0537109375
+        },
+        {
+          "step": 30000,
+          "units": 0.009440104477107525,
+          "free": 0.07421875
+        }
+      ],
+      "train_seconds": 199.8625823308248,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "cdf",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.1956380307674408,
+      "free_mean/accuracy": 0.0263671875,
+      "direct/partial_units": 0.2001953125,
+      "direct_free/accuracy": 0.0224609375,
+      "direct/partial_units_mae": 1.9208984375,
+      "direct/partial_units_cyclic_mae": 1.9202474355697632,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.984375,
+        "geometry_target/circular_corr": 0.6171875,
+        "geometry_target/separation": 10175743.0,
+        "geometry_predicted/numeric_corr": 0.984375,
+        "geometry_predicted/circular_corr": 0.6171875,
+        "geometry_predicted/separation": 0.9727676510810852,
+        "geometry_hidden/numeric_corr": 0.98046875,
+        "geometry_hidden/circular_corr": 0.482421875,
+        "geometry_hidden/separation": 0.24448418617248535
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.0979817733168602,
+          "free": 0.0029296875
+        },
+        {
+          "step": 10000,
+          "units": 0.1051432341337204,
+          "free": 0.0078125
+        },
+        {
+          "step": 15000,
+          "units": 0.1110026091337204,
+          "free": 0.0185546875
+        },
+        {
+          "step": 20000,
+          "units": 0.2041015625,
+          "free": 0.0341796875
+        },
+        {
+          "step": 25000,
+          "units": 0.1640625,
+          "free": 0.0380859375
+        },
+        {
+          "step": 30000,
+          "units": 0.1956380307674408,
+          "free": 0.0263671875
+        }
+      ],
+      "train_seconds": 202.3323933579959,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "cdf",
+      "seed": 1,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_s1_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.0963541716337204,
+      "free_mean/accuracy": 0.06640625,
+      "direct/partial_units": 0.09765625,
+      "direct_free/accuracy": 0.0791015625,
+      "direct/partial_units_mae": 2.5029296875,
+      "direct/partial_units_cyclic_mae": 2.5029296875,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.984375,
+        "geometry_target/circular_corr": 0.6171875,
+        "geometry_target/separation": 10175743.0,
+        "geometry_predicted/numeric_corr": 0.1376953125,
+        "geometry_predicted/circular_corr": -0.0301513671875,
+        "geometry_predicted/separation": 0.08358993381261826,
+        "geometry_hidden/numeric_corr": 0.036376953125,
+        "geometry_hidden/circular_corr": -0.060302734375,
+        "geometry_hidden/separation": 0.08190570026636124
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.0950520858168602,
+          "free": 0.0107421875
+        },
+        {
+          "step": 10000,
+          "units": 0.0934244841337204,
+          "free": 0.0087890625
+        },
+        {
+          "step": 15000,
+          "units": 0.0950520858168602,
+          "free": 0.0078125
+        },
+        {
+          "step": 20000,
+          "units": 0.0963541716337204,
+          "free": 0.0185546875
+        },
+        {
+          "step": 25000,
+          "units": 0.0963541716337204,
+          "free": 0.0693359375
+        },
+        {
+          "step": 30000,
+          "units": 0.0963541716337204,
+          "free": 0.06640625
+        }
+      ],
+      "train_seconds": 202.1046816658927,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "cdf",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_s2_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.2386067807674408,
+      "free_mean/accuracy": 0.0576171875,
+      "direct/partial_units": 0.2408854216337204,
+      "direct_free/accuracy": 0.05859375,
+      "direct/partial_units_mae": 1.4456380605697632,
+      "direct/partial_units_cyclic_mae": 1.4384765625,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.984375,
+        "geometry_target/circular_corr": 0.6171875,
+        "geometry_target/separation": 10175743.0,
+        "geometry_predicted/numeric_corr": 0.9921875,
+        "geometry_predicted/circular_corr": 0.5703125,
+        "geometry_predicted/separation": 2.4370744228363037,
+        "geometry_hidden/numeric_corr": 1.0,
+        "geometry_hidden/circular_corr": 0.515625,
+        "geometry_hidden/separation": 0.4940684139728546
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1097005233168602,
+          "free": 0.005859375
+        },
+        {
+          "step": 10000,
+          "units": 0.107421875,
+          "free": 0.001953125
+        },
+        {
+          "step": 15000,
+          "units": 0.1188151091337204,
+          "free": 0.0078125
+        },
+        {
+          "step": 20000,
+          "units": 0.2890625,
+          "free": 0.080078125
+        },
+        {
+          "step": 25000,
+          "units": 0.2399088591337204,
+          "free": 0.0732421875
+        },
+        {
+          "step": 30000,
+          "units": 0.2386067807674408,
+          "free": 0.0576171875
+        }
+      ],
+      "train_seconds": 198.2298063808703,
+      "peak_vram_allocated_mib": 1182.60302734375
+    },
+    {
+      "arm": "latent",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_latent_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1906816.0,
+        "actor": 1444736.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.01692708395421505,
+      "free_mean/accuracy": 0.0,
+      "geometry": {
+        "geometry_target/numeric_corr": -0.044677734375,
+        "geometry_target/circular_corr": 0.0859375,
+        "geometry_target/separation": 0.38241034746170044,
+        "geometry_predicted/numeric_corr": -0.1455078125,
+        "geometry_predicted/circular_corr": -0.1220703125,
+        "geometry_predicted/separation": 0.07713095843791962,
+        "geometry_hidden/numeric_corr": -0.08837890625,
+        "geometry_hidden/circular_corr": -0.058837890625,
+        "geometry_hidden/separation": 0.08199945837259293
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.0052083334885537624,
+          "free": 0.0
+        },
+        {
+          "step": 10000,
+          "units": 0.004557291977107525,
+          "free": 0.0
+        },
+        {
+          "step": 15000,
+          "units": 0.001953125,
+          "free": 0.0
+        },
+        {
+          "step": 20000,
+          "units": 0.005859375,
+          "free": 0.0
+        },
+        {
+          "step": 25000,
+          "units": 0.006510416977107525,
+          "free": 0.0
+        },
+        {
+          "step": 30000,
+          "units": 0.01692708395421505,
+          "free": 0.0
+        }
+      ],
+      "train_seconds": 1115.5912737784674,
+      "peak_vram_allocated_mib": 6876.0732421875
+    },
+    {
+      "arm": "latent",
+      "seed": 1,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_latent_s1_r1_20261024"
+    },
+    {
+      "arm": "latent",
+      "seed": 2,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_latent_s2_r1_20261024"
+    },
+    {
+      "arm": "token",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1235968.0
+      },
+      "bench_step": 30000,
+      "teacher_forced/partial_units": 0.9371744990348816,
+      "greedy/accuracy": 0.576171875,
+      "geometry": {
+        "geometry_hidden/numeric_corr": 0.13671875,
+        "geometry_hidden/circular_corr": 0.76953125,
+        "geometry_hidden/separation": 2.8184261322021484
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1015625,
+          "free": 0.033203125
+        },
+        {
+          "step": 10000,
+          "units": 0.0999348983168602,
+          "free": 0.0087890625
+        },
+        {
+          "step": 15000,
+          "units": 0.3349609375,
+          "free": 0.0302734375
+        },
+        {
+          "step": 20000,
+          "units": 0.599609375,
+          "free": 0.1982421875
+        },
+        {
+          "step": 25000,
+          "units": 0.8717448115348816,
+          "free": 0.44921875
+        },
+        {
+          "step": 30000,
+          "units": 0.9371744990348816,
+          "free": 0.576171875
+        }
+      ],
+      "train_seconds": 183.8776264496264,
+      "peak_vram_allocated_mib": 970.28369140625
+    },
+    {
+      "arm": "token",
+      "seed": 1,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token_s1_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1235968.0
+      },
+      "bench_step": 30000,
+      "teacher_forced/partial_units": 0.9772135615348816,
+      "greedy/accuracy": 0.9150390625,
+      "geometry": {
+        "geometry_hidden/numeric_corr": 0.15234375,
+        "geometry_hidden/circular_corr": 0.2060546875,
+        "geometry_hidden/separation": 3.3913514614105225
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.173828125,
+          "free": 0.0107421875
+        },
+        {
+          "step": 10000,
+          "units": 0.2496744841337204,
+          "free": 0.03125
+        },
+        {
+          "step": 15000,
+          "units": 0.4430338740348816,
+          "free": 0.10546875
+        },
+        {
+          "step": 20000,
+          "units": 0.6373698115348816,
+          "free": 0.3759765625
+        },
+        {
+          "step": 25000,
+          "units": 0.8912760615348816,
+          "free": 0.662109375
+        },
+        {
+          "step": 30000,
+          "units": 0.9772135615348816,
+          "free": 0.9150390625
+        }
+      ],
+      "train_seconds": 163.55356078699697,
+      "peak_vram_allocated_mib": 970.28369140625
+    },
+    {
+      "arm": "token",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_token_s2_r1_20261024",
+      "status": "incomplete",
+      "last_step": 29100,
+      "parameters": {
+        "model": 1235968.0
+      },
+      "bench_step": 25000,
+      "teacher_forced/partial_units": 0.3323567807674408,
+      "greedy/accuracy": 0.111328125,
+      "geometry": {
+        "geometry_hidden/numeric_corr": 0.796875,
+        "geometry_hidden/circular_corr": 0.83984375,
+        "geometry_hidden/separation": 0.7290201783180237
+      },
+      "prefix_values": {},
+      "numeric_spans": {},
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.099609375,
+          "free": 0.021484375
+        },
+        {
+          "step": 10000,
+          "units": 0.1018880233168602,
+          "free": 0.0146484375
+        },
+        {
+          "step": 15000,
+          "units": 0.1435546875,
+          "free": 0.0234375
+        },
+        {
+          "step": 20000,
+          "units": 0.2200520932674408,
+          "free": 0.0986328125
+        },
+        {
+          "step": 25000,
+          "units": 0.3323567807674408,
+          "free": 0.111328125
+        }
+      ],
+      "train_seconds": 163.23213263368234,
+      "peak_vram_allocated_mib": 970.28369140625
+    },
+    {
+      "arm": "prefix_line",
+      "seed": 0,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_prefix_line_s0_r1_20261024"
+    },
+    {
+      "arm": "prefix_line",
+      "seed": 1,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_prefix_line_s1_r1_20261024"
+    },
+    {
+      "arm": "prefix_line",
+      "seed": 2,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_prefix_line_s2_r1_20261024",
+      "status": "incomplete",
+      "last_step": 600,
+      "parameters": {
+        "model": 1377984.0,
+        "actor": 915904.0
+      },
+      "train_seconds": 15.422179051034618,
+      "peak_vram_allocated_mib": 1047.6171875
+    },
+    {
+      "arm": "cdf_span",
+      "seed": 0,
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_span_s0_r1_20261024",
+      "status": "complete",
+      "last_step": 30000,
+      "parameters": {
+        "model": 1378113.0,
+        "actor": 915904.0
+      },
+      "bench_step": 30000,
+      "readout_clean/predicted_partial_units": 0.0963541716337204,
+      "free_mean/accuracy": 0.0732421875,
+      "direct/partial_units": 0.0986328125,
+      "direct_free/accuracy": 0.07421875,
+      "direct/partial_units_mae": 2.5100913047790527,
+      "direct/partial_units_cyclic_mae": 2.5100913047790527,
+      "geometry": {
+        "geometry_target/numeric_corr": 0.984375,
+        "geometry_target/circular_corr": 0.6171875,
+        "geometry_target/separation": 10175743.0,
+        "geometry_predicted/numeric_corr": -0.12158203125,
+        "geometry_predicted/circular_corr": -0.09912109375,
+        "geometry_predicted/separation": 0.08982249349355698,
+        "geometry_hidden/numeric_corr": -0.1298828125,
+        "geometry_hidden/circular_corr": -0.08447265625,
+        "geometry_hidden/separation": 0.0683680847287178
+      },
+      "prefix_values": {},
+      "numeric_spans": {
+        "numeric_span/partial_mae": 1.6083600521087646,
+        "numeric_span/partial_rmse": 2.0270729064941406,
+        "numeric_span/partial_within1": 0.3802083432674408,
+        "numeric_span/partial_within3": 0.8564453125,
+        "numeric_span/partial_within10": 1.0,
+        "numeric_span/partial_rounded_accuracy": 0.2041015625,
+        "numeric_span/answer_mae": 90.56391143798828,
+        "numeric_span/answer_rmse": 109.85930633544922,
+        "numeric_span/answer_within1": 0.0048828125,
+        "numeric_span/answer_within3": 0.0146484375,
+        "numeric_span/answer_within10": 0.0634765625,
+        "numeric_span/answer_rounded_accuracy": 0.0029296875,
+        "numeric_span/partial_0_mae": 1.0114340782165527,
+        "numeric_span/partial_0_rmse": 1.275750756263733,
+        "numeric_span/partial_0_within1": 0.5556640625,
+        "numeric_span/partial_0_within3": 0.98046875,
+        "numeric_span/partial_0_within10": 1.0,
+        "numeric_span/partial_0_rounded_accuracy": 0.3154296875,
+        "numeric_span/partial_1_mae": 1.6589218378067017,
+        "numeric_span/partial_1_rmse": 2.06187105178833,
+        "numeric_span/partial_1_within1": 0.3701171875,
+        "numeric_span/partial_1_within3": 0.8515625,
+        "numeric_span/partial_1_within10": 1.0,
+        "numeric_span/partial_1_rounded_accuracy": 0.177734375,
+        "numeric_span/partial_2_mae": 2.154724597930908,
+        "numeric_span/partial_2_rmse": 2.539335012435913,
+        "numeric_span/partial_2_within1": 0.21484375,
+        "numeric_span/partial_2_within3": 0.7373046875,
+        "numeric_span/partial_2_within10": 1.0,
+        "numeric_span/partial_2_rounded_accuracy": 0.119140625,
+        "numeric_span_prior/partial_mae": 58.736656188964844,
+        "numeric_span_prior/partial_rmse": 73.83200073242188,
+        "numeric_span_prior/partial_within1": 0.012369791977107525,
+        "numeric_span_prior/partial_within3": 0.0299479179084301,
+        "numeric_span_prior/partial_within10": 0.0970052108168602,
+        "numeric_span_prior/partial_rounded_accuracy": 0.0052083334885537624,
+        "numeric_span_prior/answer_mae": 68.958984375,
+        "numeric_span_prior/answer_rmse": 85.97452545166016,
+        "numeric_span_prior/answer_within1": 0.015625,
+        "numeric_span_prior/answer_within3": 0.03125,
+        "numeric_span_prior/answer_within10": 0.0908203125,
+        "numeric_span_prior/answer_rounded_accuracy": 0.0048828125,
+        "numeric_span_prior/partial_0_mae": 45.68359375,
+        "numeric_span_prior/partial_0_rmse": 56.06051254272461,
+        "numeric_span_prior/partial_0_within1": 0.01171875,
+        "numeric_span_prior/partial_0_within3": 0.02734375,
+        "numeric_span_prior/partial_0_within10": 0.1123046875,
+        "numeric_span_prior/partial_0_rounded_accuracy": 0.0048828125,
+        "numeric_span_prior/partial_1_mae": 61.5673828125,
+        "numeric_span_prior/partial_1_rmse": 76.28297424316406,
+        "numeric_span_prior/partial_1_within1": 0.009765625,
+        "numeric_span_prior/partial_1_within3": 0.03125,
+        "numeric_span_prior/partial_1_within10": 0.087890625,
+        "numeric_span_prior/partial_1_rounded_accuracy": 0.005859375,
+        "numeric_span_prior/partial_2_mae": 68.958984375,
+        "numeric_span_prior/partial_2_rmse": 85.97452545166016,
+        "numeric_span_prior/partial_2_within1": 0.015625,
+        "numeric_span_prior/partial_2_within3": 0.03125,
+        "numeric_span_prior/partial_2_within10": 0.0908203125,
+        "numeric_span_prior/partial_2_rounded_accuracy": 0.0048828125,
+        "numeric_span_visible/partial_mae": 41.12662887573242,
+        "numeric_span_visible/partial_rmse": 50.91727828979492,
+        "numeric_span_visible/partial_within1": 0.017578125,
+        "numeric_span_visible/partial_within3": 0.044921875,
+        "numeric_span_visible/partial_within10": 0.1477864682674408,
+        "numeric_span_visible/partial_rounded_accuracy": 0.0078125,
+        "numeric_span_visible/answer_mae": 0.0,
+        "numeric_span_visible/answer_rmse": 0.0,
+        "numeric_span_visible/answer_within1": 1.0,
+        "numeric_span_visible/answer_within3": 1.0,
+        "numeric_span_visible/answer_within10": 1.0,
+        "numeric_span_visible/answer_rounded_accuracy": 1.0,
+        "numeric_span_visible/partial_0_mae": 45.68359375,
+        "numeric_span_visible/partial_0_rmse": 56.06051254272461,
+        "numeric_span_visible/partial_0_within1": 0.01171875,
+        "numeric_span_visible/partial_0_within3": 0.02734375,
+        "numeric_span_visible/partial_0_within10": 0.1123046875,
+        "numeric_span_visible/partial_0_rounded_accuracy": 0.0048828125,
+        "numeric_span_visible/partial_1_mae": 42.0185546875,
+        "numeric_span_visible/partial_1_rmse": 52.1384391784668,
+        "numeric_span_visible/partial_1_within1": 0.0224609375,
+        "numeric_span_visible/partial_1_within3": 0.0615234375,
+        "numeric_span_visible/partial_1_within10": 0.1669921875,
+        "numeric_span_visible/partial_1_rounded_accuracy": 0.009765625,
+        "numeric_span_visible/partial_2_mae": 35.677734375,
+        "numeric_span_visible/partial_2_rmse": 43.777957916259766,
+        "numeric_span_visible/partial_2_within1": 0.0185546875,
+        "numeric_span_visible/partial_2_within3": 0.0458984375,
+        "numeric_span_visible/partial_2_within10": 0.1640625,
+        "numeric_span_visible/partial_2_rounded_accuracy": 0.0087890625
+      },
+      "learning_curve": [
+        {
+          "step": 5000,
+          "units": 0.1044921875,
+          "free": 0.0107421875
+        },
+        {
+          "step": 10000,
+          "units": 0.1064453125,
+          "free": 0.009765625
+        },
+        {
+          "step": 15000,
+          "units": 0.1051432341337204,
+          "free": 0.005859375
+        },
+        {
+          "step": 20000,
+          "units": 0.1051432341337204,
+          "free": 0.0478515625
+        },
+        {
+          "step": 25000,
+          "units": 0.0963541716337204,
+          "free": 0.08203125
+        },
+        {
+          "step": 30000,
+          "units": 0.0963541716337204,
+          "free": 0.0732421875
+        }
+      ],
+      "train_seconds": 191.83580113959033,
+      "peak_vram_allocated_mib": 1182.61083984375
+    },
+    {
+      "arm": "cdf_span",
+      "seed": 1,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_span_s1_r1_20261024"
+    },
+    {
+      "arm": "cdf_span",
+      "seed": 2,
+      "status": "not started",
+      "run_dir": "/home/marvin/Documents/repositories/parameter-golf/postraining/runs/ljepa_geo_cdf_span_s2_r1_20261024"
+    }
+  ],
+  "aggregates": {
+    "line": {
+      "n": 3,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.10101996858914693,
+        "sample_std": 0.003093876573161897,
+        "min": 0.0979817733168602,
+        "max": 0.1041666716337204
+      },
+      "free_mean/accuracy": {
+        "mean": 0.011067708333333334,
+        "sample_std": 0.002032876952603645,
+        "min": 0.0087890625,
+        "max": 0.0126953125
+      }
+    },
+    "circle": {
+      "n": 3,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.1639540030155331,
+        "sample_std": 0.17613576025644492,
+        "min": 0.0016276042442768812,
+        "max": 0.3512369990348816
+      },
+      "free_mean/accuracy": {
+        "mean": 0.007161458333333333,
+        "sample_std": 0.007893460711576915,
+        "min": 0.0,
+        "max": 0.015625
+      }
+    },
+    "simplex": {
+      "n": 3,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.14919705533732971,
+        "sample_std": 0.14353008532708855,
+        "min": 0.009440104477107525,
+        "max": 0.2962239682674408
+      },
+      "free_mean/accuracy": {
+        "mean": 0.057291666666666664,
+        "sample_std": 0.0207236901593711,
+        "min": 0.0341796875,
+        "max": 0.07421875
+      }
+    },
+    "cdf": {
+      "n": 3,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.17686632772286734,
+        "sample_std": 0.07296049498004378,
+        "min": 0.0963541716337204,
+        "max": 0.2386067807674408
+      },
+      "free_mean/accuracy": {
+        "mean": 0.050130208333333336,
+        "sample_std": 0.021043354633976545,
+        "min": 0.0263671875,
+        "max": 0.06640625
+      }
+    },
+    "latent": {
+      "n": 1,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.01692708395421505,
+        "sample_std": null,
+        "min": 0.01692708395421505,
+        "max": 0.01692708395421505
+      },
+      "free_mean/accuracy": {
+        "mean": 0.0,
+        "sample_std": null,
+        "min": 0.0,
+        "max": 0.0
+      }
+    },
+    "token": {
+      "n": 2,
+      "teacher_forced/partial_units": {
+        "mean": 0.9571940302848816,
+        "sample_std": 0.028311892606102,
+        "min": 0.9371744990348816,
+        "max": 0.9772135615348816
+      },
+      "greedy/accuracy": {
+        "mean": 0.74560546875,
+        "sample_std": 0.23961528620286326,
+        "min": 0.576171875,
+        "max": 0.9150390625
+      }
+    },
+    "cdf_span": {
+      "n": 1,
+      "readout_clean/predicted_partial_units": {
+        "mean": 0.0963541716337204,
+        "sample_std": null,
+        "min": 0.0963541716337204,
+        "max": 0.0963541716337204
+      },
+      "free_mean/accuracy": {
+        "mean": 0.0732421875,
+        "sample_std": null,
+        "min": 0.0732421875,
+        "max": 0.0732421875
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "protocol_sha256": "1527415af235af256e9b430d052a9b4f76f83b9aad89129b86878023f8ae75b7",
+  "source_sha256": "371766b4082f094aa24e3c12791c96dded647ca4fecaffe85d2d49322429e48d",
+  "approved_by": "independent frozen_protocol_redteam",
+  "tests_passed": 6,
+  "owner_session": "49a35894-5e49-4777-bc77-17168ee49f04",
+  "time": "2026-10-27T00:37:05.273014+00:00",
+  "original15091": "failed, no partial results valid",
+  "original_gate": "failed, unchanged",
+  "no_model_updates": true
+}

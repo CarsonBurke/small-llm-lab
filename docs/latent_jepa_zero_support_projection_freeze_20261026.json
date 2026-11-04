@@ -1,0 +1,9 @@
+{
+  "time": "2026-10-27T00:54:37.417694+00:00",
+  "protocol_sha256": "347ea0cf786ae0d7880e46d889c6a2e041d0da0cb7aa479cc24c8aab3436d305",
+  "source_sha256": "7c60b80c9980e87c8363b3439f378527f914144b4658606323e2c12bad6b6a6a",
+  "submitted": false,
+  "outputs_seen": false,
+  "source_review": "independent approved final source",
+  "tests": 6
+}

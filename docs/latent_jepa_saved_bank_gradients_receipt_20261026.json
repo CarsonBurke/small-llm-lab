@@ -1,0 +1,12 @@
+{
+  "job": 15091,
+  "protocol_sha256": "329e3d23107b1a3ac5fc2e978445a61aa34b8658db6e87ffb44cdbe6a9210643",
+  "script_sha256": "3a0c17cde656b3778d978923abd9419bd73df03504bc5a41a9e81f414d0f62c4",
+  "frozen_at": "2026-10-26T22:39:31.833318+00:00",
+  "independent_review": "frozen_protocol_redteam approved source/protocol; invalid variance/C removed before freeze. LOO coupling, zero-SF degeneracy, prefix weights, IEEE tangent drift disclosed.",
+  "tests": "7 analytic tests passed on frozen snapshot,2.72s; no models executed",
+  "ownership": "15:37Vancouver cagents Claude sessionsIdle; actual latest native fe737dc3 ends13:16 session-limit; no successor.",
+  "launch_state": "queued; actual running/start evidence pending; trading_bot15086 active",
+  "training_updates": 0,
+  "new_rollouts": 0
+}

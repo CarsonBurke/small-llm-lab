@@ -1,0 +1,22 @@
+{
+  "optim.py": {
+    "sha256": "e4b621570b2c82e6fb78d007e99c4c3b37a9475892ee680428d9dea1fdfacf97",
+    "mtime_ns": 1792903298529613256,
+    "size": 7570
+  },
+  "model.py": {
+    "sha256": "c161d672c36e973f6343f5f4f4fb635f68737371a1c5cf5de4dfa5f4e955be5f",
+    "mtime_ns": 1792952565127243789,
+    "size": 34439
+  },
+  "pretrain.py": {
+    "sha256": "337c4e2832c42babf2fbd9318dbe7fbf56f51a42091c9c027783e1a16022ff17",
+    "mtime_ns": 1792907976186941958,
+    "size": 17793
+  },
+  "test_latent_jepa.py": {
+    "sha256": "7a8c04599ccc009e1142353b2ebbcec8e77ba613fa49e21d0d6babb2ca53dc7b",
+    "mtime_ns": 1792952590120970510,
+    "size": 39872
+  }
+}
