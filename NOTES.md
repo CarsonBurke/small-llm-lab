@@ -19299,3 +19299,112 @@ FM8's bank tensors were not saved, so bank-size scaling cannot be read from exis
 Rule, sealed q_mid, 95% paired. (0) row8 minus null CI above zero, else nothing below is read; the repeat of FM8's plain and row8 reads is reported. (1) Bank size: row8 minus quarter, effects over their nulls, CI above zero means the readout is limited by its bank at this size, and more frozen collection is a lever. CI spanning zero with the quarter's share of row8 at least .8: saturated between 1920 and 7680 prompts; more bank data is not the lever. Otherwise unresolved. (2) Student, against the three-quarter bank, the size it imitated: student minus null CI above zero and paired share of bank_three at least .8 point and .5 lower: a small head replaces the bank. Student minus bank_three on shared noise (raw) is reported, since the two nulls differ. Next is that head as a policy component under RL, or distilled into the actor's slot 1 mean, measured by det and sampled reads. Share upper below .5: the head does not capture the lookup from this data. Otherwise unresolved. (3) Deployment, read with (2): student minus plain on each unselected panel.
 Forecasts: (0) 90%; (1) limited 35%, saturated 30%; (2) replaces 45%, fails 20%; (3) student above plain on both panels 30%. Limits: a kNN teacher carries the kNN's weak spots (FM7's linear heads beat it on div and lcm), so a pass shows the bank compresses, not that this is the best head; early stopping's held-out cosine is mildly optimistic, since fold neighbourhoods overlap; one checkpoint, one slot, the same sealed prompts as FM8, which chose nothing about the student.
 Review of FM9, before GPU time: no correctness issues; added the three-quarter bank so the student is compared at its teacher's size, and exact per-prompt repeat checks against FM8. Estimated 10.5 min. Queued at priority 0 behind the cb-bc2 priority 10 jobs, after tests 16822.
+## Latent-JEPA RL throughput, phase 2 (2026-10-29)
+
+Branch `ljepa-perf2-20261029`, a fast-forward of the q-stein-target head
+(45d5af5, contains 72c37fa). Tools and run outputs live under
+`postraining/runs/perf_ljepa_20261029/` (gitignored). None of this touches
+the pathwise / causal-adjoint / Stein paths; the actor stays IEEE fp32
+(`allow_tf32=False`).
+
+- **Equivalence contract** for a speed change, all three required:
+  - (a) on fixed in-run inputs (`tools/step_parity.py` shadows the update),
+    every value and gradient within 1e-5 · max(1, max |ref|);
+  - (b) over a full run, drift from the eager trajectory no faster than
+    eager's own floor (in deterministic mode the floor is 0);
+  - (c) the resume and contract tests pass.
+- **fp32 floor of this model.** On fixed inputs, eager fp32 vs fp64 differs
+  by about 1.1e-4 on mu, and SDPA math vs mem-efficient by 1.7e-4. Any
+  change in summation order therefore fails (a); only bitwise-equal paths
+  can pass it.
+- **Landed (bitwise on the training trajectory):**
+  - Static-KV decode, one CUDA graph per written column (`decode.py`,
+    schema `static_kv_cuda_graph_per_column/v2`; eager stays
+    `dict_kv_eager/v1`). It is opt-in, on for `--arm latent`. It refuses
+    autocast and forward hooks, and recaptures when parameter pointers,
+    TF32/reduced-precision, BLAS, SDPA or determinism settings change. Two
+    hazards were fixed along the way: a StaticKV-to-decoder reference cycle
+    let the GC free graphs during capture (now a weakref, with gc disabled
+    while capturing), and the cuBLAS workspace was allocated inside a graph
+    pool (now cleared around each capture, as inductor does). One decoder
+    is kept (an LRU of 1), because two held about 1.6 GB through the update
+    and caused an OOM.
+  - `expected_exact_match` as a Triton kernel; `rollout_tags` and
+    `adam_snrs` batched; `--milestone-iters`; loader fixes.
+  - Parity: bitwise in deterministic mode (2,838 shadowed steps) and in
+    default mode with bench every 5 (6,210 steps); parameter distance from
+    the eager run is 0.
+- **Telemetry-only exception to (b).** The batching commits (e3e407c
+  `rollout_tags`, 83dbe21 `adam_snrs`) leave the training trajectory
+  bitwise identical, but change the reduction order of some logged
+  summaries:
+  - `source/*`: about 1e-7 relative, with `length_reward_covariance` up to
+    3.8e-6;
+  - `optim/adam_snr` and `reward/within_group_std` at the same fp32
+    rounding level.
+
+  This is accepted as a telemetry tolerance only: logged diagnostics may
+  differ from eager by fp32 reduction rounding (relative error at most
+  about 1e-5). Nothing that feeds the loss, the optimizer or a checkpoint
+  is covered by it.
+- **Rejected (negative result): g2,** whole-sequence graph decode (9d390c5).
+  It was 1.11x faster but failed (a) at 1.4e-4 on mu, because its
+  attention summation order differs from eager.
+- **Timings,** interleaved ABBA, median seconds per iteration:
+
+  | Comparison | Before | After | Speedup |
+  |---|---|---|---|
+  | Final head vs eager | 0.2338 | 0.2100 | 1.11x |
+  | Batching alone | 0.2521 | 0.2443 | 1.03x |
+  | Per-column graphs alone | 0.2425 | 0.2214 | 1.095x |
+  | g1 | 0.1869 | 0.1855 | none |
+  | TF32 (proposal only, not applied) | 0.2063 | 0.1923 | 1.07x |
+  | Per-group encoding (not default) | 0.2114 | 0.1736 | 1.22x |
+
+- **Per-group prompt encoding against fp64: fails the 1.5x rule, stays
+  opt-in.**
+  - Background: `Rollout.forced_latents(per_group=True)` encodes each
+    group's prompt once instead of once per row. Against per-row it differs
+    by up to 9.4e-5 on mu, so it fails (a). The question was whether it is
+    any less accurate, or just rounds differently.
+  - Measurement: mlq job 15573 (`tools/pergroup_fp64.py`, output
+    `p2_pergroup_fp64/result.json`). Eight iterations of the 64x16
+    recipe. Each iteration's update inputs and post-update inputs are
+    evaluated three ways: eager per-row fp32, per-group fp32, and an fp64
+    reference. The reference uses float64 copies of every module and
+    input, and swaps the fp32-only Triton kernels for exact torch forms
+    (`lookup_backward` as `index_add_`, `expected_exact_match` as
+    `marginal.reference`). It produced zero non-fp64 ops.
+  - Results, max abs error to fp64 over the 8 iterations:
+
+    | Quantity | Eager, update | Per-group, update | Ratio | Eager, after | Per-group, after | Ratio |
+    |---|---|---|---|---|---|---|
+    | mu | 2.97e-4 | 3.35e-4 | 1.13 | 2.33e-4 | 3.12e-4 | 1.34 |
+    | sigma | 2.34e-8 | 2.34e-8 | 1.00 | 2.33e-8 | 2.33e-8 | 1.00 |
+    | log_prob | 1.14e-2 | 8.73e-3 | 0.77 | 2.66e-2 | 3.45e-2 | 1.30 |
+    | kl_per_action | 2.00e-5 | 4.26e-5 | **2.13** | 2.30e-2 | 3.89e-2 | **1.69** |
+    | kl (mean) | 5.0e-8 | 9.7e-9 | 0.19 | 8.6e-6 | 1.07e-5 | 1.24 |
+    | objective | 2.55e-5 | 2.27e-5 | 0.89 | 2.44e-5 | 2.40e-5 | 0.98 |
+    | grad/encoder | 7.35e-3 | 4.61e-3 | 0.63 | | | |
+    | grad/trunk | 3.74e-2 | 2.10e-2 | 0.56 | | | |
+    | grad/thought_mean | 1.46e-3 | 8.46e-4 | 0.58 | | | |
+    | grad/std | 8.38e-5 | 5.56e-5 | 0.66 | | | |
+    | grad/decoder | 2.52e-7 | 2.52e-7 | 1.00 | | | |
+
+  - Reading the result:
+    - In the update phase, eager is the same computation that produced
+      the behavior log-probs, so its `log_ratio` and KL are exactly 0 and
+      their "error" is just fp64's own distance from old. Per-group is
+      penalised there for rounding differently, not for being less
+      accurate. Its update-phase KL ratio (2.13, driven by one iteration
+      at 7.2x) is that artifact.
+    - The post-update phase has no such artifact, and per-group still
+      fails it: per-action KL at 1.69x. The tilt is consistent across
+      iterations: the mu max-error ratio is above 1 in 8 of 8 iterations
+      (1.05-1.59), and log_prob is above 1 in 7 of 8 (up to 2.59x).
+    - In norm terms (||x - x64|| / ||x64||) the two are close: mu 6.0e-6
+      vs 6.2e-6, per-action KL 2.85e-3 vs 2.39e-3. The excess is in the
+      tails.
+    - Gradients are closer to fp64 under per-group (0.56-0.66x).
+  - Under the pre-registered rule (every quantity within 1.5x, max abs)
+    it fails, so per-group stays opt-in and the default is unchanged.
