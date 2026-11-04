@@ -69,7 +69,7 @@ assert len(DEEPMIND_EASY_MODULES) == 18 and len(set(DEEPMIND_EASY_MODULES)) == 1
 
 
 def _repo_root() -> Path:
-    """Main checkout (shared data lives there even when run from a worktree)."""
+    """The checkout (shared data lives there even when run from a snapshot)."""
     here = Path(__file__).resolve().parent
     common = subprocess.run(
         ["git", "-C", str(here), "rev-parse", "--path-format=absolute", "--git-common-dir"],

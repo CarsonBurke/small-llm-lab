@@ -33,13 +33,18 @@ def source_hashes() -> dict[str, str]:
 
 
 def main_checkout() -> Path:
-    """The repository's main working tree, also from a linked worktree."""
+    """The repository's checkout, also from a source snapshot inside it."""
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=PACKAGE,
                             capture_output=True, text=True, check=True).stdout.strip()
     return Path(common).parent
 
 
 def git_head() -> str:
+    """The commit the code came from, which for a queued snapshot is the commit
+    at submission rather than the checkout's current one."""
+    snapshot = PACKAGE.parents[1] / "SNAPSHOT.json"
+    if snapshot.exists():
+        return json.loads(snapshot.read_text())["git_head"]
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], cwd=PACKAGE, capture_output=True, text=True,
                               check=True).stdout.strip()

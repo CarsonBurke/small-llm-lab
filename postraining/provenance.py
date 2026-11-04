@@ -44,10 +44,18 @@ def _git(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
-def _source_paths(
-    repo: Path, *, excluded_root: Path | None = None
-) -> list[Path]:
-    listed = _git(
+def _listed_source(repo: Path) -> bytes:
+    """NUL-separated source paths. A queued job's snapshot sits in an ignored
+    directory of the checkout, where git would list nothing, so its own
+    checksums are the listing; large files it only links are not source."""
+    sums = repo / "SHA256SUMS"
+    if (repo / "SNAPSHOT.json").exists():
+        return b"\0".join(
+            os.fsencode(line.split("  ", 1)[1])
+            for line in sums.read_text().splitlines()
+            if not line.startswith("large:")
+        )
+    return _git(
         repo,
         "ls-files",
         "-z",
@@ -55,6 +63,12 @@ def _source_paths(
         "--others",
         "--exclude-standard",
     )
+
+
+def _source_paths(
+    repo: Path, *, excluded_root: Path | None = None
+) -> list[Path]:
+    listed = _listed_source(repo)
     paths = []
     for raw in listed.split(b"\0"):
         if not raw:
@@ -86,9 +100,14 @@ def capture_source_provenance(output: Path, repo: Path) -> dict[str, object]:
             excluded_root = None
     except ValueError:
         excluded_root = None
-    status_lines = _git(repo, "status", "--short").decode(
-        errors="surrogateescape"
-    ).splitlines()
+    snapshot = None
+    if (repo / "SNAPSHOT.json").exists():
+        snapshot = json.loads((repo / "SNAPSHOT.json").read_text())
+        status_lines = snapshot["git_status"]
+    else:
+        status_lines = _git(repo, "status", "--short").decode(
+            errors="surrogateescape"
+        ).splitlines()
     if excluded_root is not None:
         excluded_prefix = excluded_root.as_posix()
         status_lines = [
@@ -100,7 +119,11 @@ def capture_source_provenance(output: Path, repo: Path) -> dict[str, object]:
             )
         ]
     paths = _source_paths(repo, excluded_root=excluded_root)
-    git_head = _git(repo, "rev-parse", "HEAD").decode().strip()
+    git_head = (
+        snapshot["git_head"]
+        if snapshot is not None
+        else _git(repo, "rev-parse", "HEAD").decode().strip()
+    )
     output.mkdir(parents=True, exist_ok=True)
     temporary = output / f".source.snapshot.{os.getpid()}.tmp"
     with temporary.open("wb") as raw_archive:
@@ -139,6 +162,7 @@ def capture_source_provenance(output: Path, repo: Path) -> dict[str, object]:
         "source_archive": str(archive.relative_to(output.parent)),
         "source_archive_sha256": archive_sha256,
         "source_file_count": len(paths),
+        "source_snapshot": None if snapshot is None else snapshot["digest"],
         "argv": list(sys.argv),
         "torch_version": str(torch.__version__),
         "cuda_version": torch.version.cuda,
