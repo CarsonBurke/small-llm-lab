@@ -19,3 +19,11 @@ tb_logs/
 
 # MiniCPM5 post-training artifacts
 postraining/minicpm5_runs/
+
+# Consolidated worktree-era artifacts, source snapshots, and local notes
+/archive/
+/.snapshots/
+/.scratch/
+/docs/local/
+/.checkpoint-prune-*.tsv
+/*_cleanup_*.log

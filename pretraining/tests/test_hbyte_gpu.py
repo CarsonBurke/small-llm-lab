@@ -253,8 +253,8 @@ def test_varying_patch_count_does_not_recompile(patcher, decoder):
     "patcher,decoder,max_patch", [("entropy", "attention", 8), ("entropy", "nextlat", 64), ("learned", "nextlat", 64)]
 )
 def test_diagnostics_are_consistent(patcher, decoder, max_patch):
-    from pretraining.hbyte.data import EvalSet
-    from pretraining.hbyte.train import boundary_counterfactuals, evaluate
+    from pretraining.engine.data import EvalSet
+    from pretraining.hbyte.family import boundary_counterfactuals, evaluate
 
     model, _ = _model(patcher, decoder, kda_layers=TrunkConfig().kda_layers, max_patch=max_patch)
     model.compile_parts()
@@ -368,8 +368,8 @@ def test_prefix_ids_are_wired_to_blocks_and_prefixes():
 
 
 def test_space_model_diagnostics():
-    from pretraining.hbyte.data import EvalSet
-    from pretraining.hbyte.train import evaluate
+    from pretraining.engine.data import EvalSet
+    from pretraining.hbyte.family import evaluate
 
     model = _fresh(prefix_bits=10)
     model.compile_parts()

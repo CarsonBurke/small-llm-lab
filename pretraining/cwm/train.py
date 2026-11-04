@@ -62,8 +62,9 @@ from pretraining.cwm.model import (
     initialize,
     parameter_report,
 )
-from pretraining.hbyte.data import ContiguousStream, file_sha256, shard_tokens
-from pretraining.hbyte.train import MetricLog, Muon, component_grad_norms, git_revision, gpu_neighbors
+from pretraining.engine.data import ContiguousStream, file_sha256, shard_tokens
+from pretraining.engine.optim import Muon
+from pretraining.engine.telemetry import MetricLog, component_grad_norms, git_revision, gpu_neighbors
 from pretraining.nanogpt_mini.nanogpt_mini_kda_model import CausalSelfAttention, KimiDeltaAttention
 
 LN2 = math.log(2)
@@ -116,7 +117,7 @@ def build_optimizers(model: CWM, args) -> list[torch.optim.Optimizer]:
         weight_decay=args.adam_wd,
         fused=True,
     )
-    muon = Muon(matrices + per_head, lr=args.muon_lr, weight_decay=args.muon_wd, mu=0.85)
+    muon = Muon([(matrices + per_head, args.muon_lr)], weight_decay=args.muon_wd, mu=0.85)
     owned = [p for opt in (adam, muon) for g in opt.param_groups for p in g["params"]]
     trainable = {id(p) for p in model.parameters() if p.requires_grad}
     if len(owned) != len({id(p) for p in owned}) or {id(p) for p in owned} != trainable:
@@ -319,7 +320,7 @@ def main():
     source = run_dir / "source"
     shutil.copytree(Path(__file__).parent, source / "cwm", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(REPO / "pretraining/nanogpt_mini/nanogpt_mini_kda_model.py", source)
-    shutil.copy2(REPO / "pretraining/hbyte/train.py", source / "hbyte_train.py")
+    shutil.copytree(REPO / "pretraining/engine", source / "engine", ignore=shutil.ignore_patterns("__pycache__"))
 
     config = CWMConfig(
         rounds=args.rounds,

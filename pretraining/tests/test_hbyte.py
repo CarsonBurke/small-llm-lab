@@ -10,7 +10,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from pretraining.hbyte import data as hdata
+from pretraining.engine import data as hdata
+from pretraining.engine.bytes import BYTE_CLASSES, byte_classes
+from pretraining.engine.optim import OptimizerConfig, build_optimizers, set_schedule
+from pretraining.hbyte.family import partition
 from pretraining.hbyte.model import (
     HashConfig,
     LocalConfig,
@@ -25,7 +28,6 @@ from pretraining.hbyte.model import (
     hashed_ngram_ids,
     initialize,
 )
-from pretraining.hbyte.train import BYTE_CLASSES, build_optimizers, byte_classes, set_schedule
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -387,12 +389,8 @@ def test_every_parameter_is_initialized_and_owned_once(atom, extra, mixers):
     config = _tiny_config(atom, **extra)
     model = build_model(dataclasses.replace(config, local=dataclasses.replace(config.local, **mixers)))
     initialize(model, 0)
-
-    class Args:
-        embed_lr, head_lr, scalar_lr, conv_lr, muon_lr = 0.7, 0.004, 0.015, 0.004, 0.025
-        adam_wd, muon_wd = 0.001, 0.05
-
-    build_optimizers(model, Args)
+    owned = partition(model)
+    build_optimizers(model, owned.lookup, owned.head, OptimizerConfig(), owned.lr_scale)
 
 
 @pytest.mark.skipif(not (REPO / hdata.BYTE_DATA).exists(), reason="corpus not present")
@@ -485,7 +483,7 @@ def test_patch_pool_is_a_per_patch_softmax():
 
 
 def test_patch_lengths_assign_bytes_to_their_patch():
-    from pretraining.hbyte.train import bin_names, length_bins, matched_bernoulli_rate, patch_lengths
+    from pretraining.hbyte.family import bin_names, length_bins, matched_bernoulli_rate, patch_lengths
 
     # Ends at 1, 4, 5, 9: positions 1-3 predict the 3-byte patch 2-4,
     # position 4 the 1-byte patch 5, positions 5-8 the 4-byte patch 6-9;
@@ -508,7 +506,7 @@ def test_metric_log_time_axis(tmp_path):
 
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-    from pretraining.hbyte.train import MetricLog
+    from pretraining.engine.telemetry import MetricLog
 
     log = MetricLog(tmp_path, tmp_path / "tb")
     log.write("val", 0, {"bpb": 8.0})
