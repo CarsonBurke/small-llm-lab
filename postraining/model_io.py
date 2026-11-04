@@ -1,14 +1,23 @@
-"""Construct and load the fresh pretraining architecture."""
+"""Construct and load post-training models from any family's checkpoint.
+
+`load_model` reads the checkpoint's family through `families.resolve_checkpoint`
+and dispatches on it. A family with no loader here fails closed, rather than
+falling through to another family's constructor.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from importlib import import_module
 from pathlib import Path
 
 import torch
+from torch import nn
 
-import train_gpt as baseline
-from pretraining.fresh_lejepa.fresh_lejepa_train import EXPERIMENT_ARCHITECTURE, FreshLeJEPAGPT
+from families import UnsupportedStage, get_family, resolve_checkpoint
+from families.checkpoint import CheckpointIdentity, payload_architecture, payload_header
+from postraining.vapo.model.protocols import BYTE_ACTIONS
 
 
 @contextmanager
@@ -19,6 +28,7 @@ def _pope_construction():
     and ``delta_c`` must join the control-tensor patterns so the fp32 restore
     treats phase offsets exactly as pretraining did.
     """
+    import train_gpt as baseline
     from pretraining.fresh_lejepa import fresh_lejepa_train_v1_probe_shared_rms_pope as pope
 
     if pope.PolarCausalSelfAttention.position_mode != "pope":
@@ -63,12 +73,35 @@ def _checkpoint_train_context(payload) -> int:
     return int(optimizer.get("train_seq_len", 1024))
 
 
-def _load_nano_model(architecture: str, payload, device: torch.device):
-    """Construct and strict-load a nanogpt-mini backbone.
+def _refuse_gdn2(architecture: str | None, payload, device: torch.device):
+    raise NotImplementedError(
+        f"{architecture} requires a GDN-2 recurrent backbone; only the "
+        "plain-KDA and dense nano architectures are implemented"
+    )
+
+
+def _load_kda_model(architecture: str | None, payload, device: torch.device):
+    """Construct and strict-load a KDA-mixer nanogpt-mini backbone."""
+    from postraining.kda_backbone import NanoKDABackbone
+
+    # KDA checkpoints always carry their full model_config (mixer layout,
+    # head count, gate rank); there is no sensible default to fall back
+    # on, so a payload without one is refused rather than guessed at.
+    if not (isinstance(payload, dict) and "model_config" in payload):
+        raise ValueError(
+            f"{architecture} checkpoint payload lacks model_config; "
+            "cannot reconstruct the KDA mixer layout"
+        )
+    return _strict_load_nano(
+        NanoKDABackbone, dict(payload["model_config"]), architecture, payload, device
+    )
+
+
+def _load_nano_model(architecture: str | None, payload, device: torch.device):
+    """Construct and strict-load a dense or tied-dot nanogpt-mini backbone.
 
     The nano branch never merges the fresh DEFAULT_MODEL_CONFIG — the two
-    architectures share no constructor signature. All parameters are frozen
-    (the trainer re-enables what it trains); there are no probes to unfreeze.
+    architectures share no constructor signature.
     """
     from postraining.nano_backbone import (
         NANO_DEFAULT_MODEL_CONFIG,
@@ -76,33 +109,26 @@ def _load_nano_model(architecture: str, payload, device: torch.device):
         NanoTiedDotBackbone,
     )
 
-    if "_gdn2_" in architecture:
-        raise NotImplementedError(
-            f"{architecture} requires a GDN-2 recurrent backbone; only the "
-            "plain-KDA and dense nano architectures are implemented"
-        )
+    config = dict(NANO_DEFAULT_MODEL_CONFIG)
+    if isinstance(payload, dict) and "model_config" in payload:
+        config.update(payload["model_config"])
+    tied = architecture is not None and "tieddot" in architecture
+    model_class = NanoTiedDotBackbone if tied else NanoGPTBackbone
+    return _strict_load_nano(model_class, config, architecture, payload, device)
 
-    if "_kda_" in architecture:
-        from postraining.kda_backbone import NanoKDABackbone
 
-        # KDA checkpoints always carry their full model_config (mixer layout,
-        # head count, gate rank); there is no sensible default to fall back
-        # on, so a payload without one is refused rather than guessed at.
-        if not (isinstance(payload, dict) and "model_config" in payload):
-            raise ValueError(
-                f"{architecture} checkpoint payload lacks model_config; "
-                "cannot reconstruct the KDA mixer layout"
-            )
-        config = dict(payload["model_config"])
-        model_class = NanoKDABackbone
-    else:
-        config = dict(NANO_DEFAULT_MODEL_CONFIG)
-        if isinstance(payload, dict) and "model_config" in payload:
-            config.update(payload["model_config"])
-        if "tieddot" in architecture:
-            model_class = NanoTiedDotBackbone
-        else:
-            model_class = NanoGPTBackbone
+def _strict_load_nano(
+    model_class: type[nn.Module],
+    config: dict,
+    architecture: str | None,
+    payload,
+    device: torch.device,
+):
+    """All parameters are frozen (the trainer re-enables what it trains); there
+    are no probes to unfreeze."""
+    if architecture is None:
+        # Every downstream self-description reads this string.
+        raise ValueError(f"{model_class.__name__} checkpoint declares no architecture")
     model = model_class(**config).to(device)
     model.model_config = config
     model.architecture = architecture
@@ -119,11 +145,106 @@ def _load_nano_model(architecture: str, payload, device: torch.device):
     return model
 
 
-def load_model(
-    checkpoint: str | Path, device: torch.device, payload: dict | None = None
-) -> FreshLeJEPAGPT:
-    if payload is None:
-        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+_FRESH_MODULE = "pretraining.fresh_lejepa."
+_FRESH_DEFAULT_CLASS = (_FRESH_MODULE + "fresh_lejepa_train", "FreshLeJEPAGPT")
+# (architecture suffix, module, class), first match wins.
+_FRESH_CLASS_TABLE: tuple[tuple[str, str, str], ...] = tuple(
+    (suffix, _FRESH_MODULE + module, name)
+    for suffix, module, name in (
+        ("additive_codebook_probes_v2", "fresh_lejepa_train_v2", "FreshLeJEPAGPTV2"),
+        ("additive_codebook_dropout01_probes_v3", "fresh_lejepa_train_v3", "FreshLeJEPAGPTV3"),
+        ("v2_sigreg_only_token_projector", "fresh_lejepa_train_v2_sigreg_projector", "FreshLeJEPAV2SIGRegProjector"),
+        ("v2_shared_token_projector", "fresh_lejepa_train_v2_shared_projector", "FreshLeJEPAV2SharedProjector"),
+        (
+            "shared_bn_predproj_v1_large_probes",
+            "fresh_lejepa_train_v1_probe_shared_projector",
+            "FreshLeJEPASharedProjectorV1Probes",
+        ),
+        (
+            "shared_rms_predproj_v1_large_probes",
+            "fresh_lejepa_train_v1_probe_shared_rms_projector",
+            "FreshLeJEPASharedRMSProjectorV1Probes",
+        ),
+        ("v4_shared_rms_fp32_sigreg_dwide_learned_probes", "fresh_lejepa_train_v4", "FreshLeJEPAV4"),
+        ("v4_predicted_only_probe", "fresh_lejepa_train_v4_predicted_only", "FreshLeJEPAV4PredictedOnly"),
+        ("v4_predictor_dropout01", "fresh_lejepa_train_v4_predictor_dropout", "FreshLeJEPAV4PredictorDropout"),
+        ("v5_shared_rms_paired_b128_prenorm_swiglu_probes", "fresh_lejepa_train_v5_swiglu", "FreshLeJEPAV5SwiGLU"),
+        ("v5_prenorm_swiglu_predictor_dropout01_only", "fresh_lejepa_train_v5_dropout_only", "FreshLeJEPAV5DropoutOnly"),
+        ("v5_belief_only_no_dropout", "fresh_lejepa_train_v5_belief_only", "FreshLeJEPAV5BeliefOnly"),
+        ("v5_rms_jedi_edm_token_target", "fresh_lejepa_train_v5_jedi_denoising", "FreshLeJEPAV5JEDIDenoising"),
+        (
+            "v9_action_conditioned_belief_transition_edm",
+            "fresh_lejepa_train_v9_belief_transition_jedi",
+            "FreshLeJEPAV9BeliefTransition",
+        ),
+        (
+            "v6_belief_only_prenorm_swiglu_predictor_dropout01",
+            "fresh_lejepa_train_v6_belief_dropout",
+            "FreshLeJEPAV6BeliefDropout",
+        ),
+        ("v7_pre_predproj_belief_only_dropout01", "fresh_lejepa_train_v7_preproj_belief", "FreshLeJEPAV7PreProjBelief"),
+        ("v8_shared_token_prenorm_swiglu_encoder", "fresh_lejepa_train_v8_token_swiglu", "FreshLeJEPAV8TokenSwiGLU"),
+        ("v2_predicted_only_probe", "fresh_lejepa_train_v2_predicted_only", "FreshLeJEPAV2PredictedOnly"),
+        (
+            "rope_scratch_1k_control",
+            "fresh_lejepa_train_v1_probe_shared_rms_projector",
+            "FreshLeJEPASharedRMSProjectorV1Probes",
+        ),
+    )
+)
+# An architecture containing ``_pope_`` reads only this table: a suffix from the
+# one above does not select its class.
+_POPE_CLASS_TABLE: tuple[tuple[str, str, str], ...] = (
+    (
+        "distributional_kernel_mean_perdim_nosigreg_onepass_2k",
+        "energy_readout.fresh_lejepa_train_distributional_kernel_jepa",
+        "DistributionalKernelLeJEPA",
+    ),
+    (
+        "pope_shared_point_energy_onepass_2k",
+        "energy_readout.fresh_lejepa_train_shared_point_energy",
+        "SharedPointEnergyLeJEPA",
+    ),
+    (
+        "pope_unified_energy_barycenter_onepass_2k",
+        "energy_readout.fresh_lejepa_train_unified_energy_barycenter",
+        "UnifiedEnergyBarycenterLeJEPA",
+    ),
+    (
+        "pope_jepa_owned_geometry_rbf_decoder_onepass_2k",
+        "energy_readout.fresh_lejepa_train_jepa_rbf_decoder",
+        "GeometryPreservingRBFLeJEPA",
+    ),
+    (
+        "probes_pope_belief_attached_ce_onepass_2k",
+        _FRESH_MODULE + "fresh_lejepa_train_v1_probe_shared_rms_pope_belief_attached",
+        "FreshLeJEPASharedRMSV1PoPEBeliefAttachedCE",
+    ),
+    (
+        "probes_pope_attached_ce_scratch_2k",
+        _FRESH_MODULE + "fresh_lejepa_train_v1_probe_shared_rms_pope_attached",
+        "FreshLeJEPASharedRMSV1PoPEAttachedCE",
+    ),
+)
+_POPE_DEFAULT_CLASS = (
+    _FRESH_MODULE + "fresh_lejepa_train_v1_probe_shared_rms_pope",
+    "FreshLeJEPASharedRMSV1PoPE",
+)
+
+
+def fresh_model_class_path(architecture: str) -> tuple[str, str]:
+    """``(module, class)`` of a Fresh-LeJEPA architecture, importing neither."""
+    pope = "_pope_" in architecture
+    table = _POPE_CLASS_TABLE if pope else _FRESH_CLASS_TABLE
+    for suffix, module, name in table:
+        if architecture.endswith(suffix):
+            return module, name
+    return _POPE_DEFAULT_CLASS if pope else _FRESH_DEFAULT_CLASS
+
+
+def _load_fresh_model(_: str | None, payload, device: torch.device):
+    from pretraining.fresh_lejepa.fresh_lejepa_train import EXPERIMENT_ARCHITECTURE
+
     config = dict(DEFAULT_MODEL_CONFIG)
     architecture = EXPERIMENT_ARCHITECTURE
     if isinstance(payload, dict) and "metadata" in payload:
@@ -132,174 +253,28 @@ def load_model(
     elif isinstance(payload, dict) and "model_config" in payload:
         config.update(payload["model_config"])
         architecture = payload.get("architecture", architecture)
-    model_class = FreshLeJEPAGPT
     architecture = architecture or EXPERIMENT_ARCHITECTURE
-    if architecture.startswith("nanogpt_mini"):
-        return _load_nano_model(architecture, payload, device)
-    if architecture.endswith("additive_codebook_probes_v2"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v2 import FreshLeJEPAGPTV2
-
-        model_class = FreshLeJEPAGPTV2
-    elif architecture.endswith("additive_codebook_dropout01_probes_v3"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v3 import FreshLeJEPAGPTV3
-
-        model_class = FreshLeJEPAGPTV3
-    elif architecture.endswith("v2_sigreg_only_token_projector"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v2_sigreg_projector import FreshLeJEPAV2SIGRegProjector
-
-        model_class = FreshLeJEPAV2SIGRegProjector
-    elif architecture.endswith("v2_shared_token_projector"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v2_shared_projector import FreshLeJEPAV2SharedProjector
-
-        model_class = FreshLeJEPAV2SharedProjector
-    elif architecture.endswith("shared_bn_predproj_v1_large_probes"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_projector import (
-            FreshLeJEPASharedProjectorV1Probes,
+    module, class_name = fresh_model_class_path(architecture)
+    model_class = getattr(import_module(module), class_name)
+    if class_name == "DistributionalKernelLeJEPA":
+        state = (
+            payload["model"]
+            if isinstance(payload, dict) and "model" in payload
+            else payload
         )
-
-        model_class = FreshLeJEPASharedProjectorV1Probes
-    elif architecture.endswith("shared_rms_predproj_v1_large_probes"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_projector import (
-            FreshLeJEPASharedRMSProjectorV1Probes,
-        )
-
-        model_class = FreshLeJEPASharedRMSProjectorV1Probes
-    elif architecture.endswith("v4_shared_rms_fp32_sigreg_dwide_learned_probes"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v4 import FreshLeJEPAV4
-
-        model_class = FreshLeJEPAV4
-    elif architecture.endswith("v4_predicted_only_probe"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v4_predicted_only import FreshLeJEPAV4PredictedOnly
-
-        model_class = FreshLeJEPAV4PredictedOnly
-    elif architecture.endswith("v4_predictor_dropout01"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v4_predictor_dropout import (
-            FreshLeJEPAV4PredictorDropout,
-        )
-
-        model_class = FreshLeJEPAV4PredictorDropout
-    elif architecture.endswith("v5_shared_rms_paired_b128_prenorm_swiglu_probes"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v5_swiglu import FreshLeJEPAV5SwiGLU
-
-        model_class = FreshLeJEPAV5SwiGLU
-    elif architecture.endswith("v5_prenorm_swiglu_predictor_dropout01_only"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v5_dropout_only import FreshLeJEPAV5DropoutOnly
-
-        model_class = FreshLeJEPAV5DropoutOnly
-    elif architecture.endswith("v5_belief_only_no_dropout"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v5_belief_only import FreshLeJEPAV5BeliefOnly
-
-        model_class = FreshLeJEPAV5BeliefOnly
-    elif architecture.endswith("v5_rms_jedi_edm_token_target"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v5_jedi_denoising import (
-            FreshLeJEPAV5JEDIDenoising,
-        )
-
-        model_class = FreshLeJEPAV5JEDIDenoising
-    elif architecture.endswith("v9_action_conditioned_belief_transition_edm"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v9_belief_transition_jedi import (
-            FreshLeJEPAV9BeliefTransition,
-        )
-
-        model_class = FreshLeJEPAV9BeliefTransition
-    elif architecture.endswith(
-        "v6_belief_only_prenorm_swiglu_predictor_dropout01"
-    ):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v6_belief_dropout import (
-            FreshLeJEPAV6BeliefDropout,
-        )
-
-        model_class = FreshLeJEPAV6BeliefDropout
-    elif architecture.endswith("v7_pre_predproj_belief_only_dropout01"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v7_preproj_belief import (
-            FreshLeJEPAV7PreProjBelief,
-        )
-
-        model_class = FreshLeJEPAV7PreProjBelief
-    elif architecture.endswith("v8_shared_token_prenorm_swiglu_encoder"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v8_token_swiglu import FreshLeJEPAV8TokenSwiGLU
-
-        model_class = FreshLeJEPAV8TokenSwiGLU
-    elif architecture.endswith("v2_predicted_only_probe"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v2_predicted_only import FreshLeJEPAV2PredictedOnly
-
-        model_class = FreshLeJEPAV2PredictedOnly
-    construction = nullcontext()
-    if "_pope_" in architecture:
-        if architecture.endswith(
-            "distributional_kernel_mean_perdim_nosigreg_onepass_2k"
-        ):
-            from energy_readout.fresh_lejepa_train_distributional_kernel_jepa import (
-                DistributionalKernelLeJEPA,
+        frequency = None
+        if isinstance(state, dict):
+            frequency = next(
+                (
+                    value
+                    for key, value in state.items()
+                    if key.endswith(".kernel_frequencies_q16")
+                ),
+                None,
             )
-
-            model_class = DistributionalKernelLeJEPA
-            state = (
-                payload["model"]
-                if isinstance(payload, dict) and "model" in payload
-                else payload
-            )
-            frequency = None
-            if isinstance(state, dict):
-                frequency = next(
-                    (
-                        value
-                        for key, value in state.items()
-                        if key.endswith(".kernel_frequencies_q16")
-                    ),
-                    None,
-                )
-            if torch.is_tensor(frequency):
-                config["kernel_features"] = 2 * int(frequency.shape[0])
-        elif architecture.endswith(
-            "pope_shared_point_energy_onepass_2k"
-        ):
-            from energy_readout.fresh_lejepa_train_shared_point_energy import (
-                SharedPointEnergyLeJEPA,
-            )
-
-            model_class = SharedPointEnergyLeJEPA
-        elif architecture.endswith(
-            "pope_unified_energy_barycenter_onepass_2k"
-        ):
-            from energy_readout.fresh_lejepa_train_unified_energy_barycenter import (
-                UnifiedEnergyBarycenterLeJEPA,
-            )
-
-            model_class = UnifiedEnergyBarycenterLeJEPA
-        elif architecture.endswith(
-            "pope_jepa_owned_geometry_rbf_decoder_onepass_2k"
-        ):
-            from energy_readout.fresh_lejepa_train_jepa_rbf_decoder import (
-                GeometryPreservingRBFLeJEPA,
-            )
-
-            model_class = GeometryPreservingRBFLeJEPA
-        elif architecture.endswith("probes_pope_belief_attached_ce_onepass_2k"):
-            from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_pope_belief_attached import (
-                FreshLeJEPASharedRMSV1PoPEBeliefAttachedCE,
-            )
-
-            model_class = FreshLeJEPASharedRMSV1PoPEBeliefAttachedCE
-        elif architecture.endswith("probes_pope_attached_ce_scratch_2k"):
-            from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_pope_attached import (
-                FreshLeJEPASharedRMSV1PoPEAttachedCE,
-            )
-
-            model_class = FreshLeJEPASharedRMSV1PoPEAttachedCE
-        else:
-            from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_pope import (
-                FreshLeJEPASharedRMSV1PoPE,
-            )
-
-            model_class = FreshLeJEPASharedRMSV1PoPE
-        construction = _pope_construction()
-    elif architecture.endswith("rope_scratch_1k_control"):
-        from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_projector import (
-            FreshLeJEPASharedRMSProjectorV1Probes,
-        )
-
-        model_class = FreshLeJEPASharedRMSProjectorV1Probes
+        if torch.is_tensor(frequency):
+            config["kernel_features"] = 2 * int(frequency.shape[0])
+    construction = _pope_construction() if "_pope_" in architecture else nullcontext()
     with construction:
         # Pretraining trains fp32 master weights and lets autocast (or
         # CastedLinear) drop precision per-op; a whole-body bf16 cast is NOT
@@ -329,6 +304,52 @@ def load_model(
             if name.startswith("energy_"):
                 parameter.requires_grad_(True)
     return model
+
+
+
+
+# Every family `load_model` can construct. One without an entry here fails closed.
+_FAMILY_LOADERS: dict[str, Callable[[str | None, object, torch.device], nn.Module]] = {
+    "gdn2": _refuse_gdn2,
+    "kda": _load_kda_model,
+    "nano": _load_nano_model,
+    "fresh_lejepa": _load_fresh_model,
+}
+
+
+def _checkpoint_identity(payload) -> CheckpointIdentity:
+    """`families.resolve_checkpoint`, plus the one family older than any label.
+
+    A payload naming neither a family nor an architecture is a Fresh-LeJEPA
+    state dict from before payloads carried metadata, unless it holds the
+    ``config`` a pre-header byte family saved beside its weights.
+    """
+    if payload_header(payload) is not None or payload_architecture(payload) is not None:
+        return resolve_checkpoint(payload)
+    if isinstance(payload, dict) and "model" in payload and "config" in payload:
+        raise UnsupportedStage(
+            "checkpoint holds a config but declares no family or architecture: it predates "
+            "the family header and cannot be identified, so it cannot enter post-training"
+        )
+    return CheckpointIdentity("fresh_lejepa", None, None, None, False)
+
+
+def load_model(
+    checkpoint: str | Path, device: torch.device, payload: dict | None = None
+) -> nn.Module:
+    if payload is None:
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    identity = _checkpoint_identity(payload)
+    family = get_family(identity.family)
+    if family.atom == "byte":
+        BYTE_ACTIONS.require_token_actions(family.key)
+    loader = _FAMILY_LOADERS.get(family.key)
+    if loader is None:
+        raise UnsupportedStage(
+            f"family {family.key!r} has no checkpoint loader in postraining.model_io; "
+            f"its post-training entry is {family.posttrain_entry!r}"
+        )
+    return loader(identity.architecture, payload, device)
 
 
 def fresh_trunk(

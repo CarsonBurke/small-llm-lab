@@ -318,6 +318,9 @@ class _NanoPostrainingMixin:
     """
 
     logit_softcap = 15.0
+    # Whether teacher-forced replay can compile under ``fullgraph=True``. A
+    # family whose forward wraps a graph-breaking kernel says so here.
+    replay_compiles_fullgraph = True
 
     def _finalize_construction(self, num_layers: int, model_dim: int) -> None:
         self.model_dim = model_dim
@@ -356,6 +359,33 @@ class _NanoPostrainingMixin:
     def final_norm(self) -> nn.Module:
         return self.norm2
 
+    @property
+    def readout_matrix(self) -> nn.Parameter:
+        """The ``[vocab, dim]`` untied readout. A tied-dot trunk has no ``proj``,
+        so this raises ``AttributeError`` there."""
+        return self.proj.weight
+
+    def kv_blocks(self) -> list[nn.Module]:
+        """Blocks whose decode cache is length-addressed keys and values."""
+        return list(self.blocks)
+
+    def adamw_matrix_parameters(self) -> list[nn.Parameter]:
+        """Block matrices with ndim >= 2 that Muon must not take."""
+        return []
+
+    def decay_parameters(self) -> list[nn.Parameter]:
+        """Scalar-shaped mixer dynamics that train at their own AdamW rate."""
+        return []
+
+    def freeze_moe_routing_(self) -> int:
+        """Freeze any routing a family keeps fixed in fine-tuning; return its size."""
+        return 0
+
+    def dense_critic_spec(self) -> "tuple[dict, str] | None":
+        """``(model_config overrides, architecture)`` of the simpler trunk a
+        critic needs behind this actor, or None to mirror the actor."""
+        return None
+
     def embed_tokens(self, input_ids: Tensor) -> Tensor:
         return self.norm1(self.embed(input_ids))
 
@@ -365,10 +395,13 @@ class _NanoPostrainingMixin:
             x = block(x)
         return self.norm2(x)
 
-    def logits_from_features(self, features: Tensor) -> Tensor:
+    def _belief_from_features(self, features: Tensor) -> Tensor:
         # Standard renderer features are cat(input_latent, belief); the nano
         # readout is belief-only, so slice the contextual half.
-        belief = features[..., -self.model_dim:]
+        return features[..., -self.model_dim:]
+
+    def logits_from_features(self, features: Tensor) -> Tensor:
+        belief = self._belief_from_features(features)
         return rational_softcap(self._raw_logits(belief).float(), self.logit_softcap)
 
     def target_logprobs_from_features(
@@ -379,7 +412,7 @@ class _NanoPostrainingMixin:
         The same value without materializing the vocabulary-wide fp32 logits
         for autograd: see :class:`SoftcappedTargetLogprobs`.
         """
-        belief = features[..., -self.model_dim:]
+        belief = self._belief_from_features(features)
         return SoftcappedTargetLogprobs.apply(
             self._raw_logits(belief), targets, self.logit_softcap
         )
@@ -389,7 +422,7 @@ class _NanoPostrainingMixin:
     ) -> tuple[Tensor, Tensor]:
         """``target_logprobs_from_features`` and the full policy entropy:
         see :class:`SoftcappedTargetLogprobsEntropy`."""
-        belief = features[..., -self.model_dim:]
+        belief = self._belief_from_features(features)
         return SoftcappedTargetLogprobsEntropy.apply(
             self._raw_logits(belief), targets, self.logit_softcap
         )
@@ -404,7 +437,7 @@ class _NanoPostrainingMixin:
         """``target_logprobs_and_entropy_from_features``, the policy-centered
         token Q and the taken token's action-row offset, from one readout GEMM: see
         :class:`SoftcappedTargetLogprobsEntropyAdvantages`."""
-        belief = features[..., -self.model_dim:]
+        belief = self._belief_from_features(features)
         return SoftcappedTargetLogprobsEntropyAdvantages.apply(
             self._raw_logits(belief), targets, self.logit_softcap,
             directions, action_latents,

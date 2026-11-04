@@ -149,7 +149,8 @@ def register_special_tokens(backbone, tokenizer, *, preserved_ids=()) -> None:
     ]
     if not special_ids:
         raise ValueError("tokenizer has no special tokens registered")
-    vocab_rows = backbone.proj.weight.size(0)
+    readout = backbone.readout_matrix
+    vocab_rows = readout.size(0)
     if max(special_ids) >= vocab_rows:
         raise ValueError(
             f"special token ids exceed the checkpoint vocab ({vocab_rows})"
@@ -157,7 +158,7 @@ def register_special_tokens(backbone, tokenizer, *, preserved_ids=()) -> None:
     with torch.no_grad():
         for token_id in special_ids:
             if token_id not in preserved_ids:
-                backbone.proj.weight[token_id].zero_()
+                readout[token_id].zero_()
 
 
 def pretrained_special_ids(payload: dict, tokenizer) -> tuple[int, ...]:
@@ -484,20 +485,11 @@ def build_optimizers(backbone, lr_scale: float) -> list[torch.optim.Optimizer]:
         non_trunk_parameter_ids,
     )
 
-    delta_conv, delta_decay = [], []
-    for block in backbone.blocks:
-        if getattr(block, "use_kda", False):
-            attention = block.attn
-            delta_conv.extend(
-                conv.weight
-                for conv in (
-                    attention.q_conv1d, attention.k_conv1d, attention.v_conv1d
-                )
-            )
-            delta_decay.extend((attention.A_log, attention.dt_bias))
+    delta_conv = backbone.adamw_matrix_parameters()
+    delta_decay = backbone.decay_parameters()
     delta_decay_ids = {id(parameter) for parameter in delta_decay}
     matrix_parameters = muon_matrix_parameters(
-        backbone.blocks, non_trunk_parameter_ids(backbone)
+        backbone, non_trunk_parameter_ids(backbone)
     )
     matrix_ids = {id(parameter) for parameter in matrix_parameters}
     scalars = [
@@ -507,9 +499,9 @@ def build_optimizers(backbone, lr_scale: float) -> list[torch.optim.Optimizer]:
     ]
     adamw = torch.optim.AdamW(
         [
-            {"params": [backbone.embed.weight],
+            {"params": [backbone.tok_emb.weight],
              "lr": PRETRAIN_LRS["embed"] * lr_scale},
-            {"params": [backbone.proj.weight],
+            {"params": [backbone.readout_matrix],
              "lr": PRETRAIN_LRS["readout"] * lr_scale},
             {"params": scalars, "lr": PRETRAIN_LRS["scalar"] * lr_scale},
             {"params": delta_conv,
@@ -1380,11 +1372,7 @@ def main() -> None:
             parser.error(str(error))
     for parameter in backbone.parameters():
         parameter.requires_grad_(True)
-    frozen_moe_router_parameters = (
-        backbone.freeze_moe_routing_()
-        if hasattr(backbone, "freeze_moe_routing_")
-        else 0
-    )
+    frozen_moe_router_parameters = backbone.freeze_moe_routing_()
     if frozen_moe_router_parameters:
         enable_quantile_balance_collection(backbone, num_bins=1000)
     if args.answer_fence and not args.think_tokens:

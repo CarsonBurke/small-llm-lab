@@ -899,7 +899,8 @@ def test_prior_sft_fence_rows_are_preserved():
 
     tokenizer = SimpleNamespace(think_open_id=1, think_close_id=2,
                                 answer_open_id=3, answer_close_id=4)
-    backbone = SimpleNamespace(proj=torch.nn.Linear(2, 8, bias=False))
+    proj = torch.nn.Linear(2, 8, bias=False)
+    backbone = SimpleNamespace(proj=proj, readout_matrix=proj.weight)
     before = backbone.proj.weight.detach().clone()
     payload = {'sft': {'args': {'think_tokens': True, 'answer_fence': True},
                        'answer_fence_prompt_schema': ANSWER_FENCE_PROMPT_SCHEMA}}

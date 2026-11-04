@@ -91,6 +91,7 @@ from postraining.rollout_report import (
     write_rollout_samples,
 )
 from postraining.core import (
+    checkpoint_tokenizer_kind,
     POSTTRAIN_REWARD_SCHEMA,
     JsonlLogger,
     POSTTRAIN_CONTEXT_TOKENS,
@@ -203,6 +204,7 @@ from postraining.rollout_scheduler import (
     warmup_decode_width_buckets,
 )
 from postraining.model_io import copy_trunk, fresh_trunk, load_model
+from postraining.nano_backbone import _NanoPostrainingMixin
 from postraining.memory_carry import MemoryReader, memory_write_mask
 from postraining.muon import Muon
 from postraining.reasoning_modes import (
@@ -3336,7 +3338,7 @@ def make_actor_trainable(wrapper: LatentThoughtModel) -> int:
 
 
 def muon_matrix_parameters(
-    blocks: torch.nn.Module, excluded_parameter_ids: set[int]
+    trunk: torch.nn.Module, excluded_parameter_ids: set[int]
 ) -> list[torch.nn.Parameter]:
     """The pretraining Muon partition: block matrices with ndim >= 2.
 
@@ -3344,29 +3346,25 @@ def muon_matrix_parameters(
     readout, biases, and norm gains stay under AdamW. Fresh-lineage probes
     live under ``blocks[-1]``, so the exclusion set must be honored here too.
 
-    KDA blocks add the one family of ndim>=2 tensors pretraining kept OUT of
-    Muon: the ``[D, 1, W]`` depthwise conv windows (their own AdamW group,
-    ``KDA_CONV_LR``). Orthogonalizing per-channel windows is not a Muon
-    update, so they stay under AdamW here too — 1-D ``A_log``/``dt_bias``
-    already fall through on ndim.
+    A family may keep further matrices out of Muon
+    (``adamw_matrix_parameters``, KDA's depthwise conv windows). The fresh
+    lineage's backbones predate that hook and have no such matrices.
     """
-    conv_parameter_ids = {
-        id(conv.weight)
-        for block in blocks
-        if getattr(block, "use_kda", False)
-        for conv in (
-            block.attn.q_conv1d,
-            block.attn.k_conv1d,
-            block.attn.v_conv1d,
+    family_excluded_ids = {
+        id(parameter)
+        for parameter in (
+            trunk.adamw_matrix_parameters()
+            if hasattr(trunk, "adamw_matrix_parameters")
+            else ()
         )
     }
     return [
         parameter
-        for parameter in blocks.parameters()
+        for parameter in trunk.blocks.parameters()
         if parameter.ndim >= 2
         and parameter.requires_grad
         and id(parameter) not in excluded_parameter_ids
-        and id(parameter) not in conv_parameter_ids
+        and id(parameter) not in family_excluded_ids
     ]
 
 
@@ -3478,9 +3476,9 @@ def build_optimizers(
     critic_muon_parameters: list[torch.nn.Parameter] = []
     if trunk_optimizer == "muon":
         actor_muon_parameters = muon_matrix_parameters(
-            backbone.blocks, excluded_parameter_ids
+            backbone, excluded_parameter_ids
         )
-        critic_muon_parameters = muon_matrix_parameters(critic.trunk.blocks, set())
+        critic_muon_parameters = muon_matrix_parameters(critic.trunk, set())
     actor_muon_ids = {id(parameter) for parameter in actor_muon_parameters}
     critic_muon_ids = {id(parameter) for parameter in critic_muon_parameters}
     if (fresh_learning_rate is None) != (fresh_muon_learning_rate is None):
@@ -5874,7 +5872,7 @@ def main() -> None:
             flush=True,
         )
     check_think_floor_against_corpus(sft_provenance, args.think_min_tokens)
-    is_nano = backbone.architecture.startswith("nanogpt_mini")
+    is_nano = isinstance(backbone, _NanoPostrainingMixin)
     if args.mean_actor_critic:
         # MAC renders the policy through nano's raw readout and softcap.
         if not is_nano:
@@ -5889,17 +5887,15 @@ def main() -> None:
             "predicted-latent probe "
             f"architecture {backbone.architecture!r} is incompatible"
         )
-    # KDA mixers wrap FLA's chunk kernel, which deliberately graph-breaks
-    # under torch.compile: the teacher-forced replay/valuation surfaces can
-    # still be compiled, but not under fullgraph=True. The decode step stays
-    # a pure-PyTorch recurrence, so the rollout step artifacts keep fullgraph
-    # — including paged_step_core, whose recurrent layers are lane-indexed
-    # gather/step/scatter (see kda_backbone._block_paged_step).
-    # The memory carry's replay scan is the same fenced FLA kernel, on any
-    # trunk.
-    is_recurrent_trunk = "_kda_" in backbone.architecture
-    trunk_fullgraph = not (
-        is_recurrent_trunk or mode_carries_memory(args.reasoning_mode)
+    # The teacher-forced replay/valuation surfaces compile under fullgraph=True
+    # unless the trunk's family says its forward graph-breaks. Rollout step
+    # artifacts keep fullgraph regardless — including paged_step_core, whose
+    # recurrent layers are lane-indexed gather/step/scatter (see
+    # kda_backbone._block_paged_step). The memory carry's replay scan is the
+    # same fenced FLA kernel KDA wraps, on any trunk.
+    trunk_fullgraph = (
+        getattr(backbone, "replay_compiles_fullgraph", True)
+        and not mode_carries_memory(args.reasoning_mode)
     )
 
     # Runtime rollout capacity follows the requested response budget; record
@@ -6100,9 +6096,10 @@ def main() -> None:
             backbone, num_bins=1000, collect_in_eval=True
         )
 
-    critic_uses_dense_trunk = bool(
-        getattr(backbone, "model_config", {}).get("moe_num_experts", 0)
+    dense_critic_spec = (
+        backbone.dense_critic_spec() if hasattr(backbone, "dense_critic_spec") else None
     )
+    critic_uses_dense_trunk = dense_critic_spec is not None
     # The critic's random initialization draws from a stream of its own,
     # seeded by --seed alone, not from whatever the actor wrapper consumed
     # before it (cot, carry and memory construct different heads): one
@@ -6127,15 +6124,10 @@ def main() -> None:
                 backbone,
                 device,
                 model_config_overrides=(
-                    {"moe_num_experts": 0, "moe_layer_indices": []}
-                    if critic_uses_dense_trunk
-                    else None
+                    dense_critic_spec[0] if critic_uses_dense_trunk else None
                 ),
                 architecture_override=(
-                    backbone.architecture.replace("_stable_latentmoe_v1", "")
-                    + "_dense_critic"
-                    if critic_uses_dense_trunk
-                    else None
+                    dense_critic_spec[1] if critic_uses_dense_trunk else None
                 ),
             )
         critic = SeparateCritic(
@@ -6558,16 +6550,11 @@ def main() -> None:
                 flush=True,
             )
     seq_len = FreshHyperparameters.train_seq_len
-    tokenizer_provenance = backbone.model_config.get("tokenizer_provenance")
-    is_bound_custom_tokenizer = (
-        tokenizer_provenance is not None
-        and tokenizer_provenance.get("kind") == "toast_tst"
+    tokenizer_kind = checkpoint_tokenizer_kind(
+        backbone.architecture, backbone.model_config.get("tokenizer_provenance")
     )
-    is_gpt2_vocab = (
-        is_nano
-        and "gpt2vocab" in backbone.architecture
-        and not is_bound_custom_tokenizer
-    )
+    is_bound_custom_tokenizer = tokenizer_kind == "toast_tst"
+    is_gpt2_vocab = is_nano and tokenizer_kind == "gpt2"
     if is_gpt2_vocab:
         # GPT-2 tokens map to fixed byte strings, so the guard reduces to a
         # direct LUT sum: zero leading-space/boundary tables make eval_val's

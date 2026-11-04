@@ -1,6 +1,7 @@
-"""Custom-backbone family: nanoGPT-mini, the tied-dot readout variant, and KDA.
+"""Custom-backbone family: nanoGPT-mini and its tied-dot readout variant.
 
-These backbones already share a post-training interface
+KDA (``postraining.vapo.model.kda``) builds on this module. These backbones
+share a post-training interface
 (``postraining.nano_backbone._NanoPostrainingMixin``): token embedding,
 temporal belief, a softcapped renderer, a paged generation cache, and
 per-block prefill/step entry points. This module expresses that interface as
@@ -27,7 +28,10 @@ from typing import Any, cast
 import torch
 from torch import Tensor, nn
 
+from families import architecture_family
 from postraining.vapo.model.protocols import (
+    ActionContract,
+    ActionUnit,
     Capability,
     ModelFamily,
     Readout,
@@ -36,6 +40,13 @@ from postraining.vapo.model.protocols import (
 )
 from postraining.vapo.model.readout import TrunkRenderReadout
 from postraining.vapo.model.registry import register_family
+
+#: Every nanoGPT-mini trunk acts in GPT-2 or SentencePiece tokens; these are the
+#: registered fences (``postraining.core``) and the document separator.
+NANO_ACTIONS = ActionContract(
+    ActionUnit.TOKEN,
+    ("<|endoftext|>", "<think>", "</think>", "<answer>", "</answer>"),
+)
 
 
 class NanoTrunk(TrunkAdapter):
@@ -54,6 +65,7 @@ class NanoTrunk(TrunkAdapter):
             "target_logprobs_from_features",
             "make_generation_cache",
             "prefill_belief",
+            "kv_blocks",
         ):
             if not hasattr(backbone, attribute):
                 raise TypeError(
@@ -84,23 +96,28 @@ class NanoTrunk(TrunkAdapter):
 
     @property
     def geometry(self) -> TrunkGeometry:
-        blocks = self.layers()
-        attention = getattr(blocks[0], "attn", None)
+        kv_blocks = self.module.kv_blocks()
+        shapes = {(block.attn.num_heads, block.attn.head_dim) for block in kv_blocks}
+        if len(shapes) > 1:
+            raise ValueError(f"KV layers disagree on their head shape: {sorted(shapes)}")
+        num_heads, head_dim = shapes.pop() if shapes else (0, 0)
         return TrunkGeometry(
             hidden_size=self.hidden_size,
             vocab_size=self.vocab_size,
-            num_layers=len(blocks),
-            num_key_value_heads=int(getattr(attention, "num_heads", 0) or 0),
-            head_dim=int(getattr(attention, "head_dim", 0) or 0),
+            num_layers=len(self.layers()),
+            num_key_value_heads=int(num_heads),
+            head_dim=int(head_dim),
             pad_token_id=self._pad_token_id,
+            num_kv_layers=len(kv_blocks),
         )
 
     @property
     def capabilities(self) -> frozenset[Capability]:
-        if not self.geometry.num_key_value_heads:
-            # A recurrent mixer carries state instead of keys and values.
-            return frozenset()
-        return frozenset({Capability.PAGED_KV_CACHE})
+        if len(self.module.kv_blocks()) < len(self.layers()):
+            # Decode caches are heterogeneous. The KV-pair lockstep engine
+            # cannot serve them; ``LatentThoughtModel`` decodes these trunks.
+            return frozenset({Capability.TOKEN_ACTIONS, Capability.RECURRENT_DECODE_STATE})
+        return frozenset({Capability.TOKEN_ACTIONS, Capability.PAGED_KV_CACHE})
 
     def identity(self) -> dict[str, Any]:
         geometry = self.geometry
@@ -207,7 +224,7 @@ class NanoTrunk(TrunkAdapter):
 
 
 class NanoFamily(ModelFamily):
-    """Loads a pretrained nano/KDA checkpoint and its matching tokenizer.
+    """Loads a pretrained nano checkpoint and its matching tokenizer.
 
     The concrete architecture is read from the checkpoint rather than from a
     family key, which is what makes one family serve every nano variant while
@@ -215,6 +232,11 @@ class NanoFamily(ModelFamily):
     """
 
     key = "nano"
+    trunk_type: type[NanoTrunk] = NanoTrunk
+
+    @property
+    def action_contract(self) -> ActionContract:
+        return NANO_ACTIONS
 
     def build_tokenizer(
         self,
@@ -248,11 +270,14 @@ class NanoFamily(ModelFamily):
         from postraining.model_io import load_model
 
         if checkpoint is None and payload is None:
-            raise ValueError("a nano actor is loaded from a checkpoint")
+            raise ValueError(f"a {self.key} actor is loaded from a checkpoint")
         backbone = load_model(cast(Any, checkpoint), device, payload)
+        loaded_family = architecture_family(backbone.architecture).key
+        if loaded_family != self.key:
+            raise ValueError(f"the {self.key} family was given a {loaded_family} checkpoint")
         for parameter in backbone.parameters():
             parameter.requires_grad_(True)
-        return NanoTrunk(backbone, pad_token_id=pad_token_id)
+        return self.trunk_type(backbone, pad_token_id=pad_token_id)
 
     def build_critic_trunk(
         self,
@@ -270,17 +295,18 @@ class NanoFamily(ModelFamily):
         """
         from postraining.model_io import fresh_trunk
 
-        if not isinstance(actor, NanoTrunk):
-            raise TypeError("a nano critic is built from a nano actor")
+        if type(actor) is not self.trunk_type:
+            raise TypeError(f"a {self.key} critic is built from a {self.key} actor")
         backbone = fresh_trunk(
             actor.module,
             device,
             model_config_overrides=model_config_overrides,
             architecture_suffix="_critic",
         )
-        return NanoTrunk(backbone, pad_token_id=actor.geometry.pad_token_id)
+        return self.trunk_type(backbone, pad_token_id=actor.geometry.pad_token_id)
 
     def build_rollout_engine(self, **options: Any) -> Any:
+        self.require_token_actions()
         from postraining.vapo.rollout.nano_engine import NanoRolloutEngine
 
         return NanoRolloutEngine(**options)
@@ -289,4 +315,4 @@ class NanoFamily(ModelFamily):
 register_family(NanoFamily.key, NanoFamily)
 
 
-__all__ = ["NanoFamily", "NanoTrunk"]
+__all__ = ["NANO_ACTIONS", "NanoFamily", "NanoTrunk"]

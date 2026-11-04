@@ -154,7 +154,7 @@ def _batch(records: list[dict], device: torch.device):
 def _optimizers(critic: FrozenStudyCritic, config: FitConfig):
     # Reuse the established pretraining partition, including KDA exclusions.
     from postraining.train_latent_vapo import muon_matrix_parameters
-    matrices = muon_matrix_parameters(critic.trunk.blocks, set())
+    matrices = muon_matrix_parameters(critic.trunk, set())
     matrix_ids = {id(p) for p in matrices}
     head_ids = {id(p) for p in critic.q_head.parameters()}
     # The critic's unused LM renderer receives no gradients and no updates.

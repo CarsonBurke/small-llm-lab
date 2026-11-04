@@ -617,7 +617,7 @@ def critic_optimizers(trainer, critic, arm: CriticArm, fused: bool) -> dict:
     """
     import torch
 
-    muon = trainer.muon_matrix_parameters(critic.trunk.blocks, set())
+    muon = trainer.muon_matrix_parameters(critic.trunk, set())
     heads = [
         parameter
         for head in (critic.action_head, critic.q_head, critic.q_twin, critic.post_action_q_head)

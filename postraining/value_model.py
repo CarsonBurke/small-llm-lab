@@ -555,11 +555,11 @@ class SeparateCritic(nn.Module):
         actor should trust least; in a toy at the trainer's rates training
         it changed nothing the critic learned (NOTES 2026-10-20).
         """
-        readout = getattr(self.trunk, "proj", None)
-        if not isinstance(readout, nn.Linear):
+        readout = getattr(self.trunk, "readout_matrix", None)
+        if readout is None:
             raise ValueError("the token Q action table is the critic trunk's untied linear readout")
-        with torch.no_grad(), torch.autocast(device_type=readout.weight.device.type, enabled=False):
-            table = readout.weight.float()
+        with torch.no_grad(), torch.autocast(device_type=readout.device.type, enabled=False):
+            table = readout.float()
             # rms_norm's epsilon: a zero table reads as zero, not NaN. The
             # SFT readout's mean square is about 0.02, so it moves the scale
             # by about 3e-6.
@@ -569,7 +569,7 @@ class SeparateCritic(nn.Module):
     def action_latents(self) -> Tensor:
         """(vocab, dim) fp32 x(a) of every token (``action_rows``), the
         action table of the token Q readout."""
-        weight = self.trunk.proj.weight
+        weight = self.trunk.readout_matrix
         return self.action_rows(torch.arange(weight.size(0), device=weight.device))
 
 

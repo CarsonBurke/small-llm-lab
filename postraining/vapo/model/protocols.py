@@ -23,6 +23,9 @@ Everything the algorithm actually needs from a model is declared here:
 ``ModelFamily``
     The registry entry that builds a tokenizer, an actor trunk, a critic
     trunk, and a rollout engine, and that binds checkpoint lineage.
+``ActionContract``
+    What one policy action is, which symbols steer an episode, and which
+    budgets are counted in those actions.
 
 Capabilities are declared per family rather than inferred from class names,
 so an optimization that only exists for one runtime (fused projections, FA4
@@ -39,6 +42,8 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from torch import Tensor, nn
+
+from families import UnsupportedStage
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from postraining.vapo.rollout.results import ContinuousTrainingGeneration
@@ -63,6 +68,55 @@ class Capability(StrEnum):
     SPLIT_KV_DECODE = "split_kv_decode"
     W8A16_HEAD = "w8a16_head"
     CHAT_TEMPLATE = "chat_template"
+    #: One action is one vocabulary token. Everything downstream of a rollout
+    #: (replay, the readouts, the trace fences) is written against this.
+    TOKEN_ACTIONS = "token_actions"
+    #: Some layers decode from a fixed-size recurrent state rather than from
+    #: length-addressed keys and values.
+    RECURRENT_DECODE_STATE = "recurrent_decode_state"
+
+
+class ActionUnit(StrEnum):
+    """What the policy emits at one decision."""
+
+    TOKEN = "token"
+    BYTE = "byte"
+
+
+class ActionBudget(StrEnum):
+    """Limits an episode is held to, each counted in action units."""
+
+    PROMPT = "prompt"
+    RESPONSE = "response"
+    CONTEXT = "context"
+
+
+@dataclass(frozen=True)
+class ActionContract:
+    """A family's declared action space.
+
+    ``control_symbols`` are the symbols that steer an episode rather than
+    carry its text: its stop symbol, and the fences reward parses structurally.
+    ``budgets`` names the limits that are meaningful for this family.
+    """
+
+    unit: ActionUnit
+    control_symbols: tuple[str, ...]
+    budgets: frozenset[ActionBudget] = frozenset(ActionBudget)
+
+    def require_token_actions(self, family: str) -> None:
+        """Fail closed where post-training would need a token action space."""
+        if self.unit is not ActionUnit.TOKEN:
+            raise UnsupportedStage(
+                f"family {family!r} acts in {self.unit.value}s, and post-training needs a token "
+                "action space: its rollout engines, replay, readouts and trace fences all count "
+                "and score vocabulary tokens, and no byte rollout engine exists"
+            )
+
+
+#: The contract of every byte family. Declared here so the gate has one source;
+#: such a family's fences would be byte sequences, which nothing defines yet.
+BYTE_ACTIONS = ActionContract(ActionUnit.BYTE, ())
 
 
 @dataclass(frozen=True)
@@ -71,7 +125,9 @@ class TrunkGeometry:
 
     ``num_key_value_heads`` and ``head_dim`` describe the decode cache, not
     the replay path; a family without attention KV state reports zero for both
-    and must not claim :data:`Capability.STATIC_KV_CACHE`.
+    and must not claim :data:`Capability.STATIC_KV_CACHE`. ``num_kv_layers`` is
+    how many layers hold that state: all of them unless a family mixes in
+    recurrent layers, whose fixed-size state is not part of it.
     """
 
     hidden_size: int
@@ -80,8 +136,16 @@ class TrunkGeometry:
     num_key_value_heads: int
     head_dim: int
     pad_token_id: int
+    num_kv_layers: int | None = None
 
     def __post_init__(self) -> None:
+        if self.num_kv_layers is None:
+            kv_layers = self.num_layers if self.num_key_value_heads else 0
+            object.__setattr__(self, "num_kv_layers", kv_layers)
+        if not 0 <= int(self.num_kv_layers) <= int(self.num_layers):
+            raise ValueError("KV layers must lie within the trunk")
+        if bool(self.num_kv_layers) != bool(self.num_key_value_heads):
+            raise ValueError("KV layers and KV heads travel together")
         for name in ("hidden_size", "vocab_size", "num_layers"):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f"{name} must be positive")
@@ -103,7 +167,7 @@ class TrunkGeometry:
         return (
             batch_size
             * cache_length
-            * self.num_layers
+            * self.num_kv_layers
             * 2
             * self.num_key_value_heads
             * self.head_dim
@@ -344,6 +408,14 @@ class ModelFamily(ABC):
     #: Unique registry key, also written into checkpoints.
     key: str
 
+    @property
+    @abstractmethod
+    def action_contract(self) -> ActionContract:
+        """What one action is for this family. Declared, never defaulted."""
+
+    def require_token_actions(self) -> None:
+        self.action_contract.require_token_actions(self.key)
+
     @abstractmethod
     def build_tokenizer(self, **options: Any) -> Any: ...
 
@@ -362,10 +434,16 @@ class ModelFamily(ABC):
         """
 
     @abstractmethod
-    def build_rollout_engine(self, **options: Any) -> RolloutEngine: ...
+    def build_rollout_engine(self, **options: Any) -> RolloutEngine:
+        """Every engine samples token actions, so call
+        :meth:`require_token_actions` before constructing one."""
 
 
 __all__ = [
+    "ActionBudget",
+    "ActionContract",
+    "ActionUnit",
+    "BYTE_ACTIONS",
     "Capability",
     "ModelFamily",
     "Readout",

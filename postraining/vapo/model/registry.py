@@ -8,7 +8,9 @@ new key instead, the same way prompt schemas are versioned.
 from __future__ import annotations
 
 from collections.abc import Callable
+from importlib import import_module
 
+import families
 from postraining.vapo.model.protocols import ModelFamily
 
 _FAMILIES: dict[str, Callable[[], ModelFamily]] = {}
@@ -28,11 +30,17 @@ def register_family(key: str, factory: Callable[[], ModelFamily]) -> None:
 
 
 def get_family(key: str) -> ModelFamily:
-    """Instantiate the family registered under ``key``."""
+    """Instantiate the family registered under ``key``.
+
+    A family the catalog knows but that has no post-training adapter raises
+    the catalog's own ``UnsupportedStage``, not "unknown".
+    """
     _load_builtin_families()
     try:
         factory = _FAMILIES[key]
     except KeyError:
+        if key in families.FAMILIES:
+            return families.get_family(key).posttrain()
         known = ", ".join(sorted(_FAMILIES)) or "none"
         raise KeyError(f"unknown model family {key!r}; registered: {known}") from None
     family = factory()
@@ -50,17 +58,18 @@ _LOADED = False
 
 
 def _load_builtin_families() -> None:
-    """Import the shipped family modules exactly once.
+    """Import the modules behind the catalog's post-training entries, once.
 
-    Importing on demand keeps ``transformers`` off the import path of a
-    nano-only process, and vice versa.
+    The catalog is the single list of what ships, so this registry and
+    ``families.get_family(key).posttrain()`` cannot disagree about it.
     """
     global _LOADED
     if _LOADED:
         return
     _LOADED = True
-    from postraining.vapo.model import hf as _hf  # noqa: F401
-    from postraining.vapo.model import nano as _nano  # noqa: F401
+    for family in families.FAMILIES.values():
+        if family.posttrain_entry is not None:
+            import_module(family.posttrain_entry.partition(":")[0])
 
 
 __all__ = ["get_family", "list_families", "register_family"]

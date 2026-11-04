@@ -88,6 +88,11 @@ from postraining.nano_backbone import _NanoPostrainingMixin
 class NanoKDABackbone(_NanoPostrainingMixin, kda_model.KDAGPT):
     """KDA-mixer nanogpt-mini trunk with the post-training interface."""
 
+    # KDA mixers wrap FLA's chunk kernel, which deliberately graph-breaks under
+    # torch.compile: replay can compile, but not under fullgraph=True. Decode
+    # is a pure-PyTorch recurrence, so the rollout step artifacts keep it.
+    replay_compiles_fullgraph = False
+
     def __init__(self, **model_config):
         _assert_kda_backward_is_usable()
         super().__init__(**model_config)
@@ -110,6 +115,36 @@ class NanoKDABackbone(_NanoPostrainingMixin, kda_model.KDAGPT):
                 block.mlp.router_weight.requires_grad_(False)
                 frozen += block.mlp.router_weight.numel()
         return frozen
+
+    def kv_blocks(self) -> list[torch.nn.Module]:
+        return [block for block in self.blocks if not block.use_kda]
+
+    def adamw_matrix_parameters(self) -> list[torch.nn.Parameter]:
+        """The ``[D, 1, W]`` depthwise conv windows pretraining kept out of Muon:
+        orthogonalizing per-channel windows is not a Muon update."""
+        return [
+            conv.weight
+            for block in self.blocks
+            if block.use_kda
+            for conv in (block.attn.q_conv1d, block.attn.k_conv1d, block.attn.v_conv1d)
+        ]
+
+    def decay_parameters(self) -> list[torch.nn.Parameter]:
+        return [
+            parameter
+            for block in self.blocks
+            if block.use_kda
+            for parameter in (block.attn.A_log, block.attn.dt_bias)
+        ]
+
+    def dense_critic_spec(self) -> "tuple[dict, str] | None":
+        """A LatentMoE actor's critic is a dense trunk with no experts."""
+        if not self.model_config.get("moe_num_experts", 0):
+            return None
+        return (
+            {"moe_num_experts": 0, "moe_layer_indices": []},
+            self.architecture.replace("_stable_latentmoe_v1", "") + "_dense_critic",
+        )
 
     # ------------------------------------------------------------------ init
     def _apply_pretraining_init(self) -> None:

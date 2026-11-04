@@ -24,6 +24,8 @@ from torch import Tensor, nn
 
 from postraining.hf_runtime import prepare_text_only_transformers_runtime
 from postraining.vapo.model.protocols import (
+    ActionContract,
+    ActionUnit,
     Capability,
     ModelFamily,
     Readout,
@@ -294,6 +296,7 @@ class HFCausalTrunk(TrunkAdapter):
                 Capability.FA4_DECODE,
                 Capability.SPLIT_KV_DECODE,
                 Capability.W8A16_HEAD,
+                Capability.TOKEN_ACTIONS,
             }
             | ({Capability.CHAT_TEMPLATE} if self.spec.requires_chat_template else set())
         )
@@ -440,6 +443,12 @@ class HFCausalFamily(ModelFamily):
         self.spec = spec
         self.key = spec.key
 
+    @property
+    def action_contract(self) -> ActionContract:
+        # Fences and stops come from the checkpoint's own tokenizer and chat
+        # template, so the spec names none of them.
+        return ActionContract(ActionUnit.TOKEN, ())
+
     def build_tokenizer(
         self, *, model_id: str | None = None, revision: str | None = None, **options: Any
     ) -> Any:
@@ -509,6 +518,7 @@ class HFCausalFamily(ModelFamily):
         return self.build_actor_trunk(device=device, **options)
 
     def build_rollout_engine(self, **options: Any) -> Any:
+        self.require_token_actions()
         from postraining.fast_inference import CapturedTrainingRolloutEngine
 
         return CapturedTrainingRolloutEngine(**options)
@@ -521,7 +531,15 @@ MINICPM5_SPEC = HFModelSpec(
     vocab_size=130_560,
 )
 
-register_family(MINICPM5_SPEC.key, lambda: HFCausalFamily(MINICPM5_SPEC))
+
+class MiniCPM5Family(HFCausalFamily):
+    """The pinned MiniCPM5 family, constructible with no arguments."""
+
+    def __init__(self) -> None:
+        super().__init__(MINICPM5_SPEC)
+
+
+register_family(MINICPM5_SPEC.key, MiniCPM5Family)
 
 
 __all__ = [
@@ -529,6 +547,7 @@ __all__ = [
     "HFCausalTrunk",
     "HFModelSpec",
     "MINICPM5_SPEC",
+    "MiniCPM5Family",
     "enable_packed_replay_attention",
     "enable_replay_mlp_compilation",
     "use_packed_replay_attention",

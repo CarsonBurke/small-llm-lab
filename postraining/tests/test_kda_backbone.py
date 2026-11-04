@@ -426,7 +426,7 @@ def test_muon_partition_keeps_conv_windows_and_gates_out_of_muon():
     wrapper = _wrapper()
     backbone = wrapper.backbone
     matrices = muon_matrix_parameters(
-        backbone.blocks, non_trunk_parameter_ids(backbone)
+        backbone, non_trunk_parameter_ids(backbone)
     )
     assert matrices, "the KDA trunk must still hand its 2-D matrices to Muon"
     assert all(parameter.ndim == 2 for parameter in matrices)

@@ -928,6 +928,22 @@ class ToastTSTPosttrainingTokenizer:
         return self._tokenizer.decode([token_id])
 
 
+def checkpoint_tokenizer_kind(
+    architecture: str, tokenizer_provenance: dict | None = None
+) -> str:
+    """``toast_tst``, ``gpt2`` or ``sentencepiece``.
+
+    A bound vocabulary says so in its provenance. Older checkpoints carry none,
+    and their architecture string is the only record of what they pretrained on.
+    """
+    kind = tokenizer_provenance.get("kind") if tokenizer_provenance is not None else None
+    if kind == "toast_tst":
+        return kind
+    if kind not in {None, "gpt2"}:
+        raise ValueError(f"unsupported checkpoint tokenizer kind {kind!r}")
+    return "gpt2" if "gpt2vocab" in architecture else "sentencepiece"
+
+
 def load_posttraining_tokenizer(
     architecture: str,
     sp_model_path: str,
@@ -936,20 +952,14 @@ def load_posttraining_tokenizer(
     tokenizer_provenance: dict | None = None,
 ):
     """The tokenizer family the checkpoint's pretraining data was built with."""
-    tokenizer_kind = (
-        tokenizer_provenance.get("kind")
-        if tokenizer_provenance is not None
-        else None
-    )
+    tokenizer_kind = checkpoint_tokenizer_kind(architecture, tokenizer_provenance)
     if tokenizer_kind == "toast_tst":
         return ToastTSTPosttrainingTokenizer(
             tokenizer_provenance,
             think_tokens=think_tokens,
             answer_tokens=answer_tokens,
         )
-    if tokenizer_kind not in {None, "gpt2"}:
-        raise ValueError(f"unsupported checkpoint tokenizer kind {tokenizer_kind!r}")
-    if "gpt2vocab" in architecture:
+    if tokenizer_kind == "gpt2":
         return GPT2BPETokenizer(
             think_tokens=think_tokens, answer_tokens=answer_tokens
         )
