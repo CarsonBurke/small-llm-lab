@@ -78,6 +78,9 @@ VARIANTS: dict[str, HNetConfig] = {
     "v2_unary_eq11": replace(V2_UNARY, lr_mode="eq11"),  # L0
     "v2_unary_2stage": replace(V2_UNARY, stages=TWO_STAGE_V2),
     "v2_self_2stage": replace(V2_SELF, stages=TWO_STAGE_V2),
+    # Neither source's: the byte stage takes two thirds of a step here, so this
+    # tests whether half its depth, with more steps on the same clock, wins.
+    "v2_unary_k2": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="k2", decoder="k2"),)),
     "v2_unary_local": _local(V2_UNARY),
     "v2_self_local": _local(V2_SELF),
     "v2_unary_2stage_local": _local(replace(V2_UNARY, stages=TWO_STAGE_V2)),

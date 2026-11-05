@@ -56,6 +56,12 @@ source, so read them as this repository's model rather than as H-Net.
   step that compiled costs the mean timed step, so dynamic shapes buy no free
   training. Exceeding dynamo's recompile limit is an error, not an eager fallback.
   `scripts/profile_hnet.py` and `--time-components` report per-part cost.
+- **Numerics.** Compiled equals eager, and padding capacity changes no score, to
+  about 1e-6 nats on an f32 model. In bf16 the same changes move a score by about
+  0.02 nats and a router's `p` by about 5e-4, which flips boundaries at the
+  threshold (3 of 367 in one test). KDA's future influence is about 1e-3 nats in
+  f32 and 0.03 in bf16, within the kernel's chunks. `model.float()` gives the f32
+  model.
 - **Post-training.** None. `families.get_family("hnet").posttrain()` raises
   `UnsupportedStage`, see `docs/families.md`.
 
@@ -81,6 +87,25 @@ validation also records:
   rather than a matched ablation.
 - Byte-class and context-length breakdowns, sampled boundaries, and the extra
   domain panels.
+
+## Where a step's time goes
+
+`scripts/profile_hnet.py` on 8192 bytes, 216 rows and microbatch 12, after 60
+warmup steps (job 17786, one run, before `v2_unary_k2` existed):
+
+| | `v1` | `v2_unary` |
+| --- | --- | --- |
+| Gradients, per step | 2078 ms | 2103 ms |
+| Optimizer | 40 ms | 49 ms |
+| Data | 0.2 ms | 0.2 ms |
+| Encoder / main / decoder, per microbatch | 32 / 32 / 32 ms | 34 / 35 / 32 ms |
+| Embed + router + merge + readout, per microbatch | 4.5 ms | 4.5 ms |
+| Peak memory | 17.0 GiB | 16.9 GiB |
+
+So a 600 s run gets about 280 steps against the token control's 523. Microbatch
+24 runs out of memory. Collecting stats cost 50 ms on `v1`, but on `v2_unary` the
+10-step medians differ by more than that in the wrong direction (2428 against 2273
+ms), so that comparison shows only how noisy they are.
 
 ## Not implemented
 

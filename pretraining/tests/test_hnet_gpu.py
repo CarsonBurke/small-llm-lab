@@ -3,7 +3,10 @@ telemetry, the padding and capacity invariants, and the full engine path.
 
 The chunked KDA kernel is causal only up to rounding (test_hbyte_gpu.py), so
 exact causality is checked with attention-only stacks and KDA against a noise
-bound.
+bound. Invariants that hold only up to rounding run on an f32 model, where their
+bounds can be tight: in bf16, a shape or compile change alone moves a score by
+about 0.02 nats and a router's p by about 5e-4, which flips boundaries at the
+threshold.
 """
 
 from __future__ import annotations
@@ -66,6 +69,10 @@ def nll(model, x, y):
         return model(x, y)[0]
 
 
+def ends(model) -> list[torch.Tensor]:
+    return [trace.ends.clone() for trace in model.last_trace]
+
+
 @pytest.mark.parametrize("reading", READINGS, ids=lambda r: "-".join(str(v) for v in r.values()))
 @pytest.mark.parametrize("stages", [ONE, TWO], ids=["1stage", "2stage"])
 def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
@@ -94,28 +101,36 @@ def test_kda_stacks_are_causal_to_rounding(variant):
     torch.manual_seed(1)
     x = torch.randint(0, 256, (2, 1024), device="cuda")
     y = torch.randint(0, 256, (2, 1024), device="cuda")
-    base = nll(model, x, y)
     changed = x.clone()
     changed[:, 700:] = torch.randint(0, 256, changed[:, 700:].shape, device="cuda")
-    other = nll(model, changed, y)
-    assert (other[:, :700] - base[:, :700]).abs().max() < 2e-2
+
+    def moved(score) -> torch.Tensor:
+        base, base_ends = score(x), ends(model)
+        other, other_ends = score(changed), ends(model)
+        assert torch.equal(base_ends[0][:, :700], other_ends[0][:, :700])
+        return (other[:, :700] - base[:, :700]).abs()
+
+    served = moved(lambda inputs: nll(model, inputs, y))
+    assert served.max() < 0.05 and served.mean() < 2e-3
+    model.float()
+    assert moved(lambda inputs: model(inputs, y)[0]).max() < 2e-3
 
 
 def test_padding_capacity_does_not_change_any_score():
     """A row's chunks must not depend on the rows it is batched with, whose
     chunk counts set the capacity."""
     config = HNetConfig(stages=ONE, main=ATTENTION_MAIN, seq_len=512, router="pair")
-    model = model_for(config)
+    model = model_for(config).float()
     torch.manual_seed(2)
     # All-equal bytes: pair cosines near 1, few chunks. Random bytes: many.
     quiet = torch.full((1, 512), 97, device="cuda")
     noisy = torch.randint(0, 256, (1, 512), device="cuda")
     y = torch.randint(0, 256, (1, 512), device="cuda")
-    alone = nll(model, quiet, y)
+    alone = model(quiet, y)[0]
     capacity_alone = model.last_trace[0].capacity
-    together = nll(model, torch.cat([quiet, noisy]), torch.cat([y, y]))
+    together = model(torch.cat([quiet, noisy]), torch.cat([y, y]))[0]
     assert model.last_trace[0].capacity > capacity_alone
-    assert (together[0] - alone[0]).abs().max() < 1e-3
+    assert (together[0] - alone[0]).abs().max() < 1e-4
 
 
 def test_unscored_context_bytes_still_chunk():
@@ -203,13 +218,15 @@ def test_walking_the_capacity_grid_stays_compiled():
 
 def test_compiled_equals_eager():
     config = HNetConfig(stages=TWO, main=ATTENTION_MAIN, seq_len=512, router="self")
-    model = model_for(config)
+    model = model_for(config).float()
     x = torch.randint(0, 256, (2, 512), device="cuda")
-    eager = nll(model, x, x)
+    eager = model(x, x)[0]
+    eager_ends = ends(model)
     require_chunking(model)
     model.compile_parts()
-    compiled = nll(model, x, x)
-    assert (compiled - eager).abs().max() < 1e-2
+    compiled = model(x, x)[0]
+    assert all(map(torch.equal, eager_ends, ends(model)))
+    assert (compiled - eager).abs().max() < 1e-4
 
 
 def test_engine_runs_a_family_end_to_end(tmp_path: Path, monkeypatch):

@@ -603,7 +603,7 @@ class HNet(nn.Module):
             # A running sum lets Inductor fuse the gathers.
             for order_ids in ids.unbind(0):
                 h = h + self.ngram_embed(order_ids).float()
-        return self.in_norm(h).bfloat16()
+        return self.in_norm(h).type_as(self.byte_embed.weight)
 
     def readout(self, x: Tensor, targets: Tensor) -> Tensor:
         logits = softcap(self.head(x).float())
