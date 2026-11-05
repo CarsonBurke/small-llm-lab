@@ -262,6 +262,64 @@ def hashed_ngram_ids(x: Tensor, orders: tuple[int, ...], buckets: int) -> Tensor
 # --------------------------------------------------------------------------
 
 
+# Hashes of the bytes since a chunk ended, for hashed string memories.
+PREFIX_BASE = 0x100000001B3  # odd, so invertible mod 2**64
+
+
+def signed64(v: int) -> int:
+    v %= 1 << 64
+    return v - (1 << 64) if v >= 1 << 63 else v
+
+
+def prefix_powers(length: int, device) -> Tensor:
+    """``(2, length)`` int64: ``PREFIX_BASE ** t`` and its inverse mod 2**64."""
+    inverse = pow(PREFIX_BASE, -1, 1 << 64)
+    pw, ipw, a, b = [], [], 1, 1
+    for _ in range(length):
+        pw.append(signed64(a))
+        ipw.append(signed64(b))
+        a, b = a * PREFIX_BASE % (1 << 64), b * inverse % (1 << 64)
+    return torch.tensor([pw, ipw], dtype=torch.long, device=device)
+
+
+def mix64(h: Tensor) -> Tensor:
+    """Finalizer of the int64 block hashes (wraparound intended)."""
+    h = h ^ (h >> 29)
+    h = h * 0x5BD1E995
+    return h ^ (h >> 32)
+
+
+def hash_bucket(h: Tensor, bits: int) -> Tensor:
+    """Table row in ``[1, 2**bits]`` of a 64-bit hash (row 0 is the empty string)."""
+    return torch.remainder(h, 1 << bits) + 1
+
+
+def last_end_index(ends: Tensor) -> Tensor:
+    """Position of the newest end at or before each byte, -1 before the first."""
+    t = torch.arange(ends.size(1), device=ends.device)
+    return torch.where(ends, t, -1).cummax(1).values
+
+
+def block_prefix_hash(x: Tensor, ends: Tensor, powers: Tensor) -> Tensor:
+    """64-bit hash of the block string so far at each byte.
+
+    At byte ``t`` the string is ``x[s .. t]``, where ``s`` follows the last
+    patch end strictly before ``t``: the completed block's string at an end,
+    otherwise the current block's prefix. The polynomial hash
+    ``sum_i (x_i + 1) P**(t - i)`` mod 2**64 is a difference of prefix sums
+    of ``(x_i + 1) P**-i``, so any block length costs O(1) passes, and equal
+    strings get equal hashes wherever they sit (int64 wraparound is
+    intended). Causal: it reads bytes and ends ``<= t``.
+    """
+    T = x.size(1)
+    pw, ipw = powers[0, :T], powers[1, :T]
+    prefix = torch.cumsum((x.long() + 1) * ipw, dim=1)
+    last_end = last_end_index(ends)
+    before = torch.cat([torch.full_like(last_end[:, :1], -1), last_end[:, :-1]], dim=1)
+    base = torch.where(before >= 0, torch.gather(prefix, 1, before.clamp(min=0)), 0)
+    return mix64((prefix - base) * pw)
+
+
 def normal_init(weight: Tensor) -> None:
     weight.normal_(std=0.33**0.5 / weight.size(-1) ** 0.5)
 

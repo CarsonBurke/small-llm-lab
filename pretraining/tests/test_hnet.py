@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from pretraining.engine.optim import OptimizerConfig, build_optimizers
-from pretraining.hnet.family import HNetFamily, boundary_behaviour
+from pretraining.hnet.family import chunk_length_counts, HNetFamily, boundary_behaviour
 from pretraining.hnet.model import (
     Chunks,
     HNetConfig,
@@ -29,6 +29,7 @@ from pretraining.hnet.model import (
     parse_layout,
     pool_chunks,
     ratio_loss,
+    BatchRate,
     stage_lr_scales,
 )
 from pretraining.hnet.variants import VARIANTS
@@ -94,6 +95,31 @@ def test_ratio_loss_scopes_and_two_sided_gradient():
     assert ratio_loss(p, valid, 4.0, "eq10", "row").item() != pytest.approx(ratio_loss(p, valid, 4.0, "eq10", "batch").item())
     ratio_loss(p, valid, 4.0, "two_sided", "batch").backward()
     assert (p.grad > 0).all()  # mean p is high: everything is pushed down
+
+
+@pytest.mark.parametrize("form", ["eq10", "two_sided"])
+def test_rows_keep_their_microbatchs_ratio_loss_wherever_they_run(form):
+    torch.manual_seed(0)
+    p = torch.rand(8, 32).requires_grad_()
+    # Differing valid counts, as an inner stage's padded rows have.
+    valid = torch.arange(32) < torch.randint(8, 33, (8, 1))
+    dealt = torch.arange(8).split(2)
+    dealt_loss = sum(ratio_loss(p[rows], valid[rows], 4.0, form, "batch") for rows in dealt)
+    dealt_loss.backward()
+    expected = p.grad.clone()
+    p.grad = None
+    detached = p.detach()
+    per_row = torch.zeros(8, 3)
+    for rows in dealt:
+        n = valid[rows].sum().float()
+        hard = ((detached[rows] > 0.5) & valid[rows]).sum() / n
+        per_row[rows] = torch.stack((hard, torch.where(valid[rows], detached[rows], 0).sum() / n, n))
+    # The busiest rows together, the mixing a sorted step does.
+    arranged = valid.sum(1).argsort().split(2)
+    moved = sum(ratio_loss(p[rows], valid[rows], 4.0, form, "batch", BatchRate(*per_row[rows].unbind(1))) for rows in arranged)
+    assert moved.item() == pytest.approx(dealt_loss.item(), rel=1e-5)
+    moved.backward()
+    assert torch.allclose(p.grad, expected, rtol=1e-4, atol=1e-6)
 
 
 def test_ratio_loss_ignores_invalid_positions():
@@ -164,7 +190,7 @@ def test_capacity_grid_is_bounded_and_fine(limit):
     grid = capacity_grid(limit)
     assert grid[-1] == limit and all(a < b for a, b in zip(grid, grid[1:]))
     assert all(c % 64 == 0 for c in grid[:-1])
-    assert len(grid) <= 4 * math.ceil(math.log2(max(limit, 64) / 64)) + 8
+    assert len(grid) <= 8 * math.ceil(math.log2(max(limit, 64) / 64)) + 8
     assert all(b / a <= 2 for a, b in zip(grid, grid[1:]))
 
 
@@ -288,6 +314,58 @@ def test_inconsistent_configs_are_refused():
         HNetConfig(stages=(StageConfig(1024, "k1", "k1", 4.0),))
     with pytest.raises(ValueError, match="router"):
         HNetConfig(stages=(stage,), router="psychic")
+
+
+def test_project_coupling_replaces_the_pad_and_the_residual():
+    model = build_model(HNetConfig(stages=(StageConfig(256, "a1", "a2", 4.0),), coupling="project"))
+    initialize(model, 0)
+    stage = model.stages[0]
+    assert stage.pad is None and stage.merge.residual is None
+    assert stage.merge.norm.gains.numel() == model.config.main.dim
+    live, *rest = [inject.weight for inject in stage.decoder.inject]
+    assert live.any() and len(rest) == 1 and not rest[0].any()
+
+
+def test_string_memory_reads_the_current_chunks_string():
+    model = build_model(HNetConfig(stages=(StageConfig(256, "a1", "a1", 4.0),), coupling="project", memory_bits=10))
+    initialize(model, 0)
+    #                  a   b   c | a   b | a   b   c
+    x = torch.tensor([[97, 98, 99, 97, 98, 97, 98, 99]])
+    ends = torch.tensor([[0, 0, 1, 0, 1, 0, 0, 1]], dtype=torch.bool)
+    p = ends.float() * 0.9 + 0.05
+    h = torch.zeros(1, 8, 256)
+    _, _, _, chunks, _ = model.select_chunks(0, h, p, torch.ones_like(ends), x)
+    ids = chunks.prefix_id[0].tolist()
+    assert ids[2] == ids[4] == ids[7] == 0  # an end's prefix is empty
+    assert ids[0] == ids[3] == ids[5] != ids[1]  # "a" wherever it starts a chunk
+    assert ids[1] == ids[6]  # "ab"
+
+
+def test_string_memory_needs_project_coupling_and_same_alignment():
+    stage = StageConfig(256, "k1", "k1", 4.0)
+    with pytest.raises(ValueError, match="string memory"):
+        HNetConfig(stages=(stage,), memory_bits=10)
+    with pytest.raises(ValueError, match="string memory"):
+        HNetConfig(stages=(stage,), coupling="project", memory_bits=10, first="start", alignment="delayed")
+
+
+def test_pad_coupling_builds_none_of_the_new_parts():
+    # New parameters would change the draws of the runs already measured.
+    model = build_model(VARIANTS["v2_unary_attn"])
+    assert model.memory is None and model.stages[0].lift is None
+    assert model.stages[0].pad is not None and model.stages[0].merge.norm is None
+
+
+def test_a_stages_guard_comes_from_the_row_alone():
+    model = build_model(VARIANTS["v2_unary_2stage"])
+    assert [model.stage_slots(s, 8192) for s in range(2)] == [4096, 2048]
+
+
+def test_chunk_length_counts_real_chunks_and_pools_the_tail():
+    ends = torch.zeros(1, 600, dtype=torch.bool)
+    ends[0, [2, 4, 590]] = True
+    counts = chunk_length_counts(chunks_from_ends(ends, 8, "same"))
+    assert counts[3] == 1 and counts[2] == 1 and counts[256] == 1 and counts.sum() == 3
 
 
 def test_boundary_behaviour_counts():

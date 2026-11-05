@@ -40,7 +40,14 @@ READINGS = [
     dict(router="unary", dechunk="repeat"),
     dict(router="self", confidence="direct"),
     dict(router="unary", ngram_orders=(3, 5), ngram_buckets=512),
+    dict(router="unary", coupling="project"),
+    dict(router="pair", coupling="project", first="start"),
+    dict(router="unary", coupling="project", memory_bits=10),
 ]
+
+
+COUPLINGS = [dict(), dict(coupling="project"), dict(coupling="project", memory_bits=10)]
+COUPLING_IDS = ["pad", "project", "memory"]
 
 
 def model_for(config: HNetConfig, trained: bool = True):
@@ -54,6 +61,9 @@ def model_for(config: HNetConfig, trained: bool = True):
             for p in model.parameters():
                 if p.ndim == 2 and not p.any():
                     p.normal_(std=0.05, generator=generator)
+            if model.memory is not None:
+                model.memory.chunk_gain.fill_(0.5)
+                model.memory.prefix_gain.fill_(0.5)
     model.prepare("cuda", lengths=(config.seq_len,))
     return model
 
@@ -157,8 +167,9 @@ def test_guard_is_causal_and_reported():
     assert model.last_stats["s0_dropped_end_fraction"] > 0.8
 
 
-def test_every_part_compiles_and_gradients_reach_the_routers():
-    config = HNetConfig(stages=TWO, main=MainConfig(), seq_len=1024, router="unary")
+@pytest.mark.parametrize("coupling", COUPLINGS, ids=COUPLING_IDS)
+def test_every_part_compiles_and_gradients_reach_the_routers(coupling):
+    config = HNetConfig(stages=TWO, main=MainConfig(), seq_len=1024, router="unary", **coupling)
     model = model_for(config)
     model.compile_parts()
     x = torch.randint(0, 256, (2, 1024), device="cuda")
@@ -173,8 +184,9 @@ def test_every_part_compiles_and_gradients_reach_the_routers():
     assert sum(g is None for g in grads) == 0
 
 
-def test_component_timing_covers_every_part_without_leaving_a_trace():
-    model = model_for(dataclasses.replace(VARIANTS["v2_unary"], seq_len=1024))
+@pytest.mark.parametrize("variant", ["v2_unary", "v2_unary_attn_memory"])
+def test_component_timing_covers_every_part_without_leaving_a_trace(variant):
+    model = model_for(dataclasses.replace(VARIANTS[variant], seq_len=1024, ngram_buckets=512, memory_bits=VARIANTS[variant].memory_bits and 10))
     model.compile_parts()
     x = y = torch.randint(0, 256, (2, 1024), device="cuda")
     timing = HNetFamily().component_timing(model, x, y)
@@ -197,6 +209,64 @@ def test_stats_are_only_collected_when_asked():
     assert model.last_stats
 
 
+@pytest.mark.parametrize("coupling", COUPLINGS, ids=COUPLING_IDS)
+@pytest.mark.parametrize("stages", [ONE, TWO], ids=["one_stage", "two_stage"])
+def test_arranging_a_step_only_saves_padding(stages, coupling):
+    """Rows sorted by `plan_step`: the gradient of the microbatches they were dealt
+    to, in f32 because bf16's rounding depends on the batch shape, and fewer slots."""
+    model = model_for(HNetConfig(stages=stages, main=ATTENTION_MAIN, seq_len=512, router="unary", **coupling)).float()
+    x = torch.randint(0, 256, (8, 512), device="cuda")
+    y = torch.roll(x, -1, 1)
+
+    def backward(inputs, targets, **kwargs) -> int:
+        nll, aux = model(inputs, targets, **kwargs)
+        (nll.sum() + model.aux_scale * aux.sum()).backward()
+        return model.last_trace[-1].capacity
+
+    dealt = [backward(x[i : i + 2], y[i : i + 2]) for i in range(0, 8, 2)]
+    require_chunking(model)
+    expected = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    order, step_rates = model.plan_step(x, y, 2)
+    assert sorted(order.tolist()) == list(range(8))
+    groups = order.split(2)
+    arranged = [backward(x[rows], y[rows], step_rates=rates) for rows, rates in zip(groups, step_rates)]
+    assert max(arranged) == max(dealt) and sum(arranged) <= sum(dealt)
+    if len(stages) == 1:  # the order is of the innermost stage's chunks
+        assert arranged == sorted(arranged)
+    parameters = dict(model.named_parameters())
+    assert expected.keys() == {name for name, p in parameters.items() if p.grad is not None}
+    for name, grad in expected.items():
+        assert (parameters[name].grad - grad).norm() <= 1e-4 * grad.norm(), name
+
+
+def test_arranging_a_step_keeps_the_inner_guards_decisions():
+    """An inner stage firing everywhere, so its guard binds and decides which ends
+    survive. Those decisions must not depend on who shares the microbatch."""
+    config = HNetConfig(stages=TWO, main=ATTENTION_MAIN, seq_len=1024, router="unary")
+    model = model_for(config).float()
+    with torch.no_grad():
+        model.stages[1].router.out.bias.fill_(8.0)
+    x = torch.randint(0, 256, (8, 1024), device="cuda")
+    y = torch.roll(x, -1, 1)
+
+    def backward(inputs, targets, **kwargs) -> None:
+        nll, aux = model(inputs, targets, **kwargs)
+        (nll.sum() + model.aux_scale * aux.sum()).backward()
+
+    for i in range(0, 8, 2):
+        backward(x[i : i + 2], y[i : i + 2])
+    assert model.last_stats["s1_dropped_end_fraction"] > 0
+    expected = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    order, step_rates = model.plan_step(x, y, 2)
+    for rows, rates in zip(order.split(2), step_rates):
+        backward(x[rows], y[rows], step_rates=rates)
+    parameters = dict(model.named_parameters())
+    for name, grad in expected.items():
+        assert (parameters[name].grad - grad).norm() <= 1e-4 * grad.norm(), name
+
+
 def test_walking_the_capacity_grid_stays_compiled():
     """Blocks share a code object, so lengths and grad modes share dynamo's
     recompile budget. Running out must raise, and a real walk must not run out."""
@@ -216,8 +286,9 @@ def test_walking_the_capacity_grid_stays_compiled():
                 main(x, mask)
 
 
-def test_compiled_equals_eager():
-    config = HNetConfig(stages=TWO, main=ATTENTION_MAIN, seq_len=512, router="self")
+@pytest.mark.parametrize("coupling", COUPLINGS, ids=COUPLING_IDS)
+def test_compiled_equals_eager(coupling):
+    config = HNetConfig(stages=TWO, main=ATTENTION_MAIN, seq_len=512, router="self", **coupling)
     model = model_for(config).float()
     x = torch.randint(0, 256, (2, 512), device="cuda")
     eager = model(x, x)[0]
@@ -248,7 +319,7 @@ def test_engine_runs_a_family_end_to_end(tmp_path: Path, monkeypatch):
     run_dir = tmp_path / "ablation_results" / "contract"
     records = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
     train = [r for r in records if r["type"] == "train"]
-    assert train and "s0_bytes_per_chunk" in train[-1] and train[-1]["flops_per_byte"] > 0
+    assert train and "s0_chunks_per_byte" in train[-1] and train[-1]["flops_per_byte"] > 0
     assert (run_dir / "source" / "hnet" / "model.py").exists()
     payload = torch.load(run_dir / "final_model.pt", weights_only=False)
     identity = resolve_checkpoint(payload)

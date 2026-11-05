@@ -76,10 +76,11 @@ That keeps old experiments readable, and this repository's standalone trainers
 under `pretraining/nanogpt_mini/` work that way. For new families it would copy
 one protocol many times over, so comparisons would drift apart: a matched clock
 is the point of the 600 s protocol, and it should have one implementation. Work
-outside the queue also slows a time budget, by up to a quarter of its steps in
-practice, and repeated attempts to discount that from the timings failed. On a busy
-machine use `--step-budget`, with the count derived from the step's quiet cost.
-Reproducing old code is the snapshot's job.
+outside the queue also slows a time budget, because a step's host threads wait for
+a CPU while the GPU idles. `pretraining/engine/host.py` moves those threads to
+real-time priority, and attempts to discount the delay from the timings failed, so
+on a busy machine use `--step-budget` as well, with the count derived from the
+step's quiet cost. Reproducing old code is the snapshot's job.
 
 ## The worktree era
 

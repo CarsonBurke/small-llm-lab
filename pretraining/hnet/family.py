@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from pretraining.engine.bytes import BYTE_CLASSES, CONTEXT_BINS, byte_classes, render_patches
@@ -15,6 +16,7 @@ from pretraining.engine.family import DataPlan, Partition
 from pretraining.engine import data as hdata
 from pretraining.engine.layers import BYTE_EOT
 from pretraining.hnet.model import (
+    Chunks,
     HNet,
     HNetConfig,
     build_model,
@@ -29,6 +31,7 @@ from pretraining.hnet.variants import VARIANTS
 
 LN2 = math.log(2)
 SAMPLE_BYTES = 600
+CHUNK_LENGTH_BINS = 257
 
 
 @cache
@@ -68,6 +71,14 @@ def boundary_behaviour(inputs: Tensor, ends: Tensor, valid: Tensor) -> dict[str,
     }
 
 
+def chunk_length_counts(chunks: Chunks) -> Tensor:
+    """Real chunks by length in bytes, the last bin holding every longer one. A
+    string memory's rows only repeat for short strings, so its tail matters."""
+    before = F.pad(chunks.end_index, (1, 0), value=-1)[:, :-1]
+    lengths = (chunks.end_index - before)[chunks.valid]
+    return torch.bincount(lengths.clamp(max=CHUNK_LENGTH_BINS - 1), minlength=CHUNK_LENGTH_BINS)
+
+
 @dataclass
 class Panels:
     val: hdata.EvalSet
@@ -93,6 +104,7 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
     ctx_edges = torch.tensor(CONTEXT_BINS, device=device)
     sample_rows = {0, panel.rows // 3, 2 * panel.rows // 3}
     samples = []
+    chunk_lengths = torch.zeros(CHUNK_LENGTH_BINS, device=device, dtype=torch.float64)
     for start in range(0, panel.rows, microbatch):
         inputs = panel.inputs[start : start + microbatch].cuda(non_blocking=True)
         targets = panel.targets[start : start + microbatch].cuda(non_blocking=True)
@@ -120,6 +132,7 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
         ctx_nll += torch.bincount(ctx, weights=v, minlength=len(CONTEXT_BINS))
         ctx_n += torch.bincount(ctx, minlength=len(CONTEXT_BINS)).double()
         trace = model.last_trace[0]
+        chunk_lengths += chunk_length_counts(trace.chunks).double()
         for key, value in boundary_behaviour(inputs, trace.ends, valid).items():
             behaviour[key] = behaviour.get(key, 0) + value
         p = trace.p[valid]
@@ -158,6 +171,9 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
     out["p_given_end"] = behaviour["p_end_sum"].item() / max(behaviour["fired"].item(), 1)
     out["p_given_rest"] = behaviour["p_rest_sum"].item() / max(behaviour["rest"].item(), 1)
     out["dropped_end_fraction"] = behaviour["dropped"].item() / max(behaviour["fired"].item(), 1)
+    share = chunk_lengths.cumsum(0) / chunk_lengths.sum().clamp(min=1)
+    for q in (0.5, 0.9, 0.99):
+        out[f"chunk_length_p{round(q * 100)}"] = torch.searchsorted(share, q).item()
     out["samples"] = "\n\n".join(samples)
     return out
 
@@ -216,6 +232,12 @@ class HNetFamily:
         model.compile_parts()
         return model
 
+    def arrange_step(self, model: HNet, inputs: Tensor, targets: Tensor, microbatch: int) -> tuple[Tensor, Tensor, list[dict]]:
+        # The same precision as the forward, whose decisions it predicts.
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            order, step_rates = model.plan_step(inputs, targets, microbatch)
+        return inputs[order], targets[order], [{"step_rates": rates} for rates in step_rates]
+
     def data(self, args: argparse.Namespace) -> DataPlan:
         _, info = _reference_validation(args.seq_len)
         return DataPlan(
@@ -246,6 +268,9 @@ class HNetFamily:
         confidence = max(result["p_given_end"], 0.5 + 1e-3)
         random = evaluate_panel(compiled, panels.val, micro, boundaries=random_ends_at(rate, confidence, generator))
         result["random_ends_bpb"] = random["bpb"]
+        # With string memory, random ends also spell strings its tables never saw,
+        # so this mixes placement with table coverage, and the knock-out above also
+        # silences the memory's readout, which reads the inner state.
         result["random_minus_router_bpb"] = random["bpb"] - result["bpb"]
         for extra in panels.extras:
             result[f"{extra.name}_bpb"] = evaluate_panel(compiled, extra, micro)["bpb"]

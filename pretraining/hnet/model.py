@@ -37,6 +37,9 @@ Where this differs from upstream, and why:
 * Unary and self routers start *firing* at the target rate (see their `reset`).
   Upstream's cosine router starts near half, which the ratio loss then brings
   down; a bias on mean p alone would start these with no chunks at all.
+* ``coupling="project"`` and ``memory_bits`` are not upstream's. They connect the
+  stages the way `pretraining.hbyte` does: the inner network's whole state enters
+  before every decoder block, and strings hash into lookup memories.
 * Following this repository's byte models rather than upstream: bf16 residual
   streams, a zero-init head, this repository's linear init, and no forced
   boundary or EMA reset at a document start inside a row.
@@ -68,10 +71,13 @@ from pretraining.engine.layers import (
     LocalAttention,
     ReluSquaredMLP,
     RMSNorm,
+    block_prefix_hash,
+    hash_bucket,
     hashed_ngram_ids,
     initialize_blocks,
     normal_init,
     poison_parameters,
+    prefix_powers,
     require_initialized,
     sliding_window_mask,
     softcap,
@@ -87,6 +93,7 @@ CONFIDENCES = ("ste", "direct", "none")
 RATIO_FORMS = ("eq10", "two_sided")
 RATIO_SCOPES = ("batch", "row")
 LR_MODES = ("uniform", "eq11", "batch_only")
+COUPLINGS = ("pad", "project")
 
 # Bytes per GPT-2 token on the paper's corpus (N_GPT, eq 11).
 N_GPT = 4.6
@@ -187,6 +194,13 @@ class HNetConfig:
     ngram_orders: tuple[int, ...] = ()
     ngram_buckets: int = 65_536
     lr_mode: str = "uniform"
+    # How adjacent stages connect. ``pad``: upstream's learned suffix going in,
+    # truncation coming out, added once beside a zero-init residual. ``project``:
+    # a linear lift going in, and the whole state injected before every decoder
+    # block, with the encoder's state as the decoder's input.
+    coupling: str = "pad"
+    # log2 rows of each hashed string memory at the byte stage (0 means none).
+    memory_bits: int = 0
 
     def __post_init__(self):
         for name, value, allowed in (
@@ -199,6 +213,7 @@ class HNetConfig:
             ("ratio_form", self.ratio_form, RATIO_FORMS),
             ("ratio_scope", self.ratio_scope, RATIO_SCOPES),
             ("lr_mode", self.lr_mode, LR_MODES),
+            ("coupling", self.coupling, COUPLINGS),
         ):
             if value not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
@@ -208,6 +223,8 @@ class HNetConfig:
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
         if self.pool != "end" and self.alignment == "previous":
             raise ValueError("pooling is defined over whole chunks; 'previous' moves only the selected end")
+        if self.memory_bits and (self.coupling != "project" or self.alignment != "same"):
+            raise ValueError("string memory reads the routed state and the chunk a firing byte closes: it needs project coupling and same alignment")
         dims = [s.dim for s in self.stages] + [self.main.dim]
         if dims != sorted(dims):
             raise ValueError(f"stage widths must not shrink inward: {dims}")
@@ -226,12 +243,12 @@ class HNetConfig:
 
 def capacity_grid(limit: int) -> tuple[int, ...]:
     """Admissible stage lengths up to ``limit``: multiples of 64 (the KDA and
-    flex tile), about 2**(1/4) apart once that exceeds the tile, so padding
-    wastes under 19% at long lengths (up to half at the shortest) and a run
+    flex tile), about 2**(1/8) apart once that exceeds the tile, so rounding
+    wastes under 9% at long lengths (up to half at the shortest) and a run
     compiles a bounded number of graphs."""
     grid = [64]
     while grid[-1] < limit:
-        grid.append(min(limit, 64 * math.ceil(grid[-1] * 2**0.25 / 64)))
+        grid.append(min(limit, 64 * math.ceil(grid[-1] * 2**0.125 / 64)))
     return tuple(grid)
 
 
@@ -301,6 +318,63 @@ class Isotropic(nn.Module):
         for block in self.blocks:
             x = block(x, mask)
         return self.final_norm(x)
+
+
+class InjectedStack(Isotropic):
+    """A decoder that reads the inner state before every block, each through its
+    own projection, as `pretraining.hbyte`'s byte decoder does."""
+
+    def __init__(self, config: StackConfig, layout: str, inner_dim: int):
+        super().__init__(config, layout)
+        self.inject = nn.ModuleList(Linear(inner_dim, config.dim, bias=False) for _ in self.blocks)
+
+    def forward(self, x: Tensor, mask: BlockMask | None, inner: Tensor) -> Tensor:
+        for inject, block in zip(self.inject, self.blocks):
+            x = block(x + inject(inner), mask)
+        return self.final_norm(x)
+
+
+class Lift(nn.Module):
+    """Selected states into the next stage's width, on its input scale."""
+
+    def __init__(self, dim: int, inner_dim: int):
+        super().__init__()
+        self.proj = Linear(dim, inner_dim, bias=False)
+        self.norm = RMSNorm(inner_dim)
+
+    def forward(self, selected: Tensor, memory: Tensor | None) -> Tensor:
+        x = self.proj(selected)
+        return self.norm(x if memory is None else x + memory.type_as(x))
+
+
+class StringMemory(nn.Module):
+    """Hashed tables of the strings a router's chunks spell, as in
+    `pretraining.hbyte`: the inner network reads each completed chunk, and the
+    decoder and a readout read the current chunk's prefix. A hash names a string
+    wherever the boundaries fall, so a table stays meaningful as the router moves.
+    Row 0 is the empty prefix just after an end."""
+
+    def __init__(self, bits: int, dim: int, inner_dim: int):
+        super().__init__()
+        rows = (1 << bits) + 1
+        self.bits = bits
+        # bf16 storage, like the other lookup tables.
+        self.chunk_embed = nn.Embedding(rows, inner_dim).bfloat16()
+        self.chunk_gain = nn.Parameter(torch.zeros(inner_dim))
+        self.prefix_embed = nn.Embedding(rows, dim).bfloat16()
+        self.prefix_gain = nn.Parameter(torch.zeros(dim))
+        self.prefix_out = nn.Embedding(rows, inner_dim).bfloat16()
+        self.prefix_head = Linear(inner_dim, BYTE_VOCAB, bias=False)
+
+    def read_chunk(self, ids: Tensor) -> Tensor:
+        return self.chunk_gain * self.chunk_embed(ids).float()
+
+    def read_prefix(self, ids: Tensor) -> Tensor:
+        return self.prefix_gain * self.prefix_embed(ids).float()
+
+    def logits(self, inner: Tensor, ids: Tensor) -> Tensor:
+        """A readout of the inner state chosen by the prefix so far."""
+        return self.prefix_head(inner * self.prefix_out(ids).type_as(inner))
 
 
 def cosine_probability(a: Tensor, b: Tensor) -> Tensor:
@@ -398,10 +472,31 @@ class SelfRouter(nn.Module):
 ROUTER_TYPES = {"pair": PairRouter, "unary": UnaryRouter, "self": SelfRouter}
 
 
-def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str) -> Tensor:
+@dataclass(frozen=True)
+class BatchRate:
+    """Per row, the ratio statistics of the batch that row's scope is, when the row
+    now runs among others."""
+
+    fired: Tensor
+    mean_p: Tensor
+    elements: Tensor
+
+
+def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str, batch: BatchRate | None = None) -> Tensor:
     """Paper eq 10, ``N/(N-1) * ((N-1) F G + (1-F)(1-G))`` with F = rate of
     ``p > 0.5`` (no gradient) and G = mean p; or a two-sided ``(N (G - 1/N))**2``.
-    ``batch`` takes F and G over the microbatch, ``row`` per row, then means."""
+    ``batch`` takes F and G over the microbatch, ``row`` per row, then means.
+
+    With ``batch``, each row's F and G are those of the microbatch it was dealt to.
+    A batch's loss is linear in each row's share of G (the square by its tangent),
+    so summed over rows this has that loss's value and gradient wherever rows run."""
+    if batch is not None:
+        g = torch.where(valid, p, 0).sum(1) * p.size(0) / batch.elements
+        if form == "two_sided":
+            error = target * batch.mean_p - 1
+            return (error.square() + 2 * target * error * (g - batch.mean_p)).mean()
+        f = batch.fired
+        return (target / (target - 1) * ((target - 1) * f * g + (1 - f) * (1 - g))).mean()
     dim = None if scope == "batch" else 1
     n = valid.sum(dim=dim).clamp(min=1).float()
     g = torch.where(valid, p, 0).sum(dim=dim) / n
@@ -437,6 +532,7 @@ class Chunks:
     end_index: Tensor  # (B, K) position selected for each slot
     valid: Tensor  # (B, K) real slots; the rest are trailing padding
     route: Tensor  # (B, L)
+    prefix_id: Tensor | None = None  # (B, L) the string memory's row, when there is one
 
 
 def chunks_from_ends(ends: Tensor, capacity: int, alignment: str) -> Chunks:
@@ -476,7 +572,9 @@ class Merge(nn.Module):
     def __init__(self, dim: int, config: HNetConfig):
         super().__init__()
         self.dechunk, self.confidence = config.dechunk, config.confidence
-        self.residual = Linear(dim, dim)
+        pad = config.coupling == "pad"
+        self.residual = Linear(dim, dim) if pad else None
+        self.norm = None if pad else RMSNorm(dim)
         self.start = nn.Parameter(torch.zeros(dim)) if config.first == "start" else None
 
     def forward(self, z: Tensor, weight: Tensor, route: Tensor, c: Tensor, h: Tensor) -> Tensor:
@@ -486,11 +584,13 @@ class Merge(nn.Module):
             z = ema_chunks(z, weight, start)
         first = z.new_zeros(B, 1, d) if start is None else start.type_as(z)
         g = torch.gather(torch.cat([first, z], 1), 1, route.unsqueeze(-1).expand(-1, -1, d))
+        if self.norm is not None:
+            g = self.norm(g)
         if self.confidence == "ste":  # forward value exactly unchanged
             g = g + (c - c.detach()).unsqueeze(-1).type_as(g) * g
         elif self.confidence == "direct":
             g = g * c.unsqueeze(-1).type_as(g)
-        return g + self.residual(h)
+        return g if self.residual is None else g + self.residual(h)
 
 
 class Stage(nn.Module):
@@ -499,10 +599,12 @@ class Stage(nn.Module):
         self.config = stage
         self.encoder = Isotropic(stage.stack, stage.encoder)
         self.router = ROUTER_TYPES[config.router](stage.dim, stage.target, config.first)
-        self.merge = Merge(stage.dim, config)
-        self.decoder = Isotropic(stage.stack, stage.decoder)
+        project = config.coupling == "project"
+        self.merge = Merge(inner_dim if project else stage.dim, config)
+        self.decoder = InjectedStack(stage.stack, stage.decoder, inner_dim) if project else Isotropic(stage.stack, stage.decoder)
+        self.lift = Lift(stage.dim, inner_dim) if project else None
         # Upstream's pad_dimension: a shared learned suffix when width grows.
-        self.pad = nn.Parameter(torch.zeros(inner_dim - stage.dim)) if inner_dim > stage.dim else None
+        self.pad = nn.Parameter(torch.zeros(inner_dim - stage.dim)) if not project and inner_dim > stage.dim else None
 
 
 @dataclass
@@ -532,6 +634,8 @@ class HNet(nn.Module):
         dims = [s.dim for s in config.stages] + [config.main.dim]
         self.stages = nn.ModuleList(Stage(s, dims[i + 1], config) for i, s in enumerate(config.stages))
         self.main = Isotropic(config.main.stack, config.main.layout)
+        self.memory = StringMemory(config.memory_bits, d0, dims[1]) if config.memory_bits else None
+        self.powers: dict[int, Tensor] = {}
         self.head = Linear(d0, BYTE_VOCAB)
         self.aux_scale = config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
@@ -558,6 +662,11 @@ class HNet(nn.Module):
             self.compiled[("router", s)] = torch.compile(stage.router, dynamic=False)
             self.compiled[("merge", s)] = torch.compile(stage.merge, dynamic=False)
             self.compiled[("decoder", s)] = torch.compile(stage.decoder, dynamic=False)
+            if stage.lift is not None:
+                self.compiled[("lift", s)] = torch.compile(stage.lift, dynamic=False)
+        if self.memory is not None:
+            self.compiled[("chunk_memory",)] = torch.compile(self.memory.read_chunk, dynamic=False)
+            self.compiled[("prefix_memory",)] = torch.compile(self.memory.read_prefix, dynamic=False)
         self.compiled[("main",)] = torch.compile(self.main, dynamic=False)
         self.compiled[("embed",)] = torch.compile(self.embed, dynamic=False)
         self.compiled[("readout",)] = torch.compile(self.readout, dynamic=False)
@@ -585,6 +694,11 @@ class HNet(nn.Module):
             self.mask_for(self.stages[0].encoder, length, device)
             self.mask_for(self.stages[0].decoder, length, device)
 
+    def powers_for(self, length: int, device) -> Tensor:
+        if length not in self.powers:
+            self.powers[length] = prefix_powers(length, device)
+        return self.powers[length]
+
     def mask_for(self, stack: Isotropic, length: int, device) -> BlockMask | None:
         if not stack.windowed:
             return None
@@ -605,11 +719,22 @@ class HNet(nn.Module):
                 h = h + self.ngram_embed(order_ids).float()
         return self.in_norm(h).type_as(self.byte_embed.weight)
 
-    def readout(self, x: Tensor, targets: Tensor) -> Tensor:
-        logits = softcap(self.head(x).float())
+    def readout(self, x: Tensor, targets: Tensor, inner: Tensor | None = None, prefix_id: Tensor | None = None) -> Tensor:
+        logits = self.head(x)
+        if prefix_id is not None:
+            logits = logits + self.memory.logits(inner, prefix_id)
+        logits = softcap(logits.float())
         return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none", ignore_index=-100).view_as(targets)
 
-    def select_ends(self, s: int, p: Tensor, live: Tensor | None) -> tuple[Tensor, Tensor, int]:
+    def stage_slots(self, s: int, length: int) -> int:
+        """The guard of stage ``s`` in a row of ``length`` bytes. It comes from the
+        row and not from the outer stage's capacity, which depends on which rows
+        share a microbatch and so must not change a decision."""
+        for _ in range(s + 1):
+            length = chunk_slots(length, self.config.max_chunk_fraction)
+        return length
+
+    def select_ends(self, s: int, p: Tensor, live: Tensor | None, row_length: int) -> tuple[Tensor, Tensor, int]:
         """(ends, natural, capacity). The one host sync per stage: the capacity
         decides the next stage's static length, and never a decision. ``live``
         masks an inner stage's padding; every byte of a row is real, including
@@ -617,45 +742,110 @@ class HNet(nn.Module):
         natural = p > 0.5
         if live is not None:
             natural = natural & live
-        limit = chunk_slots(p.size(1), self.config.max_chunk_fraction)
+        limit = self.stage_slots(s, row_length)
         ends = natural & (natural.long().cumsum(1) <= limit)
         count = int(ends.sum(1).max().item())
         capacity = next(c for c in capacity_grid(limit) if c >= max(count, 1))
         return ends, natural, capacity
 
-    def run_stage(self, s: int, x: Tensor, valid: Tensor, ablate: bool, boundaries) -> tuple[Tensor, Tensor]:
-        """(stage output, summed ratio loss of this and inner stages). ``valid``
-        marks the elements the ratio loss and telemetry count."""
+    def select_chunks(self, s: int, h: Tensor, p: Tensor, valid: Tensor, inputs: Tensor) -> tuple[Tensor, Tensor, int, Chunks, Tensor]:
+        """(ends, natural, capacity, layout, each slot's vector for the next stage)."""
+        ends, natural, capacity = self.select_ends(s, p, valid if s else None, inputs.size(1))
+        chunks = chunks_from_ends(ends, capacity, self.config.alignment)
+        selected = pool_chunks(h, ends, chunks, self.config.pool, self.config.alignment)
+        stage = self.stages[s]
+        memory = None
+        if self.memory is not None and s == 0:
+            strings = block_prefix_hash(inputs, ends, self.powers_for(inputs.size(1), inputs.device))
+            chunks.prefix_id = torch.where(ends, 0, hash_bucket(strings, self.memory.bits))
+            completed = hash_bucket(torch.gather(strings, 1, chunks.end_index), self.memory.bits)
+            memory = self.part(("chunk_memory",), capacity, self.memory.read_chunk)(completed)
+        if stage.lift is not None:
+            selected = self.part(("lift", s), capacity, stage.lift)(selected, memory)
+        elif stage.pad is not None:
+            selected = torch.cat([selected, stage.pad.type_as(selected).expand(*selected.shape[:2], -1)], -1)
+        return ends, natural, capacity, chunks, selected
+
+    @torch.no_grad()
+    def plan_step(self, inputs: Tensor, targets: Tensor, microbatch: int) -> tuple[Tensor, list]:
+        """(row order, each ordered microbatch's ``step_rates``), without the main
+        network.
+
+        A microbatch's main network runs at the length of its busiest row, and
+        rows differ a lot: mixing them pads about 1.6 slots per chunk. In order of
+        chunk count they pad about 1.1. Only the ratio loss depended on which rows
+        share a microbatch, and `BatchRate` keeps it what it was: a row's batch is
+        the one it was dealt to. ``row`` scope has no batch to keep."""
+        S = len(self.stages)
+        T = inputs.size(1)
+        rates: list[list[Tensor]] = [[] for _ in range(S)]
+        counts = []
+        for start in range(0, inputs.size(0), microbatch):
+            rows = slice(start, start + microbatch)
+            valid = targets[rows] >= 0
+            x = self.part(("embed",), T, self.embed)(inputs[rows])
+            for s, stage in enumerate(self.stages):
+                L = x.size(1)
+                h = self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
+                p = self.part(("router", s), L, stage.router)(h)
+                hard = (p > 0.5) & valid
+                elements = valid.sum().clamp(min=1).float()
+                rates[s].append(torch.stack((hard.sum() / elements, torch.where(valid, p, 0).sum().float() / elements, elements)))
+                if s + 1 == S:
+                    counts.append(hard.sum(1))
+                else:
+                    *_, chunks, x = self.select_chunks(s, h, p, valid, inputs[rows])
+                    valid = chunks.valid
+        order = torch.cat(counts).argsort(stable=True)
+        groups = order.split(microbatch)
+        if self.config.ratio_scope != "batch":
+            return order, [None] * len(groups)
+        by_row = [torch.stack(stage).repeat_interleave(microbatch, 0) for stage in rates]
+        return order, [tuple(BatchRate(*stage[rows].unbind(1)) for stage in by_row) for rows in groups]
+
+    def run_stage(
+        self, s: int, x: Tensor, valid: Tensor, inputs: Tensor, ablate: bool, boundaries, step_rates
+    ) -> tuple[Tensor, Tensor, tuple]:
+        """(stage output, summed ratio loss of this and inner stages, what the
+        readout needs beyond the output). ``valid`` marks the elements the ratio
+        loss and telemetry count."""
         stage = self.stages[s]
         L = x.size(1)
         h = self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
         p = self.part(("router", s), L, stage.router)(h)
-        rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope)
+        step = None if step_rates is None else step_rates[s]
+        rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope, step)
         if boundaries is not None and s == 0:
             p = boundaries(p)
-        ends, natural, capacity = self.select_ends(s, p, valid if s else None)
-        chunks = chunks_from_ends(ends, capacity, self.config.alignment)
-        selected = pool_chunks(h, ends, chunks, self.config.pool, self.config.alignment)
-        if stage.pad is not None:
-            selected = torch.cat([selected, stage.pad.type_as(selected).expand(*selected.shape[:2], -1)], -1)
+        ends, natural, capacity, chunks, selected = self.select_chunks(s, h, p, valid, inputs)
         if s + 1 < len(self.stages):
-            z, inner_rate = self.run_stage(s + 1, selected, chunks.valid, ablate, boundaries)
+            z, inner_rate, _ = self.run_stage(s + 1, selected, chunks.valid, inputs, ablate, boundaries, step_rates)
             rate = rate + inner_rate
         else:
             mask = self.mask_for(self.main, capacity, x.device)
             z = self.part(("main",), capacity, self.main)(selected, mask)
-        z = z[..., : stage.config.dim]
+        if stage.lift is None:
+            z = z[..., : stage.config.dim]
         if ablate:
             z = torch.zeros_like(z)
         weight = torch.gather(p, 1, chunks.end_index)
         c = torch.where(ends, p, 1 - p)
-        out = self.part(("merge", s), L * capacity, stage.merge)(z, weight, chunks.route, c, h)
-        out = self.part(("decoder", s), L, stage.decoder)(out, self.mask_for(stage.decoder, L, x.device))
+        merged = self.part(("merge", s), L * capacity, stage.merge)(z, weight, chunks.route, c, h)
+        mask = self.mask_for(stage.decoder, L, x.device)
+        decoder = self.part(("decoder", s), L, stage.decoder)
+        readout = ()
+        if stage.lift is None:
+            out = decoder(merged, mask)
+        elif chunks.prefix_id is None:
+            out = decoder(h, mask, merged)
+        else:
+            out = decoder(h + self.part(("prefix_memory",), L, self.memory.read_prefix)(chunks.prefix_id).type_as(h), mask, merged)
+            readout = (merged, chunks.prefix_id)
         self.last_trace.insert(0, StageTrace(p.detach(), ends, natural, valid, capacity, L, chunks))
-        return out, rate
+        return out, rate, readout
 
     def forward(
-        self, inputs: Tensor, targets: Tensor, ablate_global: bool = False, boundaries=None
+        self, inputs: Tensor, targets: Tensor, ablate_global: bool = False, boundaries=None, step_rates=None
     ) -> tuple[Tensor, Tensor]:
         """(per-position NLL in nats, per-position ratio loss).
 
@@ -663,14 +853,14 @@ class HNet(nn.Module):
         decoder never trained with, an upper bound on what the inner stages
         contribute. ``boundaries`` (diagnostic) replaces the byte stage's
         ``p``, which sets both its decisions and its EMA weights, to test where
-        the router puts them.
+        the router puts them. ``step_rates`` comes from `plan_step`.
         """
         self.last_trace = []
         T = inputs.size(1)
         valid = targets >= 0
         x = self.part(("embed",), T, self.embed)(inputs)
-        out, rate = self.run_stage(0, x, valid, ablate_global, boundaries)
-        nll = self.part(("readout",), T, self.readout)(out, targets)
+        out, rate, readout = self.run_stage(0, x, valid, inputs, ablate_global, boundaries, step_rates)
+        nll = self.part(("readout",), T, self.readout)(out, targets, *readout)
         self.last_stats = self.stats(rate) if self.collect_stats else {}
         return nll, rate * valid
 
@@ -681,19 +871,17 @@ class HNet(nn.Module):
         stats: dict[str, Tensor] = {"ratio_loss": rate.detach()}
         executed = 1.0
         flops = 0.0
-        bytes_per_chunk = 1.0
         for s, trace in enumerate(self.last_trace):
             p = trace.p
             n = trace.valid.sum().clamp(min=1)
             hard = (p > 0.5) & trace.valid
             rest = ~hard & trace.valid
-            per_chunk = n / (trace.ends & trace.valid).sum().clamp(min=1)
-            bytes_per_chunk = bytes_per_chunk * per_chunk
             flops += executed * (self.flop_costs[f"stage{s}"] + self.slot_flop_costs[f"stage{s}"] * trace.length)
             executed = executed * trace.capacity / trace.length
             stats |= {
-                f"s{s}_elements_per_chunk": per_chunk,
-                f"s{s}_bytes_per_chunk": bytes_per_chunk,
+                # Of the whole row: the engine averages microbatches, and a mean
+                # of these is the step's rate where a mean of its inverse is not.
+                f"s{s}_chunks_per_byte": (trace.ends & trace.valid).sum() / self.last_trace[0].valid.sum().clamp(min=1),
                 f"s{s}_router_rate": hard.sum() / n,
                 f"s{s}_mean_p": torch.where(trace.valid, p, 0).sum() / n,
                 f"s{s}_mean_p_end": torch.where(hard, p, 0).sum() / hard.sum().clamp(min=1),
@@ -725,6 +913,13 @@ class HNet(nn.Module):
             costs[f"stage{s}"] = stack_cost(stage.encoder) + stack_cost(stage.decoder) + 6 * own
         costs["stage0"] += 6 * self.head.weight.numel()
         costs["main"] = stack_cost(self.main)
+        # A lift runs once per slot of the stage it feeds.
+        keys = [f"stage{s}" for s in range(1, len(self.stages))] + ["main"]
+        for key, stage in zip(keys, self.stages):
+            if stage.lift is not None:
+                costs[key] += 6 * stage.lift.proj.weight.numel()
+        if self.memory is not None:
+            costs["stage0"] += 6 * self.memory.prefix_head.weight.numel()
         return costs
 
     @cached_property
@@ -758,15 +953,31 @@ def initialize(model: HNet, seed: int) -> None:
     zero_init(model.head)
     for stage in model.stages:
         stage.router.reset()
-        # Upstream keeps this bias at nn.Linear's default; only the weight is
-        # zeroed, and that was the part the paper found to matter.
-        stage.merge.residual.weight.zero_()
-        bound = 1 / stage.merge.residual.bias.numel() ** 0.5
-        stage.merge.residual.bias.uniform_(-bound, bound)
+        if stage.lift is None:
+            # Upstream keeps this bias at nn.Linear's default; only the weight is
+            # zeroed, and that was the part the paper found to matter.
+            stage.merge.residual.weight.zero_()
+            bound = 1 / stage.merge.residual.bias.numel() ** 0.5
+            stage.merge.residual.bias.uniform_(-bound, bound)
+        else:
+            normal_init(stage.lift.proj.weight)
+            # The first injection is live and the rest start at zero, like any
+            # residual branch.
+            normal_init(stage.decoder.inject[0].weight)
+            for inject in stage.decoder.inject[1:]:
+                zero_init(inject)
         if stage.merge.start is not None:
             stage.merge.start.zero_()
         if stage.pad is not None:
             stage.pad.zero_()
+    if model.memory is not None:
+        model.memory.chunk_gain.zero_()
+        model.memory.prefix_gain.zero_()
+        zero_init(model.memory.prefix_head)
+        # The modulator starts at one: an unseen prefix reads the plain state.
+        model.memory.prefix_out.weight.fill_(1)
+        model.memory.chunk_embed.weight.normal_()
+        model.memory.prefix_embed.weight.normal_()
     require_initialized(model)
 
 
@@ -774,6 +985,8 @@ def lookup_tables(model: HNet) -> list[nn.Parameter]:
     tables = [model.byte_embed.weight]
     if model.ngram_embed is not None:
         tables.append(model.ngram_embed.weight)
+    if model.memory is not None:
+        tables += [model.memory.chunk_embed.weight, model.memory.prefix_embed.weight, model.memory.prefix_out.weight]
     return tables
 
 
@@ -781,6 +994,8 @@ def direct_outputs(model: HNet) -> list[nn.Parameter]:
     """Matrices with no Muon-appropriate shape meaning: the byte head and the
     routers, whose decisions are per-position, as in hbyte's learned router."""
     outputs = [model.head.weight]
+    if model.memory is not None:
+        outputs.append(model.memory.prefix_head.weight)
     for stage in model.stages:
         outputs += [p for p in stage.router.parameters() if p.ndim == 2]
     return outputs

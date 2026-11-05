@@ -62,6 +62,11 @@ class PretrainFamily(Protocol):
     def compile(self, model: nn.Module) -> Any:
         """The callable the loop trains through."""
 
+    def arrange_step(self, model: nn.Module, inputs: Tensor, targets: Tensor, microbatch: int) -> tuple[Tensor, Tensor, list[dict]]:
+        """A step's rows in the order the loop splits them into microbatches,
+        and keyword arguments for each microbatch's call. Which row goes where
+        must not change the step's gradient."""
+
     def data(self, args: argparse.Namespace) -> DataPlan: ...
 
     def prepare_eval(self, model: nn.Module, args: argparse.Namespace) -> Any:

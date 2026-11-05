@@ -14,6 +14,9 @@ open. Upper-case layout letters carry an MLP, as in upstream's ``T1``.
 ``*_local`` add this repository's own measured lessons from `pretraining.hbyte`:
 hashed n-grams at the byte stage and an attention layer in the byte decoder (a
 KDA-only decoder cost about 0.08 BPB there). Neither is in either source.
+``*_t34`` set the rate of the token control on this corpus (3.40 bytes per token)
+rather than of the blog's BPE on its own; ``*_project`` and ``*_memory`` connect
+the stages as `pretraining.hbyte` does.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ from dataclasses import replace
 from pretraining.hnet.model import HNetConfig, StageConfig
 
 NGRAMS = (3, 4, 5, 6, 7, 8)
+TOKEN_RATE = 3.40  # bytes per GPT-2 token of the corpus's training split
+MEMORY_BITS = 18  # the best of `pretraining.hbyte`'s measured table sizes
 
 BYTE_STAGE = StageConfig(dim=256, encoder="k4", decoder="k4", target=6.0)
 BYTE_STAGE_V2 = replace(BYTE_STAGE, target=4.57)  # matched to the BPE rate
@@ -45,12 +50,32 @@ def _local(config: HNetConfig) -> HNetConfig:
     return replace(config, stages=(replace(first, decoder=LOCAL_DECODER), *rest), ngram_orders=NGRAMS)
 
 
+def _attn(config: HNetConfig) -> HNetConfig:
+    first, *rest = config.stages
+    return replace(config, stages=(replace(first, encoder="A1", decoder="A2"), *rest), ngram_orders=NGRAMS)
+
+
+def _token_rate(config: HNetConfig) -> HNetConfig:
+    first, *rest = config.stages
+    return replace(config, stages=(replace(first, target=TOKEN_RATE), *rest))
+
+
+def _project(config: HNetConfig) -> HNetConfig:
+    return replace(config, coupling="project")
+
+
+def _memory(config: HNetConfig) -> HNetConfig:
+    return replace(config, coupling="project", memory_bits=MEMORY_BITS)
+
+
 V1 = HNetConfig(stages=(BYTE_STAGE,), lr_mode="eq11")  # R0 S1 F1 E0 T0 A0 L0: the paper
 V1_2S = HNetConfig(stages=TWO_STAGE, lr_mode="eq11")
 # The "strong auxiliary loss" of the blog's rate-matched ladder; its coefficient
 # is unstated, so 0.3 is a prior with `v2_*_a1` and `_a3` as the sweep.
 V2_UNARY = HNetConfig(stages=(BYTE_STAGE_V2,), router="unary", ratio_weight=0.3)  # R1 S1 F1
 V2_SELF = replace(V2_UNARY, router="self")  # R2 S1 F1
+V1_ATTN = _attn(replace(V1, lr_mode="uniform"))
+V2_UNARY_ATTN = _attn(V2_UNARY)
 
 VARIANTS: dict[str, HNetConfig] = {
     "v1": V1,
@@ -84,4 +109,17 @@ VARIANTS: dict[str, HNetConfig] = {
     "v2_unary_local": _local(V2_UNARY),
     "v2_self_local": _local(V2_SELF),
     "v2_unary_2stage_local": _local(replace(V2_UNARY, stages=TWO_STAGE_V2)),
+    # Neither source's: `pretraining.hbyte`'s byte stage, window attention with
+    # n-grams. It costs about the nominal FLOPs per byte of k4/k4, and hbyte's
+    # stepped 2.6x faster than `v2_unary_local`. v1's has uniform rates, but these
+    # two still differ in target and ratio weight as well as the router, so a gap
+    # between them is not a router effect alone.
+    "v1_attn": V1_ATTN,
+    "v2_unary_attn": V2_UNARY_ATTN,
+    "v1_attn_t34": _token_rate(V1_ATTN),
+    "v2_unary_attn_t34": _token_rate(V2_UNARY_ATTN),
+    "v1_attn_project": _project(V1_ATTN),
+    "v2_unary_attn_project": _project(V2_UNARY_ATTN),
+    "v1_attn_memory": _memory(V1_ATTN),
+    "v2_unary_attn_memory": _memory(V2_UNARY_ATTN),
 }

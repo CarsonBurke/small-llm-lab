@@ -470,6 +470,9 @@ class HByteFamily:
             return model
         return torch.compile(model, dynamic=False)
 
+    def arrange_step(self, model: nn.Module, inputs: Tensor, targets: Tensor, microbatch: int) -> tuple[Tensor, Tensor, list[dict]]:
+        return inputs, targets, [{} for _ in range(0, inputs.size(0), microbatch)]
+
     def data(self, args: argparse.Namespace) -> DataPlan:
         gpt2 = args.atom == "gpt2"
         return DataPlan(

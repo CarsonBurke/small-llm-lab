@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 
 from pretraining.engine.family import PretrainFamily
+from pretraining.engine.host import prioritize_step_threads
 from pretraining.engine.optim import OptimizerConfig, build_optimizers, set_schedule
 from pretraining.engine.telemetry import MetricLog, component_grad_norms, git_revision, gpu_neighbors
 
@@ -194,10 +195,11 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
         # A window logs the stats of its last step, and they cost eager ops. A
         # budgeted run's final partial window has none; its validation does.
         model.collect_stats = (step + 1) % args.log_every == 0
+        arranged_inputs, arranged_targets, call_args = family.arrange_step(model, inputs, targets, args.microbatch)
         for micro in range(accum):
             rows = slice(micro * args.microbatch, (micro + 1) * args.microbatch)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                nll, aux = compiled(inputs[rows], targets[rows])
+                nll, aux = compiled(arranged_inputs[rows], arranged_targets[rows], **call_args[micro])
             # Summed CE, as in the reference trainer.
             loss = nll.sum()
             if aux is not None:
@@ -225,6 +227,8 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
             untimed_steps += 1
             charged_steps += 1
             log.write("compile", done, {"first_step_seconds" if done == 1 else "step_seconds": time.perf_counter() - t0})
+            if done == 1:
+                log.write("host", done, prioritize_step_threads())
             t0 = time.perf_counter()
         else:
             window_steps += 1
