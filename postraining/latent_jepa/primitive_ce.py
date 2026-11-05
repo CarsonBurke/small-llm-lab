@@ -3,7 +3,7 @@
 K = 0 only, from a noise-free RL checkpoint. Each batch is train prompts, verified parser steps and small-integer
 cells, teacher-forced with half of the answer inputs replaced by the predictor's own detached means, as pretraining
 did. No rollout, no credit crossing a generated token. Afterwards ``primitive_table`` and ``chain_ceiling`` read the
-checkpoint in the same job. Reading rule: NOTES.md 2026-11-02."""
+checkpoint in the same job, on dev only; sealed stays unread. Reading rule: NOTES.md 2026-11-02, amended."""
 
 from __future__ import annotations
 
@@ -199,7 +199,6 @@ def main(argv=None):
     trained = {*sources["steps"].questions, *sources["table"].questions}
     print({name: len(source) for name, source in sources.items()}, f"held forms {len(held)}", flush=True)
     held_dev = [json.loads(l) for l in open(args.parent_run / f"outcomes_dev_iter{args.parent_iter}.jsonl")]
-    held_sealed = [json.loads(l) for l in open(args.parent_run / "outcomes_sealed.jsonl")]
     contract = {**{k: parent[k] for k in ("arm", "data", "model", "policy", "decoder_policy")}, "stage": "primitive_ce",
                 "parents": {"pretrain": pre.digest, "init": digest},
                 "primitive_ce": {"rows": dict(ROWS), "lr": args.lr, "matrix_lr": args.matrix_lr, "train_seconds": args.train_seconds, "seed": args.seed,
@@ -215,16 +214,12 @@ def main(argv=None):
     cycles = {name: Cycle(len(sources[name]), [args.seed, i]) for i, name in enumerate(sources)}
     generator = torch.Generator(device).manual_seed(args.seed)
 
-    def read(it: int, final: bool = False):
+    def read(it: int):
         rows = bench(env, actor, decoder, held_dev)
         write_rows(args.run_dir / f"outcomes_dev_iter{it}.jsonl", rows)
         values = {"dev": float(np.mean([r["reward"] for r in rows]))}
         if it == 0 and (flips := sum(r["reward"] != h["reward"] for r, h in zip(rows, held_dev))):
             raise SystemExit(f"iter 0 differs from {args.parent_run} on {flips} dev prompts")
-        if final:
-            rows = bench(env, actor, decoder, held_sealed)
-            write_rows(args.run_dir / "outcomes_sealed.jsonl", rows)
-            values["sealed"] = float(np.mean([r["reward"] for r in rows]))
         run.log(it, values, "bench")
         print(f"bench iter={it} {values}", flush=True)
 
@@ -233,7 +228,7 @@ def main(argv=None):
     def strict_read(name: str):
         with torch.no_grad():
             out = {"table": read_table(env, actor, decoder, held),
-                   "chain": {"dev": read_chain(env, actor, decoder, held_dev, trained, held), "sealed": read_chain(env, actor, decoder, held_sealed, trained, held)}}
+                   "chain": {"dev": read_chain(env, actor, decoder, held_dev, trained, held)}}
         (args.run_dir / f"strict_read_{name}.json").write_text(json.dumps(out, indent=2))
         print(f"strict {name} {json.dumps(out)}", flush=True)
 
@@ -272,14 +267,14 @@ def main(argv=None):
             run.log(it, values)
         if it % args.bench_every == 0:
             read(it)
-    read(it, final=True)
+    read(it)
     strict_read("final")
     state = {"contract": contract, "actor": actor.state_dict(), "thought_std": std.state_dict(), "decoder": decoder.state_dict(),
              "iter": it, "train_seconds": seconds, "source_parent": digest}
     print(f"final.pt sha256 {run.save(state, 'final.pt')}, iter {it}, {seconds:.1f} s", flush=True)
     final = str(args.run_dir / "final.pt")
     primitive_table.main(["--out", str(args.run_dir / "table_read"), "--pretrain", str(args.pretrain), "--checkpoint", final])
-    chain_ceiling.main(["--out", str(args.run_dir / "chain_read"), "--pretrain", str(args.pretrain), "--checkpoint", final, "--run", str(args.run_dir), "--dev-iter", str(it)])
+    chain_ceiling.main(["--out", str(args.run_dir / "chain_read"), "--pretrain", str(args.pretrain), "--checkpoint", final, "--run", str(args.run_dir), "--dev-iter", str(it), "--panels", "dev"])
     run.close()
 
 

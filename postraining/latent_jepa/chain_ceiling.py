@@ -180,6 +180,7 @@ def main(argv=None):
     ap.add_argument("--checkpoint", type=Path, required=True)
     ap.add_argument("--run", type=Path, required=True, help="the checkpoint's run, for its panels and recorded direct outcomes")
     ap.add_argument("--dev-iter", type=int, required=True)
+    ap.add_argument("--panels", nargs="+", choices=("dev", "sealed"), required=True)
     ap.add_argument("--initial-std", type=float, default=0.1)
     args = ap.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=False)
@@ -190,7 +191,8 @@ def main(argv=None):
     actor, _, decoder, *_, digest = policy_at(pre, "chain", str(args.checkpoint), args, device)
     rng = np.random.default_rng(0)
     summary = {"schema": "latent_chain_ceiling/v1", "sha256": digest, "panels": {}}
-    for panel, name in (("dev", f"outcomes_dev_iter{args.dev_iter}.jsonl"), ("sealed", "outcomes_sealed.jsonl")):
+    for panel in args.panels:
+        name = f"outcomes_dev_iter{args.dev_iter}.jsonl" if panel == "dev" else "outcomes_sealed.jsonl"
         rows = [json.loads(l) for l in open(args.run / name)]
         summary["panels"][panel] = {}
         pooled = []

@@ -47,6 +47,19 @@ How it advances learned-latent think100 and no-VAE flow: think100 and a flow bot
 
 Its checkpoint is a capability read, not a deployment candidate. It changes no deployed target and no base, and those remain separate choices for discussion.
 
+### Primitive CE result, and what it changes
+
+Capability read only (17892, 17894; one seed, dev only). Full numbers in NOTES.md, 2026-11-04.
+
+- **Trained cells reach about 1.0** for + - * (/ .778), from .07-.22.
+- **Held cells rise, but much of that is lookup plus sign.** With every sign variant of the sizes held, nontrivial + goes .018 to .250 and - .027 to .223; * has only 2 size pairs there.
+- **Composition now has value.** On 588 dev prompts with an unseen step, chain .189 vs direct .068, +12.1 pp [+8.5, +15.8]. Direct did not move against the parent (0.0 [-2.6, +2.6]). The chain is scheduled by the parser, outside the model.
+- **Base dev .319 to .3346,** +1.56 pp [+.30, +2.78], with real module losses (linear_2d .160 to .004, lcm .164 to .090).
+
+This corrects section 0's inference: computing the step is the limit at RL's rate and credit, not for this model under CE at 10x the rate. Rate and loss are not separated.
+
+Why it matters for think100 and no-VAE flow: a scheduled chain beats the direct answer by 12 pp on this checkpoint, so a thought now has a job. Nothing shows a thought can do it. The natural next read is RL1's reader on these weights, then a mean and flow head on step latents. The checkpoint is parser-supervised and has module losses, so it is not a deployment candidate, and using it or parser targets beyond a diagnostic is a discussion for the user.
+
 ## 1. Conclusion, pre-run
 
 - FM2-FM10 did not test the requested idea. No flow was trained in closed loop, no head generated thought content, and nothing was tried with a reader that co-trained on a generator.
