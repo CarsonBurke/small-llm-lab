@@ -5,7 +5,7 @@ immutable copy of the source, e.g.:
 
     .venv/bin/python scripts/snapshot_submit.py --name hnet_v2_unary -- \
       .venv/bin/python -m pretraining.train --family hnet --variant v2_unary \
-      --name hnet_v2_unary --time-budget 600
+      --name hnet_v2_unary --step-budget 280
 
 Families are listed by `python -m families`.
 """

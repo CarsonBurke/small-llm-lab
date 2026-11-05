@@ -16,7 +16,6 @@ from pathlib import Path
 
 import torch
 
-from pretraining.engine.clock import WindowClock
 from pretraining.engine.family import PretrainFamily
 from pretraining.engine.optim import OptimizerConfig, build_optimizers, set_schedule
 from pretraining.engine.telemetry import MetricLog, component_grad_norms, git_revision, gpu_neighbors
@@ -36,6 +35,13 @@ def add_protocol_arguments(p: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="train seconds (eval excluded): replaces --steps, and the schedule follows elapsed/budget",
+    )
+    p.add_argument(
+        "--step-budget",
+        type=int,
+        default=None,
+        help="train exactly this many steps, on the schedule a time budget would follow. A time budget also "
+        "measures whatever else the machine runs, so derive this from the step's cost on a quiet machine",
     )
     p.add_argument("--warmup-fraction", type=float, default=0.01, help="linear LR warmup, as a fraction of the schedule")
     p.add_argument("--seq-len", type=int, default=None, help="atoms per row")
@@ -70,6 +76,10 @@ def finalize_protocol_arguments(args: argparse.Namespace) -> None:
     args.eval_microbatch = args.eval_microbatch or args.microbatch
     if args.rows_per_step % args.microbatch:
         raise SystemExit("rows-per-step must be a multiple of microbatch")
+    if args.step_budget is not None:
+        if args.time_budget is not None:
+            raise SystemExit("--time-budget and --step-budget are alternatives")
+        args.steps = args.step_budget
     if not 0 < args.steps <= args.schedule_steps:
         raise SystemExit("need 0 < steps <= schedule-steps")
     args.cull = [tuple(float(v) for v in c.split(":")) for c in args.cull]
@@ -153,8 +163,7 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
     step_stats: dict = {}
     train_bytes = torch.zeros((), device="cuda")
     train_atoms = 0
-    step_time = train_seconds = wall_seconds = 0.0
-    clock = WindowClock()
+    step_time = train_seconds = 0.0
     window_steps = 0
     untimed_steps = charged_steps = 0
     val_bpb = run_eval(0, diagnostics=False)
@@ -173,12 +182,12 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
     known_graphs = graphs()
     while True:
         t0 = time.perf_counter()
-        if budget is None:
+        if budget is None and args.step_budget is None:
             eta = set_schedule(optimizers, step, args.schedule_steps, args.warmup_fraction)
         else:
             # The --schedule-steps schedule indexed by the elapsed fraction of
             # the budget, so every budgeted run ends fully annealed.
-            elapsed = (train_seconds + clock.charge(step_time, window_steps)) / budget
+            elapsed = step / args.step_budget if budget is None else (train_seconds + step_time) / budget
             virtual = min(int(elapsed * args.schedule_steps), args.schedule_steps - 1)
             eta = set_schedule(optimizers, virtual, args.schedule_steps, args.warmup_fraction)
         inputs, targets = plan.stream.next_batch()
@@ -219,7 +228,7 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
             t0 = time.perf_counter()
         else:
             window_steps += 1
-        last = done == args.steps if budget is None else train_seconds + clock.charge(step_time + time.perf_counter() - t0, window_steps) >= budget
+        last = done == args.steps if budget is None else train_seconds + step_time + time.perf_counter() - t0 >= budget
         near = target is not None and val_bpb <= target + args.target_margin
         val_due = done % (args.target_val_every if near else args.val_every) == 0 or last
         log_step = (done % args.log_every == 0 or last) and window_steps > 0
@@ -228,8 +237,7 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
         step_time += time.perf_counter() - t0
         if log_step:
             step_ms = 1000 * step_time / window_steps
-            charged = clock.close(step_time, window_steps)
-            charged += charged_steps * charged / window_steps
+            step_time += charged_steps * step_time / window_steps
             charged_steps = 0
             nats = train_nll.item()
             aux_report = getattr(model, "aux_report", None)
@@ -242,8 +250,7 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
                     "lr_scale": eta,
                     "step_ms": step_ms,
                     "steps_per_second": 1000 / step_ms,
-                    "train_seconds": (train_seconds := train_seconds + charged),
-                    "wall_train_seconds": (wall_seconds := wall_seconds + step_time),
+                    "train_seconds": (train_seconds := train_seconds + step_time),
                     "untimed_steps": untimed_steps,
                     "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30,
                     **({aux_report: train_aux.item() / LN2 / train_bytes.item()} if aux_report else {}),

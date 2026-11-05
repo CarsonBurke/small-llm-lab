@@ -239,7 +239,7 @@ def test_engine_runs_a_family_end_to_end(tmp_path: Path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.chdir(root)
     family, args = parse_args(
-        "--family hnet --variant v2_unary --name contract --steps 3 --schedule-steps 10 --val-every 3 "
+        "--family hnet --variant v2_unary --name contract --step-budget 3 --schedule-steps 10 --val-every 3 "
         f"--log-every 1 --rows-per-step 12 --microbatch 12 --results-root {tmp_path}".split()
     )
     assert family.key == get_family("hnet").key
