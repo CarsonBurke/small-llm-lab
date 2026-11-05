@@ -180,6 +180,9 @@ def run(family: PretrainFamily, args: argparse.Namespace) -> dict:
             virtual = min(int(elapsed * args.schedule_steps), args.schedule_steps - 1)
             eta = set_schedule(optimizers, virtual, args.schedule_steps, args.warmup_fraction)
         inputs, targets = plan.stream.next_batch()
+        # A window logs the stats of its last step, and they cost eager ops. A
+        # budgeted run's final partial window has none; its validation does.
+        model.collect_stats = (step + 1) % args.log_every == 0
         for micro in range(accum):
             rows = slice(micro * args.microbatch, (micro + 1) * args.microbatch)
             with torch.autocast("cuda", dtype=torch.bfloat16):

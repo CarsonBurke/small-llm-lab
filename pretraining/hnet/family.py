@@ -187,8 +187,6 @@ class HNetFamily:
         args.seq_len = args.seq_len or 8192
         args.rows_per_step = args.rows_per_step or 216
         args.microbatch = args.microbatch or 12
-        if args.time_components:
-            raise SystemExit("hnet has no component timing: its parts run at dynamic lengths; read step_ms and the capacities")
 
     def config(self, args: argparse.Namespace) -> HNetConfig:
         config = replace(VARIANTS[args.variant], seq_len=args.seq_len)
@@ -259,5 +257,55 @@ class HNetFamily:
     def flops_per_atom(self, model: HNet, config: HNetConfig) -> dict[str, float]:
         return flops_per_byte(model)
 
-    def component_timing(self, model: HNet, inputs: Tensor, targets: Tensor) -> dict:
-        return {}
+    def component_timing(self, model: HNet, inputs: Tensor, targets: Tensor, repeats: int = 5) -> dict:
+        """Forward+backward milliseconds of each compiled part, replayed on the
+        arguments and at the capacities this microbatch really gave it, and of the
+        whole microbatch; `ms_other` is what no part accounts for."""
+
+        def timed(fn) -> float:
+            for _ in range(2):
+                fn()
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(repeats):
+                fn()
+            end.record()
+            torch.cuda.synchronize()
+            return start.elapsed_time(end) / repeats
+
+        def whole() -> None:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                nll, aux = model(inputs, targets)
+            (nll.sum() + model.aux_scale * aux.sum()).backward()
+
+        def replay(fn, args) -> None:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = fn(*args)
+            outs = out if isinstance(out, tuple) else (out,)
+            sum(o.float().square().mean() for o in outs if isinstance(o, Tensor) and o.requires_grad).backward()
+
+        calls: dict[tuple, tuple] = {}
+        part = model.part
+
+        def recording(key: tuple, length: int, default):
+            fn = part(key, length, default)
+
+            def run(*args):
+                # Keeping each argument's requires_grad keeps the replay on the same graph.
+                calls[key] = (fn, tuple(a.detach().requires_grad_(a.requires_grad) if isinstance(a, Tensor) else a for a in args))
+                return fn(*args)
+
+            return run
+
+        collect_stats = model.collect_stats
+        model.collect_stats = False
+        model.part = recording
+        try:
+            whole()
+        finally:
+            del model.part
+        total = timed(whole)
+        out = {"ms_" + "_".join(map(str, key)): timed(lambda: replay(*call)) for key, call in calls.items()}
+        model.collect_stats = collect_stats
+        model.zero_grad(set_to_none=True)
+        return {"ms_total": total, "ms_other": total - sum(out.values()), **out}

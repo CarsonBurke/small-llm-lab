@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from pretraining.hnet.family import HNetFamily
 from pretraining.hnet.model import HNetConfig, MainConfig, StageConfig, build_model, capacity_grid, initialize
 from pretraining.hnet.variants import VARIANTS
 
@@ -155,6 +156,30 @@ def test_every_part_compiles_and_gradients_reach_the_routers():
     grads = [p.grad for p in model.parameters()]
     assert all(g is not None and g.isfinite().all() for g in grads if g is not None)
     assert sum(g is None for g in grads) == 0
+
+
+def test_component_timing_covers_every_part_without_leaving_a_trace():
+    model = model_for(dataclasses.replace(VARIANTS["v2_unary"], seq_len=1024))
+    model.compile_parts()
+    x = y = torch.randint(0, 256, (2, 1024), device="cuda")
+    timing = HNetFamily().component_timing(model, x, y)
+    assert {"ms_embed", "ms_encoder_0", "ms_decoder_0", "ms_merge_0", "ms_main", "ms_readout", "ms_total"} <= timing.keys()
+    assert all(value > 0 for key, value in timing.items() if key != "ms_other")
+    assert "part" not in vars(model) and model.collect_stats
+    assert all(p.grad is None for p in model.parameters())
+
+
+def test_stats_are_only_collected_when_asked():
+    model = model_for(dataclasses.replace(VARIANTS["v2_unary"], seq_len=1024))
+    x = y = torch.randint(0, 256, (2, 1024), device="cuda")
+    model.collect_stats = False
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        model(x, y)
+    assert model.last_stats == {}
+    model.collect_stats = True
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        model(x, y)
+    assert model.last_stats
 
 
 def test_walking_the_capacity_grid_stays_compiled():

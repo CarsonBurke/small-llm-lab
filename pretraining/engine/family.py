@@ -52,7 +52,8 @@ class PretrainFamily(Protocol):
     def build(self, config: Any) -> nn.Module:
         """A model whose ``(inputs, targets)`` call returns per-position NLL
         in nats and an optional per-position auxiliary loss, and which has
-        ``aux_scale`` and ``last_stats``."""
+        ``aux_scale`` and ``last_stats``. The engine sets ``collect_stats`` before
+        each step, and a model may skip ``last_stats`` when it is false."""
 
     def initialize(self, model: nn.Module, seed: int) -> None: ...
 

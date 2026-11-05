@@ -55,6 +55,7 @@ source, so read them as this repository's model rather than as H-Net.
   grid with one `.item()` host sync per stage. Compiling is off the clock, but a
   step that compiled costs the mean timed step, so dynamic shapes buy no free
   training. Exceeding dynamo's recompile limit is an error, not an eager fallback.
+  `scripts/profile_hnet.py` and `--time-components` report per-part cost.
 - **Post-training.** None. `families.get_family("hnet").posttrain()` raises
   `UnsupportedStage`, see `docs/families.md`.
 

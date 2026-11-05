@@ -536,6 +536,7 @@ class HNet(nn.Module):
         self.aux_scale = config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
         self.last_stats: dict[str, Tensor] = {}
+        self.collect_stats = True  # the engine clears this on steps it will not log
         self.last_trace: list[StageTrace] = []
         self.masks: dict[tuple[int, int], BlockMask] = {}
         self.compiled: dict[object, object] = {}
@@ -670,7 +671,7 @@ class HNet(nn.Module):
         x = self.part(("embed",), T, self.embed)(inputs)
         out, rate = self.run_stage(0, x, valid, ablate_global, boundaries)
         nll = self.part(("readout",), T, self.readout)(out, targets)
-        self.last_stats = self.stats(rate)
+        self.last_stats = self.stats(rate) if self.collect_stats else {}
         return nll, rate * valid
 
     @torch.no_grad()
