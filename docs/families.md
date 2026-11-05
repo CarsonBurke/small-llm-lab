@@ -76,8 +76,8 @@ That keeps old experiments readable, and this repository's standalone trainers
 under `pretraining/nanogpt_mini/` work that way. For new families it would copy
 one protocol many times over, so comparisons would drift apart: a matched clock
 is the point of the 600 s protocol, and it should have one implementation. That
-clock (`engine/clock.py`) charges a window far above the run's median step at 1.15
-times the median, because work outside the queue can slow a stretch of steps.
+clock (`engine/clock.py`) charges a window at most slightly above the run's fastest
+recent windows, because work outside the queue can slow stretches of steps.
 Reproducing old code is the snapshot's job.
 
 ## The worktree era
