@@ -171,7 +171,7 @@ Differences from 16153:
 **Reading rule, clean dev prompts only.**
 - G: real own minus real gates zeroed. Closing gates on co-adapted weights can lower zeroed, so G alone can overstate.
 - D: real own minus scrambled own, paired per row. This is the matched control: same recipe, same restricted pool, and a same-module foreign block.
-- Bars apply to the lower CI of min(G, D). At n 628 a paired CI is about 2.5 pp either side.
+- The conservative summary is the lower CI of min(G, D). At n 628 a paired CI is about 2.5 pp either side.
 - Instrument: `block_decodes` at least .9, else nothing below is read. The trained encoder may move this.
 
 The forecast rows registered before running (below +5, +5 to +20, above +20 on that lower CI) were the lead's forecasts only. They are not policy and not a pass or fail for any future work, and this document no longer uses them as a rule.
