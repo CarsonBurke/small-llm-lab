@@ -1,7 +1,7 @@
 """Streams and validation sets for byte/token comparisons on identical text.
 
-Training: the byte corpus ``bd_mathglm_v6_bytes_2k`` and its GPT-2 view
-``bd_mathglm_v6_gpt2_2k_v4`` hold the same documents in the same order, so a
+Training: the byte corpus ``bd_mathglm_v7_bytes_2k`` and its GPT-2 view
+``bd_mathglm_v7_gpt2_2k`` hold the same documents in the same order, so a
 contiguous stream from the start of each consumes the same text per step to
 within the bytes-per-token ratio.
 
@@ -28,8 +28,8 @@ from torch import Tensor
 
 MAGIC = 20240520
 HEADER_BYTES = 256 * 4
-BYTE_DATA = Path("data/datasets/bd_mathglm_v6_bytes_2k")
-GPT2_DATA = Path("data/datasets/bd_mathglm_v6_gpt2_2k_v4")
+BYTE_DATA = Path("data/datasets/bd_mathglm_v7_bytes_2k")
+GPT2_DATA = Path("data/datasets/bd_mathglm_v7_gpt2_2k")
 GPT2_BYTE_LUT = Path("data/tokenizers/gpt2_byte_lut.pt")
 REFERENCE_VAL_TOKENS = 2_097_152
 BYTE_EOT = 256
