@@ -1,13 +1,57 @@
 # Flow matching: requested versus built, and what to do next
 
-2026-11-04. No GPU job was run for this document and no sealed outcome was newly read for a decision. New numbers come from CPU reads of saved arrays and panels. Two independent reviews corrected the first draft; section 6 lists what changed. One seed throughout; CIs cover prompts only.
+2026-11-04. Sections 1-6 are the pre-run analysis, kept for its evidence; section 0 is what was measured and takes precedence where they differ. No sealed outcome was newly read for a decision. One seed throughout; CIs cover prompts only.
 
-## 1. Conclusion
+## 0. RL1 result and where it leaves the work
+
+**A bounded reader diagnostic, contaminated by design.** Not an accuracy result, not evidence about flow, and the checkpoints are not for deployment. One seed, 1000 iterations per arm, dev only, no sealed read. Jobs 17742 and 17862 (train), 17859 and 17863 (reads), 17744 (asked). Block 0 holds the expression's final reduction, never its result.
+
+| On 628 clean dev expression prompts | Accuracy |
+|---|---|
+| Real block | .0796 |
+| Same weights, gates zeroed | .0382 |
+| Same weights, another prompt's block | .0303 |
+| Scrambled arm, trained on foreign blocks | .0605 |
+| Scrambled arm, gates zeroed | .0573 |
+| T0@2000 asked the final step | .0382 |
+| T0@2000 on the full expression | .0462 |
+
+| Paired difference | pp | 95% CI |
+|---|---|---|
+| Real minus trained scrambled | +1.91 | -.32, +4.14 |
+| Real minus gates zeroed | +4.14 | +2.07, +6.21 |
+| Real minus foreign block, same weights | +4.94 | +2.55, +7.32 |
+| Real zeroed minus scrambled zeroed | -1.91 | -3.82, 0 |
+
+Validity: `block_decodes` 1.0; step 0 matches T0 in both arms (clean .0462, other modules .3016); `latent_jepa` is identical across the two snapshots. Gate telemetry came back empty, so opening is inferred from the accuracy gap.
+
+What this supports:
+- The reader responds to the true block on the same weights.
+- Against the matched arm, the content's value at 1000 iterations is not separated from zero. The upper limit still admits about +4 pp.
+- Within-weights gaps overstate value, since the real arm's closed-gate accuracy sits below the scrambled arm's.
+
+What it does not support:
+- **It is not a proof that content generation is useless.** The real arm was still rising: clean .0446, .0557, .0685, .0812 at +250 to +1000, against scrambled .0446, .0494, .0430, .0605. One short run on one budget cannot separate slow from unusable.
+- It says nothing about a flow, since no flow ran. It tests one kind of content, the final reduction, on 3 of 18 modules.
+- Expression-only training damaged other modules (.3016 to .126 real, .189 scrambled). That is a cost of this control's restricted pool, and it also means these arms are not a recipe to continue.
+
+My first summary said RL1 "removes the case" for a generator. That was too strong. FM11 is not ruled out; there is simply no measured content for it to target yet, so it does not come next.
+
+**Inference, not a test:** with only one operation left the reader reaches .08 while a gold-answer block is copied to .95 (16153), and asking the step directly gets .038. So computing the step looks like the limit on this reading.
+
+### Next test: can this model learn to compute at all?
+
+The primitive CE diagnostic (section 4, PC1), dev only. It teaches K=0 small-integer cells and verified steps with a mixed batch, keeping plan rows so other modules stay trained, and it reads cells whose normal form was held out.
+
+How it advances learned-latent think100 and no-VAE flow: think100 and a flow both need thoughts holding something the model computed, and a no-VAE flow's targets are encoder latents of content the model can reach. Nothing on record shows this model can learn held-out arithmetic under any loss. If held cells rise, computed content is reachable, and the next questions are writer and flow questions. If they stay flat while trained cells rise, that points to lookup at this rate and mix, and any thought content would need a different source. A flat result cannot indict the base, since one rate and mix do not separate rate from loss.
+
+Its checkpoint is a capability read, not a deployment candidate. It changes no deployed target and no base, and those remain separate choices for discussion.
+
+## 1. Conclusion, pre-run
 
 - FM2-FM10 did not test the requested idea. No flow was trained in closed loop, no head generated thought content, and nothing was tried with a reader that co-trained on a generator.
 - Do not rerun FM10. It cannot change the decision.
-- Before building any flow, answer one question that the record has not: **can a reader use non-answer content at all?** The channel test (16153) held the gold answer, so it showed copying.
-- The next test is RL1 (section 4). It has code and exact commands, costs about 15 minutes of queue time, and is not queued.
+- The channel test (16153) held the gold answer, so it showed copying. RL1 was built to ask whether non-answer content helps.
 - An independent literature pass found no flow-specific mechanism that clears the bar here. Flow has no measured reason to beat a mean on this line yet. That does not refute it: no flow has had a chance.
 
 ## 2. Requested versus built
@@ -72,7 +116,7 @@ Reading: think100 loses from interface damage (fixable) and has no content worth
 
 ## 4. Recommendation
 
-### RL1: reader on the final reduction (ready, not queued)
+### RL1: reader on the final reduction (done, section 0)
 
 **Question.** Can a reader use the best non-answer content a thought could hold? Block 0 holds the expression's last step, such as `35 - 2`, with operands computed and the result never written.
 
@@ -80,7 +124,7 @@ Reading: think100 loses from interface damage (fixable) and has no content worth
 
 **Contaminated by design: a control, never an accuracy result.** It uses parser content only as a test instrument, as 16153 did, so it needs no decision on supervised targets. It reads dev only.
 
-**Code.** Branch `ljepa-reader-laststep-20261104`, worktree `.worktrees/ljepa-reader-laststep-20261104`, uncommitted.
+**Code.** On main since the worktree consolidation (356fa26); original tip at tag `archive/ljepa-reader-laststep-20261104`.
 - `drafts.py`: `last_step`, `step_leaks`, `OracleDraftEnv(content="last_step" or "last_step_foreign")`, which trains on verified expression prompts only.
 - `rl.py`: `--oracle-content`, `--no-sealed-bench`.
 - `draft_gate_read.py`: `--splits`, `--modules`, foreign blocks that are other prompts' reductions, leak-free reads, per-row output and `block_decodes`.
@@ -89,7 +133,7 @@ Reading: think100 loses from interface damage (fixable) and has no content worth
 
 **Panel, CPU-verified.** 768 dev expression prompts; 140 show the answer as an operand up to sign, leaving 628 clean. T0@2000 direct on clean is .0462. Every step fits the block by token count (longest 15 of 18) and decodes back at the encode level.
 
-**Three jobs (exact). Do not submit while mlq is paused.** `R` is `/home/marvin/Documents/repositories/parameter-golf`, `W` is `$R/.worktrees/ljepa-reader-laststep-20261104`; expand both. Shared recipe, identical to 16153 except as noted below:
+**Three jobs (exact). Do not submit while mlq is paused.** `R` is `/home/marvin/Documents/repositories/parameter-golf`; expand it, and submit from there so each job runs from a read-only source snapshot. Shared recipe, identical to 16153 except as noted below:
 
 ```bash
 T0=$R/postraining/runs/ljepa_rl_think0_latent_clip_nokl_lr1e-5_std0.10_enc_dec_marginal_maxrl_group_nocritic_normuon_mwarm_6000_v1_20261030
@@ -105,15 +149,15 @@ RECIPE="--prompts 128 --group 1 --noise-free-answers 16 --actor-gradient direct 
   --oracle-first-draft --no-sealed-bench"
 for arm in last_step last_step_foreign; do
   D=$R/postraining/runs/ljepa_rl_think100_drafts5x18_gated_oracle_${arm}_t0init_actordirect_128x1_1000_v1_20261104
-  mlq submit --name pg-rl1-$arm --cwd $W --max-parallel-runs 1 --time-limit 15m -- \
-    $R/.venv/bin/python -m postraining.latent_jepa.rl --run-dir $D --tensorboard $D/tensorboard $RECIPE --oracle-content $arm
+  .venv/bin/python scripts/snapshot_submit.py --name pg-rl1-$arm --max-parallel-runs 1 --time-limit 15m -- \
+    .venv/bin/python -m postraining.latent_jepa.rl --run-dir $D --tensorboard $D/tensorboard $RECIPE --oracle-content $arm
 done
-mlq submit --name pg-rl1-read --cwd $W --max-parallel-runs 1 --time-limit 15m --after-success <job1> --after-success <job2> -- \
-  $R/.venv/bin/python -m postraining.latent_jepa.draft_gate_read --out $R/postraining/runs/ljepa_draft_gate_read_laststep_v1_20261104 --pretrain $PRE \
+.venv/bin/python scripts/snapshot_submit.py --name pg-rl1-read --max-parallel-runs 1 --time-limit 15m --after-success <job1> --after-success <job2> -- \
+  .venv/bin/python -m postraining.latent_jepa.draft_gate_read --out $R/postraining/runs/ljepa_draft_gate_read_laststep_v1_20261104 --pretrain $PRE \
   --checkpoint real=<job1 run>/final.pt --checkpoint scrambled=<job2 run>/final.pt \
   --splits dev --modules arithmetic__add_sub_multiple arithmetic__mixed arithmetic__mul_div_multiple
-mlq submit --name pg-rl1-ask --cwd $W --max-parallel-runs 1 --time-limit 15m -- \
-  $R/.venv/bin/python -m postraining.latent_jepa.last_step_ask --out $R/postraining/runs/ljepa_last_step_ask_v1_20261104 --pretrain $PRE \
+.venv/bin/python scripts/snapshot_submit.py --name pg-rl1-ask --max-parallel-runs 1 --time-limit 15m -- \
+  .venv/bin/python -m postraining.latent_jepa.last_step_ask --out $R/postraining/runs/ljepa_last_step_ask_v1_20261104 --pretrain $PRE \
   --checkpoint $T0/milestone_iter2000.pt --outcomes $T0/outcomes_dev_iter2000.jsonl
 ```
 
@@ -122,7 +166,7 @@ Differences from 16153:
 - The plan: `--plan-start 1000 --plan-prefix 768000` is dropped because the restricted pool is 354,360 rows, so the plan is a fresh pass. Those prompts can overlap T0's training, which does not bear on a contaminated control.
 - Thought rows still start from the full pool's mean length, so they match 16153.
 
-16153 took under 5 minutes. Total here is about 15 minutes of queue time, under 15 per job. `--time-limit` and `--after-success` are confirmed against `mlq submit --help`. None of this has run on the GPU.
+16153 took under 5 minutes. As run, staged: the real arm, its read and the asked floor first, then the scrambled arm once the real arm showed a gain. `--checkpoint` must be `milestone_iter1000.pt`: `final.pt` stores weights under `model`, which is why read 17743 failed and 17859 replaced it.
 
 **Reading rule, clean dev prompts only.**
 - G: real own minus real gates zeroed. Closing gates on co-adapted weights can lower zeroed, so G alone can overstate.
@@ -130,36 +174,30 @@ Differences from 16153:
 - Bars apply to the lower CI of min(G, D). At n 628 a paired CI is about 2.5 pp either side.
 - Instrument: `block_decodes` at least .9, else nothing below is read. The trained encoder may move this.
 
-| Lower CI of min(G, D) | Reading | Next | Forecast |
-|---|---|---|---|
-| Below +5 pp, or real own not above asked | Perfect final-step content is worth no more than asking the step | Generator targets on this line unjustified. PC1, then the base decision | 50% |
-| +5 to +20 pp | Reader adds something, at about primitive level | PC1; no generator yet | 42% |
-| At least +20 pp | A reader can compute from intermediates | FM11, then a reliability arm with the policy's own wrong steps as foils | 8% |
+The forecast rows registered before running (below +5, +5 to +20, above +20 on that lower CI) were the lead's forecasts only. They are not policy and not a pass or fail for any future work, and this document no longer uses them as a rule.
 
-"Asked" is `last_step_ask`'s clean rate: T0@2000 asked the final reduction directly, the floor reading must beat. It is unmatched, since the reader has trained on expression prompts while T0 has not, so a win over it is necessary, not sufficient.
-
-The +20 bar is a judgement, not a derivation. Its anchor: expressions are 3 of 18 modules, so +20 is +3.3 pp overall at perfect content, against best K=100's dev gap of 4.97. A real generator's content will be worse than perfect, so less cannot fund one.
+"Asked" is `last_step_ask`'s clean rate: T0@2000 asked the final reduction directly. It is unmatched, since the reader has trained on expression prompts while T0 has not.
 
 Most likely failures:
 - Gates stay shut in 1000 iterations because nothing is copyable. Then the read does not separate "unusable" from "slow"; check gate g and the Adam ratio before concluding.
 - A pass comes from lookup on small operands. `rows_real_dev.jsonl` allows splitting by held normal form before calling it computation.
 
-### PC1: primitive CE gate (second, conditional)
+### PC1: primitive CE gate (next, section 0)
 
 Registered 2026-11-02. It asks whether supervised CE can teach held-out small-integer cells. It never ran: 16445 failed at pytest plugin autoload, so 16446 was skipped.
 
-- **Status.** Its 4 CPU tests pass with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. Source is untracked in `.worktrees/ljepa-primitive-ce-20261102`.
-- **Amendment.** It reads sealed in three places, and `chain_ceiling.py:193` adds a fourth. `docs/primitive-ce-dev-only-20261104.patch` removes all of them; tests pass on a scratch copy, not applied to that worktree.
+- **Status.** Its 4 CPU tests pass with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`. Source: `postraining/latent_jepa/primitive_ce.py` on main.
+- **Amendment.** It reads sealed in three places, and `chain_ceiling.py:193` adds a fourth. `docs/primitive-ce-dev-only-20261104.patch` removed all of them, now applied on main; CPU tests pass.
 - **Power without sealed.** Dev has 588 of 768 expression prompts with an unseen step under the hardened holdout (bank rows before fitting). The 74% in the registration is literal per-step coverage, not per-prompt. So dev `some_step_unseen` keeps power, with direct .068. Replace the registered sealed rule and its "both up on sealed" branch with this dev read, registered before running.
 - **Limits.** One rate and mix, so a flat result cannot indict pretraining, per its own registration (rate and loss are not separated). A pass at .5/.3 on single digits is below the chain's need of about .8 on larger operands.
 
-### FM11: first flow with a reachable target (only after RL1's top row, not written)
+### FM11: first flow with a reachable target (not written, waits on content it can target)
 
 Head on the frozen state generating encoder latents of a parser-derived step. Arms: mean; flow at S 1, 2, 5, 24; logit-normal t; guidance tested. The first draft's version could pass with no content, so these are now requirements:
 - Read on normal-form-held-out steps only. 89.2% of dev panel first steps appear literally in train.
 - Must beat a control head on a random code of the parsed operands. A random code already reaches rounded a*b .372 and explains the linear + and - reads.
 - A permuted-target null alone is insufficient.
-- Take the bar from RL1 and the own-foil curve, not a fixed +5 pp. Steps25 lifted emission to .185-.396 and the chain still gave +.65 [-1.56, +2.86].
+- Read it against RL1 and the own-foil curve, not a fixed threshold. Steps25 lifted emission to .185-.396 and the chain still gave +.65 [-1.56, +2.86].
 - Dev first steps are 53% division and 45% fractional, so `*` is barely tested. Report this.
 - Coverage is 3 of 18 modules. Any larger claim needs a content source for the rest.
 
@@ -175,11 +213,10 @@ FM10 rerun; more tilt reads or slot tables; bank growth; answer-side flow (FM0: 
 ## 5. What needs the user
 
 1. **Are parser or verified targets acceptable as a deployed thought content source?** RL1 does not need an answer. FM11 and the train-only head do. FM_STATUS treated supervised targets as out of scope, and all of FLaRe's stage 1 value rests on them.
-2. **Priority.** The user put flow ahead of primitive work (NOTES, 2026-11-02). This plan runs RL1 first and FM11 only if RL1 clears its top row, and I forecast that at 10%. If flow should go first regardless, FM_STATUS's unexplored legal families (coupling head, ReinFlow chain, joint block law) would need review, and they would lack a content source.
+2. **Priority.** The user put flow ahead of primitive work (NOTES, 2026-11-02). The primitive read comes next because flow needs reachable content, and it does not replace the flow goal.
 3. **Is the base decision open?** If RL1 and PC1 both read flat, the blocker is the base at this size and data. `kda8_sft_omi2_drills_e1` has working add and sub (.81-.98), probe .516 and verified CoT data. It is the natural FLaRe base, but it is outside the L-JEPA line and has no encoder latents. That is a change of line.
 4. **Is a short parallel block acceptable as "think100"?** FLaRe's cost-effective form is short and parallel, about 2S passes. It has no trajectory, but it drops 100-step sequential history, which earlier direction wanted retained.
 5. **The one-hop VJP or one-pass block gradient.** Prior notes call this the user's call (`ASSESS_TPC_RTRL.md:151`, .0045 s against BPTT .25-.34 s). I don't recommend asking: FLaRe's 1-step rollout gives 56.3/60.7 against stage 1's 55.3/61.3, within noise.
-6. **Unpausing.** mlq is paused and shared. RL1 waits until that lifts.
 
 ## 6. Corrections from review of the first draft
 
