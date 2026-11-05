@@ -239,7 +239,7 @@ def think_rollout(model, decoder, episodes, *, slots: int, max_answer: int, hori
         room = (model.cfg.max_len - last - 1).clamp(max=max_answer)
         if horizon is not None and bool(((horizon < 1) | (horizon > room)).any()):
             raise ValueError("each row's horizon is within its room")
-        steps = _answer_steps(positions, model.cfg.max_len, max_answer)
+        steps = _answer_steps([len(p) for p in base], model.cfg.max_len, max_answer)
         answer_means = torch.zeros(rows, steps, k, device=device)
         out = torch.full((rows, steps), vocab.pad, dtype=torch.long, device=device)
         valid = torch.zeros(rows, steps, dtype=torch.bool, device=device)

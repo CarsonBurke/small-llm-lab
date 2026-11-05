@@ -34,13 +34,16 @@ BUDGET, UPDATES = 7.0, 4
 
 
 class FakeTime:
-    """``time`` for ``rl``: each ``perf_counter`` read advances one second."""
+    """``time`` for ``rl``: each ``perf_counter`` read advances one second; ``process_time`` reads without advancing."""
 
     def __init__(self):
         self.now = 0.0
 
     def perf_counter(self) -> float:
         self.now += 1.0
+        return self.now
+
+    def process_time(self) -> float:
         return self.now
 
 

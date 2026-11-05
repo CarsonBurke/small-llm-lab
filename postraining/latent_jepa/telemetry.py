@@ -135,9 +135,12 @@ def host_stage(record: dict, name: str, every: float = .1):
 
 def host_budget(threads: int = 2) -> dict:
     """Binds torch's pools (call before its first parallel work), then returns the budget this process runs under: thread
-    settings, and its cgroup's CPU limits, so a temporary queue cap reads with the timings it shaped."""
+    settings, and its cgroup's CPU limits, so a temporary queue cap reads with the timings it shaped. Torch's inter-op size
+    is set once per process and fails afterwards, so a later call in the process (a second ``main``) asks only for a size
+    it does not already have: one the pool cannot take still fails."""
     torch.set_num_threads(threads)
-    torch.set_num_interop_threads(threads)
+    if torch.get_num_interop_threads() != threads:
+        torch.set_num_interop_threads(threads)
     budget = {"torch_intra": torch.get_num_threads(), "torch_interop": torch.get_num_interop_threads(), "cpus": os.cpu_count(),
               **{name: os.environ.get(name) for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}}
     with open("/proc/self/cgroup") as f:

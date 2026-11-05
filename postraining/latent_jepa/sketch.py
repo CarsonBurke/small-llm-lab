@@ -27,6 +27,11 @@ import triton.language as tl
 from torch import Tensor
 from torch.library import triton_op, wrap_triton
 
+from pretraining.nanogpt_mini.triton_op_cache import key_compile_caches_on_source
+
+# The cache key omits the op's Python body; key it on this file instead.
+key_compile_caches_on_source(__name__, __file__)
+
 BLOCK_M = 128
 NUM_WARPS = 4
 # Row splits per (population, column block): enough programs to fill the

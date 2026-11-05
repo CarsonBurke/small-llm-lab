@@ -11,6 +11,7 @@ into ``torch.compiler.config.cache_key_tag``.
 
 import hashlib
 import importlib
+import os
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,9 @@ import torch
 REPO = Path(__file__).resolve().parents[2]
 
 triton_library = pytest.importorskip("torch._library.triton")
+
+# Run directories hold byte copies of these modules in their source snapshots.
+NOT_SOURCE = {"tests", "runs", "minicpm5_runs"}
 
 MODULE_OPS = {
     "postraining.decode_attention": {
@@ -38,20 +42,36 @@ MODULE_OPS = {
     "postraining.fast_inference": {
         "parameter_golf::w8a16_linear": {"_w8a16_linear_kernel"},
     },
+    "postraining.latent_jepa.linear_ce": {
+        "latent_jepa::linear_ce": {"_fwd"},
+        "latent_jepa::linear_ce_backward": {"_bwd_x", "_bwd_w"},
+    },
+    "postraining.latent_jepa.lookup": {
+        "latent_jepa::lookup_backward": {"_segment_sums", "_block_sums"},
+    },
+    "postraining.latent_jepa.sketch": {
+        "latent_jepa::sketch": {"_sketch_fwd"},
+        "latent_jepa::sketch_backward": {"_sketch_bwd"},
+    },
     "pretraining.nanogpt_mini.kda_decode_kernel": {
         "nanogpt_kda::decode_step": {"_kda_decode_step_kernel"},
     },
 }
 
 
+def source_modules():
+    for root in ("postraining", "pretraining"):
+        for directory, children, files in os.walk(REPO / root):
+            children[:] = [child for child in children if child not in NOT_SOURCE]
+            yield from (Path(directory) / name for name in files if name.endswith(".py"))
+
+
 def test_every_repository_triton_op_module_is_covered():
     """A new op module must join MODULE_OPS and key the caches on itself."""
     defining = {
         ".".join(path.relative_to(REPO).with_suffix("").parts)
-        for root in ("postraining", "pretraining")
-        for path in (REPO / root).rglob("*.py")
-        if "tests" not in path.parts
-        and "triton_op(" in path.read_text(encoding="utf-8")
+        for path in source_modules()
+        if "triton_op(" in path.read_text(encoding="utf-8")
     }
     assert defining == set(MODULE_OPS)
 

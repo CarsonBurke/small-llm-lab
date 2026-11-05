@@ -18,7 +18,7 @@ def text_env(vocab=None):
     env.vocab = vocab or Bytes()
     env.max_answer = 32
     env.corpus = SimpleNamespace(seq_len=128, slots=0)
-    env.think, env.slots = 0, 0
+    env.think, env.slots, env.think_positions = 0, 0, 0
     return env
 
 

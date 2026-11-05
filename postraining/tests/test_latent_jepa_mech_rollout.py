@@ -7,6 +7,9 @@ import pytest
 import torch
 
 from postraining.latent_jepa import mech_rollout as MR
+from postraining.latent_jepa.env import TextEnv
+from postraining.tests.test_latent_jepa_rl import PROMPTS, latent_model
+from postraining.tests.test_latent_jepa_text import corpus, fake_corpus
 
 SLOTS = 3
 
@@ -93,3 +96,16 @@ def test_plans_validate():
         MR.PathPlan("kv_all", (3,), torch.zeros(1, SLOTS, 4))  # the donor lacks slot 3
     with pytest.raises(ValueError):
         MR.PathPlan("bogus")
+
+
+def test_think_rollout_with_no_intervention_is_the_deterministic_run(tmp_path):
+    """The check every causal job fails closed on, against the rollout as it is now (a random model, on the CPU)."""
+    panel, slots = PROMPTS, 3
+    model, decoder = latent_model()
+    model.eval()
+    env = TextEnv(corpus(fake_corpus(tmp_path / "c"), slots=0), max_answer=6, think=slots)
+    det = env.rollout(model, decoder, panel)
+    out = MR.think_rollout(model, decoder, panel, slots=slots, max_answer=env.max_answer)
+    assert out["answers"] == det.answers
+    assert torch.equal(out["tokens"], det.tokens)
+    torch.testing.assert_close(out["thought_means"], det.think_means, atol=1e-4, rtol=0)

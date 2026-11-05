@@ -5,6 +5,8 @@ their eager originals (kept here as references) exactly."""
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -235,3 +237,24 @@ def test_answer_steps_rejects_a_rollout_without_steps():
     assert _answer_steps([3, 5], 8, 10) == 5
     with pytest.raises(ValueError, match="at least one answer step"):
         _answer_steps([3, 5], 8, 0)
+
+
+def in_fresh_process(body: str) -> subprocess.CompletedProcess:
+    """Torch's inter-op size is process-wide and set once, so each case needs its own process."""
+    code = "import torch\nfrom postraining.latent_jepa.telemetry import host_budget\n" + body
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+
+
+def test_host_budget_binds_the_pools_and_a_second_call_in_the_process_keeps_them():
+    done = in_fresh_process("for _ in range(2):\n"
+                            "    b = host_budget(3)\n"
+                            "    assert (b['torch_intra'], b['torch_interop']) == (3, 3), b\n"
+                            "assert torch.get_num_interop_threads() == 3\n")
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("before", ["host_budget(3)", "torch.set_num_interop_threads(3)"], ids=["budget", "set"])
+def test_host_budget_fails_on_a_pool_it_cannot_bind(before):
+    """A process whose inter-op pool already has another size cannot run under this budget."""
+    done = in_fresh_process(f"{before}\nassert torch.get_num_interop_threads() != 4\nhost_budget(4)\n")
+    assert done.returncode != 0 and "cannot set number of interop threads" in done.stderr, done.stderr

@@ -21,6 +21,11 @@ import triton.language as tl
 from torch import Tensor
 from torch.library import triton_op, wrap_triton
 
+from pretraining.nanogpt_mini.triton_op_cache import key_compile_caches_on_source
+
+# The cache key omits the op's Python body; key it on this file instead.
+key_compile_caches_on_source(__name__, __file__)
+
 BLOCK_V = 16
 BLOCK_N = 64
 SEGMENT = 2048
