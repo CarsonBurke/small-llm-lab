@@ -75,7 +75,9 @@ travels in the checkpoint header. Change a family's semantics by bumping its
 That keeps old experiments readable, and this repository's standalone trainers
 under `pretraining/nanogpt_mini/` work that way. For new families it would copy
 one protocol many times over, so comparisons would drift apart: a matched clock
-is the point of the 600 s protocol, and it should have one implementation.
+is the point of the 600 s protocol, and it should have one implementation. That
+clock (`engine/clock.py`) charges a window far above the run's median step at 1.15
+times the median, because work outside the queue can slow a stretch of steps.
 Reproducing old code is the snapshot's job.
 
 ## The worktree era
