@@ -144,6 +144,9 @@ VARIANTS: dict[str, HNetConfig] = {
     # holds compute at the budget, so read FLOPs with BPB.
     "m1t1_matched_ceiling": replace(M1T1_MATCHED, ratio_form="ceiling"),
     "m1t1_matched_weak": replace(M1T1_MATCHED, ratio_weight=0.003),
+    # Diagnostic of the gap map's reading, that what is missing is lexical: a table
+    # that fills the control's 64M parameters, at no FLOPs.
+    "m1t1_matched_memory15": replace(_memory(M1T1_MATCHED), memory_bits=15),
     "m1t1_attn_pool": replace(M1T1, pool="attn"),
     "m1t1_project": _project(M1T1),
     "m1t1_own_router": _own_router(M1T1),
