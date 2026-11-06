@@ -15,7 +15,7 @@ from pretraining.engine.bytes import BYTE_CLASSES, CONTEXT_BINS, byte_classes, r
 from pretraining.engine.family import DataPlan, Partition
 from pretraining.engine import data as hdata
 from pretraining.engine.layers import BYTE_EOT
-from pretraining.hnet.context import router_context
+from pretraining.hnet.context import chunk_probe, router_context
 from pretraining.hnet.model import (
     Chunks,
     HNet,
@@ -258,6 +258,7 @@ class HNetFamily:
     def evaluate(self, compiled, model: HNet, panels: Panels, args, diagnostics: bool, final: bool) -> dict:
         micro = args.eval_microbatch
         result = evaluate_panel(compiled, panels.val, micro, diagnostics)
+        result |= chunk_probe(compiled, model, panels.val.inputs, micro)
         if not diagnostics:
             return result
         # A knock-out the decoder never trained with: an upper bound on what

@@ -203,6 +203,25 @@ def test_a_router_with_its_own_stack_learns_through_it_and_its_decisions_do_not_
         assert torch.equal(model.byte_stage_probability(x), before)
 
 
+@pytest.mark.parametrize("variant", ["v2_unary", "v2_unary_attn_2stage_memory"])
+def test_chunk_probe_reads_each_text_at_every_stage_whatever_follows_it(variant):
+    from pretraining.hnet.context import chunk_probe
+    from pretraining.hnet.probe_texts import PROBE_TEXTS
+
+    model = model_for(dataclasses.replace(VARIANTS[variant], seq_len=4096, ngram_buckets=512, memory_bits=VARIANTS[variant].memory_bits and 10))
+    model.compile_parts()
+    model.eval()
+    stages = len(model.stages)
+    fill = torch.randint(0, 256, (6, 4096))
+    first = chunk_probe(model, model, fill, 3)
+    second = chunk_probe(model, model, fill.flip(0), 3)
+    for name, text in PROBE_TEXTS.items():
+        for s in range(stages):
+            assert first[f"chunks_{name}_s{s}"].replace("|", "") == text.replace("|", "").encode("utf8").decode("utf8", "replace")
+            assert first[f"chunks_{name}_s{s}"] == second[f"chunks_{name}_s{s}"]
+            assert first[f"probe_{name}_s{s}_bytes_per_chunk"] > 0
+
+
 @pytest.mark.parametrize("variant", ["v2_unary", "v2_unary_attn_memory"])
 def test_component_timing_covers_every_part_without_leaving_a_trace(variant):
     model = model_for(dataclasses.replace(VARIANTS[variant], seq_len=1024, ngram_buckets=512, memory_bits=VARIANTS[variant].memory_bits and 10))

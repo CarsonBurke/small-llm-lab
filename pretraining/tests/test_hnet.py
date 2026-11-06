@@ -362,6 +362,21 @@ def test_a_stages_guard_comes_from_the_row_alone():
     assert [model.stage_slots(s, 8192) for s in range(2)] == [4096, 2048]
 
 
+def test_chunk_measures_read_chunks_the_way_the_blog_shows_them():
+    from pretraining.hnet.context import chunk_measures, chunk_starts
+
+    text = b"The order is here. The order is"
+    ends = {3, 4, 9, 12, 18, 22, 23, 28}
+    assert b"|".join(chunk_starts(text, ends)) == b"The |o|rder |is |here. |The |o|rder |is"
+    measures = chunk_measures(text, ends)
+    assert measures["bytes_per_chunk"] == len(text) / 9
+    assert measures["multiword"] == 0
+    assert measures["cut_after_space"] == 1
+    assert measures["first_letter_lower"] == 2 / 5 and measures["first_letter_capital"] == 0
+    assert measures["first_letter_first_occurrence"] == 1 / 4 and measures["first_letter_later_occurrence"] == 1 / 3
+    assert chunk_measures(b"a foot walks", {6})["multiword"] == 1 / 2
+
+
 def test_router_context_measures_tell_a_rule_from_context():
     from pretraining.hnet.context import flip_rates, repeat_merging, string_disagreement
 
