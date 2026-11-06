@@ -88,6 +88,7 @@ ROUTERS = ("pair", "unary", "self")
 FIRST = ("forced", "start")
 ALIGNMENTS = ("same", "delayed", "previous")
 POOLS = ("end", "mean", "attn")
+RATE_CONTROLS = ("loss", "threshold")
 DECHUNKS = ("ema", "repeat")
 CONFIDENCES = ("ste", "direct", "none")
 RATIO_FORMS = ("eq10", "two_sided")
@@ -189,6 +190,10 @@ class HNetConfig:
     pool: str = "end"
     dechunk: str = "ema"
     confidence: str = "ste"
+    # How a stage keeps its chunk rate. ``loss``: the ratio loss, which competes
+    # with prediction on the router's weights. ``threshold``: the rate is a budget,
+    # the level the batch's logits must clear, and only prediction trains the router.
+    rate_control: str = "loss"
     ratio_form: str = "eq10"
     ratio_scope: str = "batch"
     ratio_weight: float = 0.03
@@ -213,6 +218,7 @@ class HNetConfig:
             ("pool", self.pool, POOLS),
             ("dechunk", self.dechunk, DECHUNKS),
             ("confidence", self.confidence, CONFIDENCES),
+            ("rate_control", self.rate_control, RATE_CONTROLS),
             ("ratio_form", self.ratio_form, RATIO_FORMS),
             ("ratio_scope", self.ratio_scope, RATIO_SCOPES),
             ("lr_mode", self.lr_mode, LR_MODES),
@@ -224,6 +230,8 @@ class HNetConfig:
             raise ValueError("an H-Net needs at least one chunking stage")
         if self.alignment == "delayed" and self.first != "start":
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
+        if self.rate_control == "threshold" and self.router != "unary":
+            raise ValueError("a threshold moves a classifier's logits; only the unary router has them")
         if self.pool == "attn" and self.alignment != "same":
             raise ValueError("the attention pool reads a chunk's bytes through the route of the 'same' alignment")
         if self.pool != "end" and self.alignment == "previous":
@@ -431,9 +439,13 @@ class UnaryRouter(nn.Module):
         self.target = target
         self.hidden = Linear(dim, dim // 2)
         self.out = Linear(dim // 2, 1)
+        self.register_buffer("threshold", None)
 
     def forward(self, h: Tensor) -> Tensor:
-        p = torch.sigmoid(self.out(self.hidden(h).relu().square()).float().squeeze(-1))
+        logits = self.out(self.hidden(h).relu().square()).float().squeeze(-1)
+        if self.threshold is not None:
+            logits = logits - self.threshold
+        p = torch.sigmoid(logits)
         return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
 
     @torch.no_grad()
@@ -634,6 +646,8 @@ class Stage(nn.Module):
         self.router_encoder = Isotropic(stage.stack, stage.router_encoder) if stage.router_encoder else None
         self.router = ROUTER_TYPES[config.router](stage.dim, stage.target, config.first)
         self.pool = ChunkPool(stage.dim) if config.pool == "attn" else None
+        if config.rate_control == "threshold":
+            self.router.threshold = torch.zeros(())
         project = config.coupling == "project"
         self.merge = Merge(inner_dim if project else stage.dim, config)
         self.decoder = InjectedStack(stage.stack, stage.decoder, inner_dim) if project else Isotropic(stage.stack, stage.decoder)
@@ -672,7 +686,7 @@ class HNet(nn.Module):
         self.memory = StringMemory(config.memory_bits, d0, dims[1]) if config.memory_bits else None
         self.powers: dict[int, Tensor] = {}
         self.head = Linear(d0, BYTE_VOCAB)
-        self.aux_scale = config.ratio_weight
+        self.aux_scale = 0.0 if config.rate_control == "threshold" else config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
         self.last_stats: dict[str, Tensor] = {}
         self.collect_stats = True  # the engine clears this on steps it will not log
@@ -844,6 +858,7 @@ class HNet(nn.Module):
         S = len(self.stages)
         T = inputs.size(1)
         rates: list[list[Tensor]] = [[] for _ in range(S)]
+        levels: list[list[Tensor]] = [[] for _ in range(S)]
         counts = []
         for start in range(0, inputs.size(0), microbatch):
             rows = slice(start, start + microbatch)
@@ -855,6 +870,8 @@ class HNet(nn.Module):
                 h = None if s + 1 == S and stage.router_encoder is not None else self.encode(s, x)
                 p = self.route(s, h, inputs[rows])
                 hard = (p > 0.5) & valid
+                if stage.router.threshold is not None:
+                    levels[s].append(torch.logit(p[valid], eps=1e-6) + stage.router.threshold)
                 elements = valid.sum().clamp(min=1).float()
                 rates[s].append(torch.stack((hard.sum() / elements, torch.where(valid, p, 0).sum().float() / elements, elements)))
                 if s + 1 == S:
@@ -862,6 +879,11 @@ class HNet(nn.Module):
                 else:
                     *_, chunks, x = self.select_chunks(s, h, p, valid, inputs[rows])
                     valid = chunks.valid
+        # This batch's rate is the budget exactly. The next evaluation reads the
+        # level the last batch left, so what it decides depends on no other row.
+        for stage, logits in zip(self.stages, levels):
+            if logits:
+                stage.router.threshold.copy_(torch.quantile(torch.cat(logits), 1 - 1 / stage.config.target))
         order = torch.cat(counts).argsort(stable=True)
         groups = order.split(microbatch)
         if self.config.ratio_scope != "batch":

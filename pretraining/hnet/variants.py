@@ -87,6 +87,8 @@ V2_UNARY = HNetConfig(stages=(BYTE_STAGE_V2,), router="unary", ratio_weight=0.3)
 V2_SELF = replace(V2_UNARY, router="self")  # R2 S1 F1
 M1T1_STAGE = replace(BYTE_STAGE_V2, encoder="k1A1", decoder="A1k1")
 M1T1 = replace(V2_UNARY, stages=(M1T1_STAGE,))
+M1T1_MATCHED = replace(M1T1, stages=(replace(M1T1_STAGE, dim=384, target=3.0),))
+M2T1_MATCHED = replace(M1T1, stages=(replace(M1T1_STAGE, dim=384, encoder="k2A1", decoder="A1k2", target=3.6),))
 V1_ATTN = _attn(replace(V1, lr_mode="uniform"))
 V2_UNARY_ATTN = _attn(V2_UNARY)
 
@@ -125,6 +127,12 @@ VARIANTS: dict[str, HNetConfig] = {
     "v2_unary_k1a1": M1T1,
     "v2_unary_a2": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="A2", decoder="A2"),)),
     # The base these ablate: no n-grams or memory, and M1T1 beat T2 by .09 BPB.
+    # Compute-matched to the BPE control's 71M FLOPs per byte, which is what binds:
+    # width costs FLOPs on every byte, so params stay near 18M of its 64M.
+    "m1t1_matched": M1T1_MATCHED,
+    "m1t1_matched_threshold": replace(M1T1_MATCHED, rate_control="threshold"),
+    "m2t1_matched": M2T1_MATCHED,
+    "m2t1_matched_threshold": replace(M2T1_MATCHED, rate_control="threshold"),
     "m1t1_attn_pool": replace(M1T1, pool="attn"),
     "m1t1_project": _project(M1T1),
     "m1t1_own_router": _own_router(M1T1),

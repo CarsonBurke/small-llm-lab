@@ -187,6 +187,25 @@ def test_mean_pool_averages_each_chunk():
     assert pooled[:2].tolist() == [2.0, 7.0]  # (1+3)/2, (5+7+9)/3
 
 
+def test_threshold_fires_at_the_budget_and_prediction_alone_trains_the_router():
+    config = dataclasses.replace(
+        VARIANTS["m1t1_matched_threshold"], stages=(StageConfig(256, "a1", "a1", 4.0, window=16),), main=MainConfig(dim=256, layout="a1"), seq_len=64
+    )
+    model = build_model(config)
+    initialize(model, 0)
+    router = model.stages[0].router
+    assert "threshold" in dict(model.named_buffers()) or any("threshold" in k for k in model.state_dict())
+    assert model.aux_scale == 0
+    inputs = torch.randint(0, 256, (8, 64))
+    targets = torch.randint(0, 256, (8, 64))
+    with torch.no_grad():
+        router.out.bias.add_(3.0)  # the budget holds wherever the logits drift
+    model.plan_step(inputs, targets, 8)
+    with torch.no_grad():
+        p = model.route(0, model.encode(0, model.embed(inputs)), inputs)
+    assert (p > 0.5).float().mean().item() == pytest.approx(1 / 4, abs=0.01)
+
+
 def test_attention_pool_starts_at_zero_and_reads_only_each_chunks_bytes():
     pool = ChunkPool(1)
     h = torch.tensor([[1.0, 3.0, 5.0, 7.0, 9.0, 11.0]]).unsqueeze(-1)
