@@ -84,14 +84,16 @@ from pretraining.engine.layers import (
     zero_init,
 )
 
-ROUTERS = ("pair", "unary", "self")
+ROUTERS = ("pair", "unary", "self", "stride", "word", "entropy")
+# Fixed rules, to measure what placement is worth; no loss reaches them.
+RULE_ROUTERS = ("stride", "word")
 FIRST = ("forced", "start")
 ALIGNMENTS = ("same", "delayed", "previous")
 POOLS = ("end", "mean", "attn")
 RATE_CONTROLS = ("loss", "threshold")
 DECHUNKS = ("ema", "repeat")
 CONFIDENCES = ("ste", "direct", "none")
-RATIO_FORMS = ("eq10", "two_sided")
+RATIO_FORMS = ("eq10", "two_sided", "ceiling")
 RATIO_SCOPES = ("batch", "row")
 LR_MODES = ("uniform", "eq11", "batch_only")
 COUPLINGS = ("pad", "project")
@@ -177,8 +179,10 @@ class HNetConfig:
     main: MainConfig = field(default_factory=MainConfig)
     seq_len: int = 8192
     # H-Net's cosine of consecutive states (``pair``), an end-of-chunk
-    # classifier on the current state (``unary``), or the cosine of two views
-    # of the current state (``self``).
+    # classifier on the current state (``unary``), the cosine of two views of the
+    # current state (``self``), a chunk every ``target`` bytes (``stride``), a
+    # chunk after each non-word byte (``word``), or a chunk where a head on the
+    # detached state is most uncertain of the next byte (``entropy``).
     router: str = "pair"
     # Before the first chunk: position 0 always fires (``forced``), or it may
     # not and a learned vector stands in for the state (``start``).
@@ -232,6 +236,8 @@ class HNetConfig:
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
         if self.rate_control == "threshold" and self.router != "unary":
             raise ValueError("a threshold moves a classifier's logits; only the unary router has them")
+        if self.router in (*RULE_ROUTERS, "entropy") and (len(self.stages) > 1 or self.stages[0].router_encoder):
+            raise ValueError(f"the {self.router} router decides from the byte stage's own bytes or state")
         if self.pool == "attn" and self.alignment != "same":
             raise ValueError("the attention pool reads a chunk's bytes through the route of the 'same' alignment")
         if self.pool != "end" and self.alignment == "previous":
@@ -488,7 +494,99 @@ class SelfRouter(nn.Module):
         self.g.weight.copy_(crossing.quantile(1 - 1 / self.target) * identity + w)
 
 
-ROUTER_TYPES = {"pair": PairRouter, "unary": UnaryRouter, "self": SelfRouter}
+class StrideRouter(nn.Module):
+    """A chunk every ``target`` bytes, whatever they are."""
+
+    reads_bytes = True
+    threshold = None
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.forced = first == "forced"
+        self.stride = round(target)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        fires = torch.arange(inputs.size(1), device=inputs.device) % self.stride == self.stride - 1
+        p = fires.float().expand(inputs.size(0), -1)
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    def reset(self) -> None:
+        pass
+
+
+class WordRouter(nn.Module):
+    """A chunk after each byte outside ASCII word characters and UTF-8. Its rate is
+    the text's, so ``target`` plays no part."""
+
+    reads_bytes = True
+    threshold = None
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.forced = first == "forced"
+        word = [c >= 128 and c < 256 or chr(c).isascii() and (chr(c).isalnum() or c == 95) for c in range(BYTE_VOCAB)]
+        self.register_buffer("fires", ~torch.tensor(word), persistent=False)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        p = self.fires[inputs].float()
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    def reset(self) -> None:
+        pass
+
+
+class EntropyRouter(nn.Module):
+    """A chunk where the next byte is most uncertain, at the level the batch's
+    entropies must clear to meet the budget: the blog's BLT-like baseline, except
+    that its predictor trains online on the same encoder's state. The state is
+    detached, so the encoder has no second objective, and the decision is hard, so
+    no loss reaches the router through a chunk."""
+
+    reads_bytes = False
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        self.forced = first == "forced"
+        self.target = target
+        self.hidden = Linear(dim, dim)
+        self.out = Linear(dim, BYTE_VOCAB)
+        self.register_buffer("threshold", torch.zeros(()))
+
+    def predict(self, h: Tensor) -> Tensor:
+        return self.out(self.hidden(h.detach()).relu()).float()
+
+    def entropy(self, h: Tensor) -> Tensor:
+        logp = self.predict(h).log_softmax(-1)
+        return -(logp.exp() * logp).sum(-1)
+
+    def loss(self, h: Tensor, inputs: Tensor, valid: Tensor) -> Tensor:
+        """Mean CE of the next byte; the row's last byte has none to predict."""
+        nll = F.cross_entropy(self.predict(h[:, :-1]).flatten(0, 1), inputs[:, 1:].flatten(), reduction="none")
+        scored = valid[:, :-1]
+        return torch.where(scored.flatten(), nll, 0).sum() / scored.sum().clamp(min=1)
+
+    def forward(self, h: Tensor) -> Tensor:
+        p = (self.entropy(h) > self.threshold).float()
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        normal_init(self.hidden.weight)
+        self.hidden.bias.zero_()
+        normal_init(self.out.weight)
+        self.out.bias.zero_()
+        h = calibration_states(self.hidden.weight.size(1), self.out.weight.device)
+        self.threshold.copy_(self.entropy(h).quantile(1 - 1 / self.target))
+
+
+ROUTER_TYPES = {
+    "pair": PairRouter,
+    "unary": UnaryRouter,
+    "self": SelfRouter,
+    "stride": StrideRouter,
+    "word": WordRouter,
+    "entropy": EntropyRouter,
+}
 
 
 @dataclass(frozen=True)
@@ -504,6 +602,8 @@ class BatchRate:
 def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str, batch: BatchRate | None = None) -> Tensor:
     """Paper eq 10, ``N/(N-1) * ((N-1) F G + (1-F)(1-G))`` with F = rate of
     ``p > 0.5`` (no gradient) and G = mean p; or a two-sided ``(N (G - 1/N))**2``.
+    ``ceiling`` is eq 10's gradient on G above the budget and none below it, so
+    under the budget only prediction moves the router.
     ``batch`` takes F and G over the microbatch, ``row`` per row, then means.
 
     With ``batch``, each row's F and G are those of the microbatch it was dealt to.
@@ -515,6 +615,8 @@ def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str, b
             error = target * batch.mean_p - 1
             return (error.square() + 2 * target * error * (g - batch.mean_p)).mean()
         f = batch.fired
+        if form == "ceiling":
+            return (target / (target - 1) * (target * f - 1).clamp(min=0) * g).mean()
         return (target / (target - 1) * ((target - 1) * f * g + (1 - f) * (1 - g))).mean()
     dim = None if scope == "batch" else 1
     n = valid.sum(dim=dim).clamp(min=1).float()
@@ -522,6 +624,8 @@ def ratio_loss(p: Tensor, valid: Tensor, target: float, form: str, scope: str, b
     if form == "two_sided":
         return (target * g - 1).square().mean()
     f = (p.detach() > 0.5).logical_and(valid).sum(dim=dim) / n
+    if form == "ceiling":
+        return (target / (target - 1) * (target * f - 1).clamp(min=0) * g).mean()
     return (target / (target - 1) * ((target - 1) * f * g + (1 - f) * (1 - g))).mean()
 
 
@@ -686,7 +790,9 @@ class HNet(nn.Module):
         self.memory = StringMemory(config.memory_bits, d0, dims[1]) if config.memory_bits else None
         self.powers: dict[int, Tensor] = {}
         self.head = Linear(d0, BYTE_VOCAB)
-        self.aux_scale = 0.0 if config.rate_control == "threshold" else config.ratio_weight
+        # The entropy router's auxiliary is its own head's prediction, whole.
+        rule = config.rate_control == "threshold" or config.router in RULE_ROUTERS
+        self.aux_scale = 1.0 if config.router == "entropy" else 0.0 if rule else config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
         self.last_stats: dict[str, Tensor] = {}
         self.collect_stats = True  # the engine clears this on steps it will not log
@@ -709,6 +815,9 @@ class HNet(nn.Module):
         for s, stage in enumerate(self.stages):
             self.compiled[("encoder", s)] = torch.compile(stage.encoder, dynamic=False)
             self.compiled[("router", s)] = torch.compile(stage.router, dynamic=False)
+            if isinstance(stage.router, EntropyRouter):
+                self.compiled[("router_level", s)] = torch.compile(stage.router.entropy, dynamic=False)
+                self.compiled[("router_loss", s)] = torch.compile(stage.router.loss, dynamic=False)
             self.compiled[("merge", s)] = torch.compile(stage.merge, dynamic=False)
             if stage.pool is not None:
                 self.compiled[("pool", s)] = torch.compile(stage.pool, dynamic=False)
@@ -783,6 +892,8 @@ class HNet(nn.Module):
             T = inputs.size(1)
             bare = self.part(("bare_embed",), T, self.bare_embed)(inputs)
             h = self.part(("router_encoder", s), T, stage.router_encoder)(bare, self.mask_for(stage.router_encoder, T, inputs.device))
+        if getattr(stage.router, "reads_bytes", False):
+            return self.part(("router", s), inputs.size(1), stage.router)(inputs)
         return self.part(("router", s), h.size(1), stage.router)(h)
 
     def encode(self, s: int, x: Tensor) -> Tensor:
@@ -870,7 +981,9 @@ class HNet(nn.Module):
                 h = None if s + 1 == S and stage.router_encoder is not None else self.encode(s, x)
                 p = self.route(s, h, inputs[rows])
                 hard = (p > 0.5) & valid
-                if stage.router.threshold is not None:
+                if isinstance(stage.router, EntropyRouter):
+                    levels[s].append(self.part(("router_level", s), T, stage.router.entropy)(h)[valid])
+                elif stage.router.threshold is not None:
                     levels[s].append(torch.logit(p[valid], eps=1e-6) + stage.router.threshold)
                 elements = valid.sum().clamp(min=1).float()
                 rates[s].append(torch.stack((hard.sum() / elements, torch.where(valid, p, 0).sum().float() / elements, elements)))
@@ -902,7 +1015,10 @@ class HNet(nn.Module):
         h = self.encode(s, x)
         p = self.route(s, h, inputs)
         step = None if step_rates is None else step_rates[s]
-        rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope, step)
+        if isinstance(stage.router, EntropyRouter):
+            rate = self.part(("router_loss", s), L, stage.router.loss)(h, inputs, valid)
+        else:
+            rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope, step)
         if boundaries is not None and s == 0:
             p = boundaries(p)
         ends, natural, capacity, chunks, selected = self.select_chunks(s, h, p, valid, inputs)

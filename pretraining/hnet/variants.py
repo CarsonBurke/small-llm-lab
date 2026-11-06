@@ -133,6 +133,17 @@ VARIANTS: dict[str, HNetConfig] = {
     "m1t1_matched_threshold": replace(M1T1_MATCHED, rate_control="threshold"),
     "m2t1_matched": M2T1_MATCHED,
     "m2t1_matched_threshold": replace(M2T1_MATCHED, rate_control="threshold"),
+    # What placement is worth at that budget: fixed cuts with no router. The word
+    # rule's rate is the text's, about 5.5 bytes a chunk, so it spends less.
+    "m1t1_matched_stride": replace(M1T1_MATCHED, router="stride"),
+    "m1t1_matched_word": replace(M1T1_MATCHED, router="word"),
+    # The blog's BLT-like baseline, online and on this encoder's own state.
+    "m1t1_matched_entropy": replace(M1T1_MATCHED, router="entropy"),
+    # The blog's Figure 9 falls to 1.3% cuts and regrows them on spaces; ours is
+    # forced back to the target within 30 steps. These let the rate fall. Neither
+    # holds compute at the budget, so read FLOPs with BPB.
+    "m1t1_matched_ceiling": replace(M1T1_MATCHED, ratio_form="ceiling"),
+    "m1t1_matched_weak": replace(M1T1_MATCHED, ratio_weight=0.003),
     "m1t1_attn_pool": replace(M1T1, pool="attn"),
     "m1t1_project": _project(M1T1),
     "m1t1_own_router": _own_router(M1T1),

@@ -10,6 +10,7 @@ import pytest
 import numpy as np
 import torch
 
+from pretraining.engine.data import BYTE_EOT
 from pretraining.engine.optim import OptimizerConfig, build_optimizers
 from pretraining.hnet.family import chunk_length_counts, HNetFamily, boundary_behaviour
 from pretraining.hnet.model import (
@@ -204,6 +205,60 @@ def test_threshold_fires_at_the_budget_and_prediction_alone_trains_the_router():
     with torch.no_grad():
         p = model.route(0, model.encode(0, model.embed(inputs)), inputs)
     assert (p > 0.5).float().mean().item() == pytest.approx(1 / 4, abs=0.01)
+
+
+def _rule_model(router, target=4.0):
+    config = HNetConfig(stages=(StageConfig(256, "a1", "a1", target, window=16),), main=MainConfig(dim=256, layout="a1"), seq_len=64, router=router)
+    model = build_model(config)
+    initialize(model, 0)
+    return model
+
+
+def test_stride_cuts_every_target_bytes_whatever_they_are():
+    model = _rule_model("stride", 3.0)
+    assert model.aux_scale == 0 and not list(model.stages[0].router.parameters())
+    p = model.route(0, None, torch.randint(0, 256, (2, 10)))
+    assert p[0].tolist() == [1, 0, 1, 0, 0, 1, 0, 0, 1, 0]
+
+
+def test_word_rule_cuts_after_non_word_bytes_only():
+    model = _rule_model("word")
+    text = "a_1 b.\xc3"
+    p = model.route(0, None, torch.tensor([[ord(c) for c in text] + [BYTE_EOT]]))
+    assert p[0].tolist() == [1, 0, 0, 1, 0, 1, 0, 1]
+
+
+def test_entropy_router_meets_the_budget_and_trains_only_its_head():
+    model = _rule_model("entropy")
+    router = model.stages[0].router
+    assert model.aux_scale == 1
+    inputs, targets = torch.randint(0, 256, (8, 64)), torch.randint(0, 256, (8, 64))
+    with torch.no_grad():
+        router.threshold.fill_(-1.0)  # everything fires until the plan sets the level
+    model.plan_step(inputs, targets, 8)
+    with torch.no_grad():
+        p = model.route(0, model.encode(0, model.embed(inputs)), inputs)
+    assert (p > 0.5).float().mean().item() == pytest.approx(1 / 4, abs=0.03)
+    with torch.no_grad():
+        h = model.encode(0, model.embed(inputs))
+    h.requires_grad_(True)
+    router.loss(h, inputs, targets >= 0).backward()
+    assert router.out.weight.grad.abs().sum() > 0
+    assert h.grad is None  # the encoder has no second objective
+
+
+def test_ceiling_is_eq10_above_the_budget_and_nothing_below():
+    valid = torch.ones(1, 8, dtype=torch.bool)
+    target = 4.0
+
+    def slope(form, fired):
+        p = torch.tensor([[0.9] * fired + [0.1] * (8 - fired)], requires_grad=True)
+        ratio_loss(p, valid, target, form, "batch").backward()
+        return p.grad
+
+    assert slope("ceiling", 1).abs().sum() == 0
+    assert slope("ceiling", 2).abs().sum() == 0  # exactly at the budget
+    assert torch.allclose(slope("ceiling", 5), slope("eq10", 5))
 
 
 def test_attention_pool_starts_at_zero_and_reads_only_each_chunks_bytes():

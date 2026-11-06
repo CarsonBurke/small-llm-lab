@@ -40,6 +40,7 @@ READINGS = [
     dict(router="unary", pool="mean"),
     dict(router="unary", pool="attn"),
     dict(router="unary", rate_control="threshold"),
+    dict(router="unary", ratio_form="ceiling"),
     dict(router="unary", dechunk="repeat"),
     dict(router="self", confidence="direct"),
     dict(router="unary", ngram_orders=(3, 5), ngram_buckets=512),
@@ -105,6 +106,22 @@ def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
         # Position t - 1 scores byte t: it has read only bytes < t.
         assert (other[:, :t] == base[:, :t]).all(), f"leak from byte {t}"
         assert (other[:, t:] != base[:, t:]).any()
+
+
+@pytest.mark.parametrize("router", ["stride", "word", "entropy"])
+def test_a_future_byte_never_moves_a_score_under_a_fixed_rule(router):
+    model = model_for(HNetConfig(stages=ONE, main=ATTENTION_MAIN, seq_len=512, router=router))
+    torch.manual_seed(0)
+    x = torch.randint(0, 256, (4, 512), device="cuda")
+    y = torch.randint(0, 256, (4, 512), device="cuda")
+    model.plan_step(x, y, 4)
+    base = nll(model, x, y)
+    require_chunking(model)
+    for t in (5, 200, 400):
+        changed = x.clone()
+        changed[:, t:] = torch.randint(0, 256, changed[:, t:].shape, device="cuda")
+        other = nll(model, changed, y)
+        assert (other[:, :t] == base[:, :t]).all(), f"leak from byte {t}"
 
 
 @pytest.mark.parametrize("variant", ["v1", "v2_unary_2stage_local", "v2_unary_attn_project_own_router"])
