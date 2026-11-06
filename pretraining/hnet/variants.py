@@ -117,6 +117,11 @@ VARIANTS: dict[str, HNetConfig] = {
     # Neither source's: the byte stage takes two thirds of a step here, so this
     # tests whether half its depth, with more steps on the same clock, wins.
     "v2_unary_k2": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="k2", decoder="k2"),)),
+    # Paper Fig 8's question without its budget: M2T1 and T2 lost to M4 at matched
+    # parameters, on Mamba-2. These ask it of KDA, with one layer of each, the
+    # attention nearest the chunk on both sides, against T2 at the same window.
+    "v2_unary_k1a1": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="k1A1", decoder="A1k1"),)),
+    "v2_unary_a2": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="A2", decoder="A2"),)),
     "v2_unary_local": _local(V2_UNARY),
     "v2_self_local": _local(V2_SELF),
     "v2_unary_2stage_local": _local(replace(V2_UNARY, stages=TWO_STAGE_V2)),
