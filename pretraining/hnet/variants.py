@@ -85,6 +85,8 @@ V1_2S = HNetConfig(stages=TWO_STAGE, lr_mode="eq11")
 # is unstated, so 0.3 is a prior with `v2_*_a1` and `_a3` as the sweep.
 V2_UNARY = HNetConfig(stages=(BYTE_STAGE_V2,), router="unary", ratio_weight=0.3)  # R1 S1 F1
 V2_SELF = replace(V2_UNARY, router="self")  # R2 S1 F1
+M1T1_STAGE = replace(BYTE_STAGE_V2, encoder="k1A1", decoder="A1k1")
+M1T1 = replace(V2_UNARY, stages=(M1T1_STAGE,))
 V1_ATTN = _attn(replace(V1, lr_mode="uniform"))
 V2_UNARY_ATTN = _attn(V2_UNARY)
 
@@ -120,8 +122,17 @@ VARIANTS: dict[str, HNetConfig] = {
     # Paper Fig 8's question without its budget: M2T1 and T2 lost to M4 at matched
     # parameters, on Mamba-2. These ask it of KDA, with one layer of each, the
     # attention nearest the chunk on both sides, against T2 at the same window.
-    "v2_unary_k1a1": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="k1A1", decoder="A1k1"),)),
+    "v2_unary_k1a1": M1T1,
     "v2_unary_a2": replace(V2_UNARY, stages=(replace(BYTE_STAGE_V2, encoder="A2", decoder="A2"),)),
+    # The base these ablate: no n-grams or memory, and M1T1 beat T2 by .09 BPB.
+    "m1t1_attn_pool": replace(M1T1, pool="attn"),
+    "m1t1_project": _project(M1T1),
+    "m1t1_own_router": _own_router(M1T1),
+    "m1t1_2stage": replace(M1T1, stages=(replace(M1T1_STAGE, target=4.0), TWO_STAGE_V2[1])),
+    "m1t1_pair": replace(M1T1, router="pair"),
+    "m1t1_direct": replace(M1T1, confidence="direct"),
+    "m1t1_a1": replace(M1T1, ratio_weight=0.1),
+    "m1t1_eq11": replace(M1T1, lr_mode="eq11"),
     "v2_unary_local": _local(V2_UNARY),
     "v2_self_local": _local(V2_SELF),
     "v2_unary_2stage_local": _local(replace(V2_UNARY, stages=TWO_STAGE_V2)),

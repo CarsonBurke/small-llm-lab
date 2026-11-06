@@ -28,6 +28,7 @@ from pretraining.hnet.model import (
     ema_chunks,
     initialize,
     parse_layout,
+    ChunkPool,
     pool_chunks,
     ratio_loss,
     BatchRate,
@@ -184,6 +185,22 @@ def test_mean_pool_averages_each_chunk():
     chunks = chunks_from_ends(ends, 3, "same")
     pooled = pool_chunks(h, ends, chunks, "mean", "same").flatten()
     assert pooled[:2].tolist() == [2.0, 7.0]  # (1+3)/2, (5+7+9)/3
+
+
+def test_attention_pool_starts_at_zero_and_reads_only_each_chunks_bytes():
+    pool = ChunkPool(1)
+    h = torch.tensor([[1.0, 3.0, 5.0, 7.0, 9.0, 11.0]]).unsqueeze(-1)
+    ends = torch.tensor([[0, 1, 0, 0, 1, 0]], dtype=torch.bool)
+    chunks = chunks_from_ends(ends, 3, "same")
+    pool.score.weight.data.zero_(), pool.score.bias.data.zero_()
+    pool.value.weight.data.zero_(), pool.value.bias.data.zero_()
+    assert pool(h, ends, chunks.route, chunks.valid).abs().max() == 0
+    pool.value.weight.data.fill_(1)
+    # A uniform score is the mean of each chunk; the unfinished third is not a slot.
+    assert pool(h, ends, chunks.route, chunks.valid).flatten().tolist() == [2.0, 7.0, 0.0]
+    # Each chunk's score is over its own bytes: only the latest bytes of each gain from a positive slope.
+    pool.score.weight.data.fill_(100.0)
+    assert pool(h, ends, chunks.route, chunks.valid).flatten()[:2].tolist() == pytest.approx([3.0, 9.0])
 
 
 @pytest.mark.parametrize("limit", [64, 300, 1024, 8192])

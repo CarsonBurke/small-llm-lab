@@ -87,7 +87,7 @@ from pretraining.engine.layers import (
 ROUTERS = ("pair", "unary", "self")
 FIRST = ("forced", "start")
 ALIGNMENTS = ("same", "delayed", "previous")
-POOLS = ("end", "mean")
+POOLS = ("end", "mean", "attn")
 DECHUNKS = ("ema", "repeat")
 CONFIDENCES = ("ste", "direct", "none")
 RATIO_FORMS = ("eq10", "two_sided")
@@ -224,6 +224,8 @@ class HNetConfig:
             raise ValueError("an H-Net needs at least one chunking stage")
         if self.alignment == "delayed" and self.first != "start":
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
+        if self.pool == "attn" and self.alignment != "same":
+            raise ValueError("the attention pool reads a chunk's bytes through the route of the 'same' alignment")
         if self.pool != "end" and self.alignment == "previous":
             raise ValueError("pooling is defined over whole chunks; 'previous' moves only the selected end")
         if self.memory_bits and (self.coupling != "project" or self.alignment != "same"):
@@ -570,6 +572,32 @@ def pool_chunks(h: Tensor, ends: Tensor, chunks: Chunks, mode: str, alignment: s
     return torch.where(chunks.valid.unsqueeze(-1), (upto - before) / length, selected.float()).type_as(h)
 
 
+class ChunkPool(nn.Module):
+    """What a chunk's own bytes add to its end state: a learned attention over
+    them. An end state is all of a row's history seen through one position, so
+    the same word arrives differently each time; this reads the word. The score
+    and value start at zero, so a fresh model is exactly the ``end`` model."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.score = Linear(dim, 1)
+        self.value = Linear(dim, dim)
+
+    def forward(self, h: Tensor, ends: Tensor, route: Tensor, valid: Tensor) -> Tensor:
+        B, _, d = h.shape
+        K = valid.size(1)
+        # A firing byte closes the chunk before its route. Bytes past the last
+        # slot go to a discarded extra one.
+        slot = route - ends.long()
+        score = self.score(h).squeeze(-1).float()
+        top = score.new_full((B, K + 1), -math.inf).scatter_reduce(1, slot, score.detach(), "amax")
+        weight = (score - top.gather(1, slot)).exp()
+        total = weight.new_zeros(B, K + 1).scatter_add(1, slot, weight)
+        mixed = weight.new_zeros(B, K + 1, d).scatter_add(1, slot.unsqueeze(-1).expand(-1, -1, d), weight.unsqueeze(-1) * self.value(h).float())
+        mixed = mixed / total.clamp(min=1e-3).unsqueeze(-1)
+        return (mixed[:, :K] * valid.unsqueeze(-1)).type_as(h)
+
+
 class Merge(nn.Module):
     """Dechunk, confidence and residual: everything between the inner network's
     output and the decoder."""
@@ -605,6 +633,7 @@ class Stage(nn.Module):
         self.encoder = Isotropic(stage.stack, stage.encoder)
         self.router_encoder = Isotropic(stage.stack, stage.router_encoder) if stage.router_encoder else None
         self.router = ROUTER_TYPES[config.router](stage.dim, stage.target, config.first)
+        self.pool = ChunkPool(stage.dim) if config.pool == "attn" else None
         project = config.coupling == "project"
         self.merge = Merge(inner_dim if project else stage.dim, config)
         self.decoder = InjectedStack(stage.stack, stage.decoder, inner_dim) if project else Isotropic(stage.stack, stage.decoder)
@@ -667,6 +696,8 @@ class HNet(nn.Module):
             self.compiled[("encoder", s)] = torch.compile(stage.encoder, dynamic=False)
             self.compiled[("router", s)] = torch.compile(stage.router, dynamic=False)
             self.compiled[("merge", s)] = torch.compile(stage.merge, dynamic=False)
+            if stage.pool is not None:
+                self.compiled[("pool", s)] = torch.compile(stage.pool, dynamic=False)
             self.compiled[("decoder", s)] = torch.compile(stage.decoder, dynamic=False)
             if stage.lift is not None:
                 self.compiled[("lift", s)] = torch.compile(stage.lift, dynamic=False)
@@ -784,8 +815,10 @@ class HNet(nn.Module):
         """(ends, natural, capacity, layout, each slot's vector for the next stage)."""
         ends, natural, capacity = self.select_ends(s, p, valid if s else None, inputs.size(1))
         chunks = chunks_from_ends(ends, capacity, self.config.alignment)
-        selected = pool_chunks(h, ends, chunks, self.config.pool, self.config.alignment)
         stage = self.stages[s]
+        selected = pool_chunks(h, ends, chunks, "end" if stage.pool is not None else self.config.pool, self.config.alignment)
+        if stage.pool is not None:
+            selected = selected + self.part(("pool", s), inputs.size(1) * capacity, stage.pool)(h, ends, chunks.route, chunks.valid)
         memory = None
         if self.memory is not None and s == 0:
             strings = block_prefix_hash(inputs, ends, self.powers_for(inputs.size(1), inputs.device))
@@ -942,7 +975,7 @@ class HNet(nn.Module):
 
         costs = {}
         for s, stage in enumerate(self.stages):
-            own = sum(p.numel() for m in (stage.router, stage.merge) for p in m.parameters() if p.ndim == 2)
+            own = sum(p.numel() for m in (stage.router, stage.merge, stage.pool) if m is not None for p in m.parameters() if p.ndim == 2)
             costs[f"stage{s}"] = stack_cost(stage.encoder) + stack_cost(stage.decoder) + 6 * own
             if stage.router_encoder is not None:
                 costs[f"stage{s}"] += stack_cost(stage.router_encoder)
@@ -988,6 +1021,9 @@ def initialize(model: HNet, seed: int) -> None:
     zero_init(model.head)
     for stage in model.stages:
         stage.router.reset()
+        if stage.pool is not None:
+            zero_init(stage.pool.score)
+            zero_init(stage.pool.value)
         if stage.lift is None:
             # Upstream keeps this bias at nn.Linear's default; only the weight is
             # zeroed, and that was the part the paper found to matter.

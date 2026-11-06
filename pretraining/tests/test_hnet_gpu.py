@@ -38,6 +38,7 @@ READINGS = [
     dict(router="unary", first="start", alignment="delayed"),
     dict(router="pair", alignment="previous"),
     dict(router="unary", pool="mean"),
+    dict(router="unary", pool="attn"),
     dict(router="unary", dechunk="repeat"),
     dict(router="self", confidence="direct"),
     dict(router="unary", ngram_orders=(3, 5), ngram_buckets=512),
