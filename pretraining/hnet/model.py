@@ -147,6 +147,9 @@ class StageConfig:
     target: float  # N^s: nominal elements of this stage per chunk
     kda_heads: int = 2
     window: int = 1024
+    # A stack only the router reads, on the bare byte embedding, so that its
+    # decisions need not come from the encoder's state or its n-grams. Byte stage only.
+    router_encoder: str = ""
 
     @property
     def stack(self) -> StackConfig:
@@ -231,7 +234,9 @@ class HNetConfig:
         for stage in self.stages:
             if stage.target <= 1:
                 raise ValueError("a chunking target must exceed 1")
-            parse_layout(stage.encoder), parse_layout(stage.decoder)
+            parse_layout(stage.encoder), parse_layout(stage.decoder), parse_layout(stage.router_encoder)
+        if any(stage.router_encoder for stage in self.stages[1:]):
+            raise ValueError("router_encoder reads bytes, so only the byte stage can have one")
         parse_layout(self.main.layout)
         if not 0 < self.max_chunk_fraction <= 1:
             raise ValueError("max_chunk_fraction must be in (0, 1]")
@@ -598,6 +603,7 @@ class Stage(nn.Module):
         super().__init__()
         self.config = stage
         self.encoder = Isotropic(stage.stack, stage.encoder)
+        self.router_encoder = Isotropic(stage.stack, stage.router_encoder) if stage.router_encoder else None
         self.router = ROUTER_TYPES[config.router](stage.dim, stage.target, config.first)
         project = config.coupling == "project"
         self.merge = Merge(inner_dim if project else stage.dim, config)
@@ -664,6 +670,9 @@ class HNet(nn.Module):
             self.compiled[("decoder", s)] = torch.compile(stage.decoder, dynamic=False)
             if stage.lift is not None:
                 self.compiled[("lift", s)] = torch.compile(stage.lift, dynamic=False)
+            if stage.router_encoder is not None:
+                self.compiled[("router_encoder", s)] = torch.compile(stage.router_encoder, dynamic=False)
+                self.compiled[("bare_embed",)] = torch.compile(self.bare_embed, dynamic=False)
         if self.memory is not None:
             self.compiled[("chunk_memory",)] = torch.compile(self.memory.read_chunk, dynamic=False)
             self.compiled[("prefix_memory",)] = torch.compile(self.memory.read_prefix, dynamic=False)
@@ -718,6 +727,29 @@ class HNet(nn.Module):
             for order_ids in ids.unbind(0):
                 h = h + self.ngram_embed(order_ids).float()
         return self.in_norm(h).type_as(self.byte_embed.weight)
+
+    def bare_embed(self, inputs: Tensor) -> Tensor:
+        return self.in_norm(self.byte_embed(inputs).float()).type_as(self.byte_embed.weight)
+
+    def route(self, s: int, h: Tensor | None, inputs: Tensor) -> Tensor:
+        """End probabilities of stage ``s``, from its state or the router's own stack."""
+        stage = self.stages[s]
+        if stage.router_encoder is not None:
+            T = inputs.size(1)
+            bare = self.part(("bare_embed",), T, self.bare_embed)(inputs)
+            h = self.part(("router_encoder", s), T, stage.router_encoder)(bare, self.mask_for(stage.router_encoder, T, inputs.device))
+        return self.part(("router", s), h.size(1), stage.router)(h)
+
+    def encode(self, s: int, x: Tensor) -> Tensor:
+        stage = self.stages[s]
+        L = x.size(1)
+        return self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
+
+    def byte_stage_probability(self, inputs: Tensor) -> Tensor:
+        """The byte stage's ``p`` alone, which needs no main network."""
+        own = self.stages[0].router_encoder is not None
+        h = None if own else self.encode(0, self.part(("embed",), inputs.size(1), self.embed)(inputs))
+        return self.route(0, h, inputs)
 
     def readout(self, x: Tensor, targets: Tensor, inner: Tensor | None = None, prefix_id: Tensor | None = None) -> Tensor:
         logits = self.head(x)
@@ -785,9 +817,10 @@ class HNet(nn.Module):
             valid = targets[rows] >= 0
             x = self.part(("embed",), T, self.embed)(inputs[rows])
             for s, stage in enumerate(self.stages):
-                L = x.size(1)
-                h = self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
-                p = self.part(("router", s), L, stage.router)(h)
+                # The last stage's state only serves its router; with a stack of its
+                # own, the router does not need it.
+                h = None if s + 1 == S and stage.router_encoder is not None else self.encode(s, x)
+                p = self.route(s, h, inputs[rows])
                 hard = (p > 0.5) & valid
                 elements = valid.sum().clamp(min=1).float()
                 rates[s].append(torch.stack((hard.sum() / elements, torch.where(valid, p, 0).sum().float() / elements, elements)))
@@ -811,8 +844,8 @@ class HNet(nn.Module):
         loss and telemetry count."""
         stage = self.stages[s]
         L = x.size(1)
-        h = self.part(("encoder", s), L, stage.encoder)(x, self.mask_for(stage.encoder, L, x.device))
-        p = self.part(("router", s), L, stage.router)(h)
+        h = self.encode(s, x)
+        p = self.route(s, h, inputs)
         step = None if step_rates is None else step_rates[s]
         rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope, step)
         if boundaries is not None and s == 0:
@@ -911,6 +944,8 @@ class HNet(nn.Module):
         for s, stage in enumerate(self.stages):
             own = sum(p.numel() for m in (stage.router, stage.merge) for p in m.parameters() if p.ndim == 2)
             costs[f"stage{s}"] = stack_cost(stage.encoder) + stack_cost(stage.decoder) + 6 * own
+            if stage.router_encoder is not None:
+                costs[f"stage{s}"] += stack_cost(stage.router_encoder)
         costs["stage0"] += 6 * self.head.weight.numel()
         costs["main"] = stack_cost(self.main)
         # A lift runs once per slot of the stage it feeds.

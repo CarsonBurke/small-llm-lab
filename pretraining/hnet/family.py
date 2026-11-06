@@ -15,6 +15,7 @@ from pretraining.engine.bytes import BYTE_CLASSES, CONTEXT_BINS, byte_classes, r
 from pretraining.engine.family import DataPlan, Partition
 from pretraining.engine import data as hdata
 from pretraining.engine.layers import BYTE_EOT
+from pretraining.hnet.context import router_context
 from pretraining.hnet.model import (
     Chunks,
     HNet,
@@ -71,11 +72,13 @@ def boundary_behaviour(inputs: Tensor, ends: Tensor, valid: Tensor) -> dict[str,
     }
 
 
-def chunk_length_counts(chunks: Chunks) -> Tensor:
-    """Real chunks by length in bytes, the last bin holding every longer one. A
-    string memory's rows only repeat for short strings, so its tail matters."""
+def chunk_length_counts(chunks: Chunks, valid: Tensor) -> Tensor:
+    """Scored chunks by length in bytes, the last bin holding every longer one. A
+    string memory's rows only repeat for short strings, so its tail matters. A
+    panel row's unscored tail is padding, which fires at every byte."""
     before = F.pad(chunks.end_index, (1, 0), value=-1)[:, :-1]
-    lengths = (chunks.end_index - before)[chunks.valid]
+    scored = chunks.valid & torch.gather(valid, 1, chunks.end_index)
+    lengths = (chunks.end_index - before)[scored]
     return torch.bincount(lengths.clamp(max=CHUNK_LENGTH_BINS - 1), minlength=CHUNK_LENGTH_BINS)
 
 
@@ -132,7 +135,7 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
         ctx_nll += torch.bincount(ctx, weights=v, minlength=len(CONTEXT_BINS))
         ctx_n += torch.bincount(ctx, minlength=len(CONTEXT_BINS)).double()
         trace = model.last_trace[0]
-        chunk_lengths += chunk_length_counts(trace.chunks).double()
+        chunk_lengths += chunk_length_counts(trace.chunks, valid).double()
         for key, value in boundary_behaviour(inputs, trace.ends, valid).items():
             behaviour[key] = behaviour.get(key, 0) + value
         p = trace.p[valid]
@@ -272,6 +275,7 @@ class HNetFamily:
         # so this mixes placement with table coverage, and the knock-out above also
         # silences the memory's readout, which reads the inner state.
         result["random_minus_router_bpb"] = random["bpb"] - result["bpb"]
+        result |= router_context(model, panels.val.inputs, panels.val.targets, micro)
         for extra in panels.extras:
             result[f"{extra.name}_bpb"] = evaluate_panel(compiled, extra, micro)["bpb"]
         return result

@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 ATTENTION_MAIN = MainConfig(layout="a1T1", mlp_hidden=512)
 ONE = (StageConfig(256, "a1", "a1", 4.0, window=128),)
 TWO = (StageConfig(256, "a1", "a1", 3.0, window=128), StageConfig(256, "a1", "a1", 2.0, window=64))
+OWN_ROUTER = (StageConfig(256, "a1", "a1", 4.0, window=128, router_encoder="a1"),)
 READINGS = [
     dict(router="pair"),
     dict(router="unary"),
@@ -84,7 +85,7 @@ def ends(model) -> list[torch.Tensor]:
 
 
 @pytest.mark.parametrize("reading", READINGS, ids=lambda r: "-".join(str(v) for v in r.values()))
-@pytest.mark.parametrize("stages", [ONE, TWO], ids=["1stage", "2stage"])
+@pytest.mark.parametrize("stages", [ONE, TWO, OWN_ROUTER], ids=["1stage", "2stage", "own_router"])
 def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
     """Exact, in attention-only stacks: changing byte t leaves every score of
     bytes <= t unchanged, in training (router live) and with the same weights."""
@@ -104,7 +105,7 @@ def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
         assert (other[:, t:] != base[:, t:]).any()
 
 
-@pytest.mark.parametrize("variant", ["v1", "v2_unary_2stage_local"])
+@pytest.mark.parametrize("variant", ["v1", "v2_unary_2stage_local", "v2_unary_attn_project_own_router"])
 def test_kda_stacks_are_causal_to_rounding(variant):
     config = dataclasses.replace(VARIANTS[variant], seq_len=1024, ngram_buckets=512)
     model = model_for(config)
@@ -184,6 +185,24 @@ def test_every_part_compiles_and_gradients_reach_the_routers(coupling):
     assert sum(g is None for g in grads) == 0
 
 
+def test_a_router_with_its_own_stack_learns_through_it_and_its_decisions_do_not_read_ngrams():
+    config = HNetConfig(stages=OWN_ROUTER, main=ATTENTION_MAIN, seq_len=512, router="unary", ngram_orders=(3, 5), ngram_buckets=512)
+    model = model_for(config)
+    model.compile_parts()
+    x = torch.randint(0, 256, (2, 512), device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out, aux = model(x, x)
+        direct = model.byte_stage_probability(x)
+    (out.sum() + model.aux_scale * aux.sum()).backward()
+    assert torch.equal(direct > 0.5, model.last_trace[0].p > 0.5)
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in model.stages[0].router_encoder.parameters() if p.ndim == 2 and p.any())
+    before = direct.clone()
+    with torch.no_grad():
+        model.ngram_embed.weight.zero_()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert torch.equal(model.byte_stage_probability(x), before)
+
+
 @pytest.mark.parametrize("variant", ["v2_unary", "v2_unary_attn_memory"])
 def test_component_timing_covers_every_part_without_leaving_a_trace(variant):
     model = model_for(dataclasses.replace(VARIANTS[variant], seq_len=1024, ngram_buckets=512, memory_bits=VARIANTS[variant].memory_bits and 10))
@@ -210,7 +229,7 @@ def test_stats_are_only_collected_when_asked():
 
 
 @pytest.mark.parametrize("coupling", COUPLINGS, ids=COUPLING_IDS)
-@pytest.mark.parametrize("stages", [ONE, TWO], ids=["one_stage", "two_stage"])
+@pytest.mark.parametrize("stages", [ONE, TWO, OWN_ROUTER], ids=["one_stage", "two_stage", "own_router"])
 def test_arranging_a_step_only_saves_padding(stages, coupling):
     """Rows sorted by `plan_step`: the gradient of the microbatches they were dealt
     to, in f32 because bf16's rounding depends on the batch shape, and fewer slots."""

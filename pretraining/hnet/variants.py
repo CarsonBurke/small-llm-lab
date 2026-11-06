@@ -14,6 +14,8 @@ open. Upper-case layout letters carry an MLP, as in upstream's ``T1``.
 ``*_local`` add this repository's own measured lessons from `pretraining.hbyte`:
 hashed n-grams at the byte stage and an attention layer in the byte decoder (a
 KDA-only decoder cost about 0.08 BPB there). Neither is in either source.
+``*_bare`` remove the n-grams and ``*_own_router`` give the router a KDA stack on
+bare bytes, to learn what the n-grams cost in context dependence (`hnet.context`).
 ``*_t34`` set the rate of the token control on this corpus (3.40 bytes per token)
 rather than of the blog's BPE on its own; ``*_project`` and ``*_memory`` connect
 the stages as `pretraining.hbyte` does.
@@ -58,6 +60,15 @@ def _attn(config: HNetConfig) -> HNetConfig:
 def _token_rate(config: HNetConfig) -> HNetConfig:
     first, *rest = config.stages
     return replace(config, stages=(replace(first, target=TOKEN_RATE), *rest))
+
+
+def _bare(config: HNetConfig) -> HNetConfig:
+    return replace(config, ngram_orders=())
+
+
+def _own_router(config: HNetConfig) -> HNetConfig:
+    first, *rest = config.stages
+    return replace(config, stages=(replace(first, router_encoder="k2"), *rest))
 
 
 def _project(config: HNetConfig) -> HNetConfig:
@@ -122,4 +133,16 @@ VARIANTS: dict[str, HNetConfig] = {
     "v2_unary_attn_project": _project(V2_UNARY_ATTN),
     "v1_attn_memory": _memory(V1_ATTN),
     "v2_unary_attn_memory": _memory(V2_UNARY_ATTN),
+    "v2_unary_attn_project_bare": _bare(_project(V2_UNARY_ATTN)),
+    "v2_unary_attn_memory_bare": _bare(_memory(V2_UNARY_ATTN)),
+    "v2_unary_attn_project_own_router": _own_router(_project(V2_UNARY_ATTN)),
+    "v2_unary_attn_memory_own_router": _own_router(_memory(V2_UNARY_ATTN)),
+    "v2_unary_attn_memory14": replace(_memory(V2_UNARY_ATTN), memory_bits=14),
+    "v2_unary_attn_memory16": replace(_memory(V2_UNARY_ATTN), memory_bits=16),
+    # The router alone: the same target and ratio weight as v2_unary_attn_memory.
+    "v2_pair_attn_memory": _memory(replace(V2_UNARY_ATTN, router="pair")),
+    "v2_unary_attn_t34_memory": _memory(_token_rate(V2_UNARY_ATTN)),
+    # The blog's largest claim. The byte stage is attention with memory; the inner
+    # stage is the blog's sliding window attention and four KDA layers each side.
+    "v2_unary_attn_2stage_memory": _memory(_attn(replace(V2_UNARY, stages=TWO_STAGE_V2))),
 }

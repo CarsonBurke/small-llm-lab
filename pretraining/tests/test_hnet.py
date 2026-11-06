@@ -7,6 +7,7 @@ import dataclasses
 import math
 
 import pytest
+import numpy as np
 import torch
 
 from pretraining.engine.optim import OptimizerConfig, build_optimizers
@@ -361,11 +362,45 @@ def test_a_stages_guard_comes_from_the_row_alone():
     assert [model.stage_slots(s, 8192) for s in range(2)] == [4096, 2048]
 
 
+def test_router_context_measures_tell_a_rule_from_context():
+    from pretraining.hnet.context import flip_rates, repeat_merging, string_disagreement
+
+    # Fires on every space, so it is a rule on the last byte.
+    text = np.frombuffer(b"alpha betas gamma " * 30, dtype=np.uint8).astype(np.int64)
+    rows = np.stack([text, text])
+    valid = np.ones_like(rows, dtype=bool)
+    rule = rows == 32
+    assert string_disagreement(rows, rule, valid, 4) == 0
+    # A word split on its first use only: context, and the same bytes disagree.
+    merging = rule.copy()
+    merging[:, 2] = True
+    assert string_disagreement(rows, merging, valid, 3) > 0
+    assert repeat_merging(rows, rule, valid)["repeat_splits_first_use"] == 0
+    merged = repeat_merging(rows, merging, valid)
+    assert merged["repeat_splits_first_use"] > merged["repeat_splits_later_uses"]
+    # An unscored tail counts for nothing.
+    valid[:, 200:] = False
+    assert string_disagreement(rows, rule, valid, 4) == 0
+    base = torch.zeros(2, 4200, dtype=torch.bool)
+    spliced = base.clone()
+    spliced[:, 2048 + 8] = True  # nine bytes after the splice
+    rates = flip_rates(base, spliced, torch.ones_like(base), 2048)
+    assert rates["context_flip_1_8"] == 0 and rates["context_flip_9_16"] == pytest.approx(1 / 8)
+
+
+def test_a_router_encoder_belongs_to_the_byte_stage():
+    with pytest.raises(ValueError, match="router_encoder"):
+        HNetConfig(stages=(StageConfig(256, "k1", "k1", 2.0), StageConfig(256, "k1", "k1", 2.0, router_encoder="k1")))
+
+
 def test_chunk_length_counts_real_chunks_and_pools_the_tail():
     ends = torch.zeros(1, 600, dtype=torch.bool)
     ends[0, [2, 4, 590]] = True
-    counts = chunk_length_counts(chunks_from_ends(ends, 8, "same"))
+    valid = torch.ones_like(ends)
+    counts = chunk_length_counts(chunks_from_ends(ends, 8, "same"), valid)
     assert counts[3] == 1 and counts[2] == 1 and counts[256] == 1 and counts.sum() == 3
+    valid[0, 500:] = False  # an unscored tail's chunks do not count
+    assert chunk_length_counts(chunks_from_ends(ends, 8, "same"), valid).sum() == 2
 
 
 def test_boundary_behaviour_counts():
