@@ -107,9 +107,16 @@ So a 600 s run gets about 280 steps against the token control's 523. Microbatch
 10-step medians differ by more than that in the wrong direction (2428 against 2273
 ms), so that comparison shows only how noisy they are.
 
+`m1t1_value` on the same settings, with the encoder-free plan that arm had (job
+18067): data 0.14 ms, plan 1.2 ms (118 on `m1t1_matched_ceiling`, job 18060), merge
+0.64 ms (3.27), optimizer 20 ms, free step about 1660 ms (about 1860), noisy, and part
+of that is its lower rate. Microbatch 18 gained nothing at 19.2 GiB; 24 ran out of memory.
+The GPU is busy 88% of a step (job 18062), so compiling KDA can gain at most about 12%.
+The rest is GEMM about 35%, KDA kernels 28%, flash attention 14%. Compiling costs 44 s
+of a 3635 s run. Earlier measurement: the control does about 1.5x more FLOPs per second.
+
 ## Not implemented
 
-- The R4 entropy router: `hbyte --patcher entropy` already covers that lineage.
 - Mamba-2 itself: `mamba_ssm` is not installed, and the point here is H-Net's
   hierarchy around this repository's measured mixers.
 

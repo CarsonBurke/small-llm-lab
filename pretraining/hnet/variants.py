@@ -137,6 +137,15 @@ VARIANTS: dict[str, HNetConfig] = {
     # rule's rate is the text's, about 5.5 bytes a chunk, so it spends less.
     "m1t1_matched_stride": replace(M1T1_MATCHED, router="stride"),
     "m1t1_matched_word": replace(M1T1_MATCHED, router="word"),
+    # The control's own atoms as cuts, an oracle: how much of the gap to it is
+    # placement. Delayed alignment bounds what the cut's lookahead tells the decoder.
+    "m1t1_matched_bpe": replace(M1T1_MATCHED, router="bpe"),
+    "m1t1_matched_bpe_delayed": replace(M1T1_MATCHED, router="bpe", alignment="delayed", first="start"),
+    # The word rule has no lookahead to remove, so against `m1t1_matched_word` this
+    # prices the delay alone, which `m1t1_matched_bpe_delayed` pays with its own.
+    # Cuts at a budget of realised surprise. 3.1 bytes a chunk ran at 75M FLOPs, not 71M.
+    "m1t1_surprise": replace(M1T1_MATCHED, router="surprise", stages=(replace(M1T1_MATCHED.stages[0], target=3.1),)),
+    "m1t1_matched_word_delayed": replace(M1T1_MATCHED, router="word", alignment="delayed", first="start"),
     # The blog's BLT-like baseline, online and on this encoder's own state.
     "m1t1_matched_entropy": replace(M1T1_MATCHED, router="entropy"),
     # The blog's Figure 9 falls to 1.3% cuts and regrows them on spaces; ours is
@@ -147,6 +156,12 @@ VARIANTS: dict[str, HNetConfig] = {
     # Diagnostic of the gap map's reading, that what is missing is lexical: a table
     # that fills the control's 64M parameters, at no FLOPs.
     "m1t1_matched_memory15": replace(_memory(M1T1_MATCHED), memory_bits=15),
+    # The same two ways, at the budget: 3.77 bytes a chunk leaves the table's arm
+    # near 71M FLOPs, and the arm without it, the rest of its path, at the same rate.
+    "m1t1_budget_memory15": replace(
+        _memory(M1T1_MATCHED), memory_bits=15, stages=(replace(M1T1_MATCHED.stages[0], target=3.77),)
+    ),
+    "m1t1_budget_project": replace(_project(M1T1_MATCHED), stages=(replace(M1T1_MATCHED.stages[0], target=3.77),)),
     "m1t1_attn_pool": replace(M1T1, pool="attn"),
     "m1t1_project": _project(M1T1),
     "m1t1_own_router": _own_router(M1T1),

@@ -58,12 +58,14 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask
 
 from pretraining.engine.layers import (
+    BYTE_EOT,
     BYTE_VOCAB,
     CausalSelfAttention,
     KimiDeltaAttention,
@@ -84,9 +86,9 @@ from pretraining.engine.layers import (
     zero_init,
 )
 
-ROUTERS = ("pair", "unary", "self", "stride", "word", "entropy")
+ROUTERS = ("pair", "unary", "self", "stride", "word", "bpe", "entropy", "surprise")
 # Fixed rules, to measure what placement is worth; no loss reaches them.
-RULE_ROUTERS = ("stride", "word")
+RULE_ROUTERS = ("stride", "word", "bpe")
 FIRST = ("forced", "start")
 ALIGNMENTS = ("same", "delayed", "previous")
 POOLS = ("end", "mean", "attn")
@@ -113,6 +115,7 @@ UNARY_LOGIT_STD = 2.0
 # grad modes. Past it dynamo would silently run eagerly, so that is an error.
 RECOMPILE_LIMIT = 4096
 _LAYOUT = re.compile(r"([kKaAtT])(\d+)")
+STRAY_BYTE = re.compile("[\udc80-\udcff]")
 
 
 def parse_layout(spec: str) -> tuple[tuple[str, bool], ...]:
@@ -236,7 +239,7 @@ class HNetConfig:
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
         if self.rate_control == "threshold" and self.router != "unary":
             raise ValueError("a threshold moves a classifier's logits; only the unary router has them")
-        if self.router in (*RULE_ROUTERS, "entropy") and (len(self.stages) > 1 or self.stages[0].router_encoder):
+        if self.router in (*RULE_ROUTERS, "entropy", "surprise") and (len(self.stages) > 1 or self.stages[0].router_encoder):
             raise ValueError(f"the {self.router} router decides from the byte stage's own bytes or state")
         if self.pool == "attn" and self.alignment != "same":
             raise ValueError("the attention pool reads a chunk's bytes through the route of the 'same' alignment")
@@ -535,6 +538,57 @@ class WordRouter(nn.Module):
         pass
 
 
+class BpeRouter(nn.Module):
+    """A chunk at each end of a GPT-2 token, end-of-text its own: the control's
+    atoms as this network's cuts. BPE reads later bytes to decide a merge, so this
+    is an oracle, a bound on what placement can buy and never a model to deploy;
+    ``delayed`` alignment removes most of what a cut tells the byte after it."""
+
+    reads_bytes = True
+    threshold = None
+    REMEMBERED_ROWS = 4096
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__()
+        from transformers import GPT2TokenizerFast
+
+        self.forced = first == "forced"
+        self.tokenizer = GPT2TokenizerFast.from_pretrained("gpt2", local_files_only=True).backend_tokenizer
+        self.remembered: dict[bytes, np.ndarray] = {}
+
+    def token_ends(self, rows: list[np.ndarray]) -> list[np.ndarray]:
+        texts, ends = [], []
+        for row in rows:
+            eot = row == BYTE_EOT
+            # surrogateescape keeps one character per stray byte, as a row's edge can split a character.
+            text = np.where(eot, ord("\n"), row).astype(np.uint8).tobytes().decode("utf-8", "surrogateescape")
+            widths = [1] * len(text) if text.isascii() else [len(c.encode("utf-8", "surrogateescape")) for c in text]
+            ends.append(np.cumsum(widths))
+            texts.append(STRAY_BYTE.sub("\ufffd", text))
+        out = []
+        for row, encoding, end in zip(rows, self.tokenizer.encode_batch(texts, add_special_tokens=False), ends):
+            fires = np.zeros(row.size, dtype=bool)
+            fires[end[np.array([stop for _, stop in encoding.offsets], dtype=np.int64) - 1] - 1] = True
+            eot = row == BYTE_EOT
+            fires |= eot | np.append(eot[1:], False)
+            out.append(fires)
+        return out
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        rows = list(inputs.cpu().numpy())
+        keys = [row.tobytes() for row in rows]
+        missing = {key: row for key, row in zip(keys, rows) if key not in self.remembered}
+        if len(self.remembered) + len(missing) > self.REMEMBERED_ROWS:
+            self.remembered = {}
+            missing = dict(zip(keys, rows))
+        self.remembered.update(zip(missing, self.token_ends(list(missing.values()))))
+        p = torch.from_numpy(np.stack([self.remembered[key] for key in keys])).to(inputs.device).float()
+        return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
+
+    def reset(self) -> None:
+        pass
+
+
 class EntropyRouter(nn.Module):
     """A chunk where the next byte is most uncertain, at the level the batch's
     entropies must clear to meet the budget: the blog's BLT-like baseline, except
@@ -565,6 +619,8 @@ class EntropyRouter(nn.Module):
         scored = valid[:, :-1]
         return torch.where(scored.flatten(), nll, 0).sum() / scored.sum().clamp(min=1)
 
+    level = entropy
+
     def forward(self, h: Tensor) -> Tensor:
         p = (self.entropy(h) > self.threshold).float()
         return torch.cat([p.new_ones(p.size(0), 1), p[:, 1:]], 1) if self.forced else p
@@ -579,13 +635,64 @@ class EntropyRouter(nn.Module):
         self.threshold.copy_(self.entropy(h).quantile(1 - 1 / self.target))
 
 
+class SurpriseRouter(EntropyRouter):
+    """A chunk once its bytes have spent a budget of realised surprise, the nats
+    the same online predictor lost on each of them. A main step costs the same
+    whatever it reads, so each should read about as much: predictable strings
+    run long and surprising ones split, and two parses of one string fall into
+    step. ``threshold`` holds the budget, which the rate fixes: mean surprise
+    times bytes per chunk."""
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__(dim, target, first)
+        self.register_buffer("byte_rate", torch.zeros(BYTE_VOCAB))
+
+    def level(self, h: Tensor, inputs: Tensor) -> Tensor:
+        """Each byte's surprise, known once it has been read; nothing predicts the first."""
+        surprise = F.cross_entropy(self.predict(h[:, :-1]).flatten(0, 1), inputs[:, 1:].flatten(), reduction="none")
+        surprise = surprise.view(h.size(0), -1)
+        return torch.cat([surprise.new_full((h.size(0), 1), math.log(BYTE_VOCAB)), surprise], 1)
+
+    def forward(self, level: Tensor) -> Tensor:
+        """The parse, without a loop over bytes. From each byte a chunk could start at,
+        ``jump`` is the byte the next one would, and doubling it marks those the row's
+        parse reaches. A cut depends only on the surprise up to it."""
+        B, T = level.shape
+        spent = level.double().cumsum(1)
+        stop = torch.searchsorted(spent, F.pad(spent, (1, 0)) + self.threshold.double())
+        jump = torch.cat([stop + 1, stop.new_full((B, 1), T + 1)], 1)
+        reached = stop.new_zeros(B, T + 2)
+        reached[:, 1 if self.forced else 0] = 1
+        for _ in range(math.ceil(math.log2(T + 2))):
+            reached = reached.scatter_reduce(1, jump, reached, "amax")
+            jump = jump.gather(1, jump)
+        return reached[:, 1 : T + 1].float()
+
+    @torch.no_grad()
+    def calibrate(self, level: Tensor, rate: Tensor | None = None) -> None:
+        """A chunk overshoots its budget by a byte's part; the last step's ``rate`` says how far."""
+        mean = level.mean()
+        over = mean / rate.clamp(min=1e-3) - self.threshold if rate is not None else 0.0
+        self.threshold.copy_((mean * self.target - over).clamp(min=mean))
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        normal_init(self.hidden.weight)
+        self.hidden.bias.zero_()
+        normal_init(self.out.weight)
+        self.out.bias.zero_()
+        self.threshold.fill_(math.log(BYTE_VOCAB) * self.target)
+
+
 ROUTER_TYPES = {
     "pair": PairRouter,
     "unary": UnaryRouter,
     "self": SelfRouter,
     "stride": StrideRouter,
     "word": WordRouter,
+    "bpe": BpeRouter,
     "entropy": EntropyRouter,
+    "surprise": SurpriseRouter,
 }
 
 
@@ -790,13 +897,14 @@ class HNet(nn.Module):
         self.memory = StringMemory(config.memory_bits, d0, dims[1]) if config.memory_bits else None
         self.powers: dict[int, Tensor] = {}
         self.head = Linear(d0, BYTE_VOCAB)
-        # The entropy router's auxiliary is its own head's prediction, whole.
+        # A measuring router's auxiliary is its own head's fit, whole.
         rule = config.rate_control == "threshold" or config.router in RULE_ROUTERS
-        self.aux_scale = 1.0 if config.router == "entropy" else 0.0 if rule else config.ratio_weight
+        self.aux_scale = 1.0 if config.router in ("entropy", "surprise") else 0.0 if rule else config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
         self.last_stats: dict[str, Tensor] = {}
         self.collect_stats = True  # the engine clears this on steps it will not log
         self.last_trace: list[StageTrace] = []
+        self.surprise_seen: list[tuple[Tensor, Tensor, Tensor]] = []
         self.masks: dict[tuple[int, int], BlockMask] = {}
         self.compiled: dict[object, object] = {}
         self._compile = False
@@ -814,9 +922,10 @@ class HNet(nn.Module):
         self._compile = True
         for s, stage in enumerate(self.stages):
             self.compiled[("encoder", s)] = torch.compile(stage.encoder, dynamic=False)
-            self.compiled[("router", s)] = torch.compile(stage.router, dynamic=False)
+            # The oracle tokenizes on the host; the rest of its path stays compiled.
+            self.compiled[("router", s)] = stage.router if isinstance(stage.router, BpeRouter) else torch.compile(stage.router, dynamic=False)
             if isinstance(stage.router, EntropyRouter):
-                self.compiled[("router_level", s)] = torch.compile(stage.router.entropy, dynamic=False)
+                self.compiled[("router_level", s)] = torch.compile(stage.router.level, dynamic=False)
                 self.compiled[("router_loss", s)] = torch.compile(stage.router.loss, dynamic=False)
             self.compiled[("merge", s)] = torch.compile(stage.merge, dynamic=False)
             if stage.pool is not None:
@@ -894,6 +1003,9 @@ class HNet(nn.Module):
             h = self.part(("router_encoder", s), T, stage.router_encoder)(bare, self.mask_for(stage.router_encoder, T, inputs.device))
         if getattr(stage.router, "reads_bytes", False):
             return self.part(("router", s), inputs.size(1), stage.router)(inputs)
+        if isinstance(stage.router, SurpriseRouter):
+            level = self.part(("router_level", s), h.size(1), stage.router.level)(h, inputs)
+            return self.part(("router", s), h.size(1), stage.router)(level)
         return self.part(("router", s), h.size(1), stage.router)(h)
 
     def encode(self, s: int, x: Tensor) -> Tensor:
@@ -968,6 +1080,8 @@ class HNet(nn.Module):
         the one it was dealt to. ``row`` scope has no batch to keep."""
         S = len(self.stages)
         T = inputs.size(1)
+        if self.surprise_seen:
+            return self.plan_from_last_step(inputs, microbatch)
         rates: list[list[Tensor]] = [[] for _ in range(S)]
         levels: list[list[Tensor]] = [[] for _ in range(S)]
         counts = []
@@ -981,8 +1095,10 @@ class HNet(nn.Module):
                 h = None if s + 1 == S and stage.router_encoder is not None else self.encode(s, x)
                 p = self.route(s, h, inputs[rows])
                 hard = (p > 0.5) & valid
-                if isinstance(stage.router, EntropyRouter):
-                    levels[s].append(self.part(("router_level", s), T, stage.router.entropy)(h)[valid])
+                if isinstance(stage.router, SurpriseRouter):
+                    levels[s].append(self.part(("router_level", s), T, stage.router.level)(h, inputs[rows])[valid])
+                elif isinstance(stage.router, EntropyRouter):
+                    levels[s].append(self.part(("router_level", s), T, stage.router.level)(h)[valid])
                 elif stage.router.threshold is not None:
                     levels[s].append(torch.logit(p[valid], eps=1e-6) + stage.router.threshold)
                 elements = valid.sum().clamp(min=1).float()
@@ -995,7 +1111,9 @@ class HNet(nn.Module):
         # This batch's rate is the budget exactly. The next evaluation reads the
         # level the last batch left, so what it decides depends on no other row.
         for stage, logits in zip(self.stages, levels):
-            if logits:
+            if logits and isinstance(stage.router, SurpriseRouter):
+                stage.router.calibrate(torch.cat(logits))
+            elif logits:
                 stage.router.threshold.copy_(torch.quantile(torch.cat(logits), 1 - 1 / stage.config.target))
         order = torch.cat(counts).argsort(stable=True)
         groups = order.split(microbatch)
@@ -1013,7 +1131,13 @@ class HNet(nn.Module):
         stage = self.stages[s]
         L = x.size(1)
         h = self.encode(s, x)
-        p = self.route(s, h, inputs)
+        if isinstance(stage.router, SurpriseRouter):
+            level = self.part(("router_level", s), L, stage.router.level)(h, inputs)
+            p = self.part(("router", s), L, stage.router)(level)
+            if self.training:
+                self.surprise_seen.append((inputs, p > 0.5, level[valid].detach()))
+        else:
+            p = self.route(s, h, inputs)
         step = None if step_rates is None else step_rates[s]
         if isinstance(stage.router, EntropyRouter):
             rate = self.part(("router_loss", s), L, stage.router.loss)(h, inputs, valid)
@@ -1047,6 +1171,23 @@ class HNet(nn.Module):
             readout = (merged, chunks.prefix_id)
         self.last_trace.insert(0, StageTrace(p.detach(), ends, natural, valid, capacity, L, chunks))
         return out, rate, readout
+
+    @torch.no_grad()
+    def plan_from_last_step(self, inputs: Tensor, microbatch: int) -> tuple[Tensor, list]:
+        """A surprise router's plan with no encoder pass. Nothing it trains on depends on
+        this batch's rate, so the budget can be the last step's, and the rows' order, which
+        only saves padding, can come from what each byte tended to do. A row's cuts are
+        mostly a function of its bytes (R^2 of .8-.9 on the last byte alone)."""
+        router = self.stages[0].router
+        seen, ends, values = zip(*self.surprise_seen)
+        self.surprise_seen = []
+        bytes_, fired = torch.cat(seen).flatten(), torch.cat(ends).flatten().float()
+        router.calibrate(torch.cat(values), fired.mean())
+        total = fired.new_zeros(BYTE_VOCAB).scatter_add(0, bytes_, fired)
+        count = fired.new_zeros(BYTE_VOCAB).scatter_add(0, bytes_, torch.ones_like(fired))
+        router.byte_rate.copy_(total / count.clamp(min=1))
+        order = router.byte_rate[inputs].sum(1).argsort(stable=True)
+        return order, [None] * math.ceil(inputs.size(0) / microbatch)
 
     def forward(
         self, inputs: Tensor, targets: Tensor, ablate_global: bool = False, boundaries=None, step_rates=None

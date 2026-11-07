@@ -108,7 +108,7 @@ def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
         assert (other[:, t:] != base[:, t:]).any()
 
 
-@pytest.mark.parametrize("router", ["stride", "word", "entropy"])
+@pytest.mark.parametrize("router", ["stride", "word", "entropy", "surprise"])
 def test_a_future_byte_never_moves_a_score_under_a_fixed_rule(router):
     model = model_for(HNetConfig(stages=ONE, main=ATTENTION_MAIN, seq_len=512, router=router))
     torch.manual_seed(0)
@@ -383,3 +383,16 @@ def test_engine_runs_a_family_end_to_end(tmp_path: Path, monkeypatch):
     assert (identity.family, identity.variant, identity.declared) == ("hnet", "v2_unary", True)
     model = family.build(family.config(args))
     model.load_state_dict(payload["model"], strict=True)
+
+
+@pytest.mark.parametrize("variant", ["m1t1_matched_bpe", "m1t1_matched_bpe_delayed"])
+def test_bpe_oracle_trains_a_step_with_a_token_rate(variant):
+    config = dataclasses.replace(VARIANTS[variant], seq_len=512)
+    model = model_for(config)
+    text = list(("The cutting of language into tokens is older than the models that read them. " * 8).encode()[:512])
+    x = torch.tensor([text] * 4, device="cuda")
+    y = torch.cat([x[:, 1:], x[:, :1]], 1)
+    model.plan_step(x, y, 4)
+    loss = nll(model, x, y).mean()
+    rate = model.last_trace[0].ends.float().mean().item()
+    assert 0.1 < rate < 0.4 and loss.isfinite()

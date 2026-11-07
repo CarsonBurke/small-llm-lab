@@ -228,6 +228,74 @@ def test_word_rule_cuts_after_non_word_bytes_only():
     assert p[0].tolist() == [1, 0, 0, 1, 0, 1, 0, 1]
 
 
+def test_bpe_oracle_cuts_at_each_token_end_and_around_end_of_text():
+    model = _rule_model("bpe")
+    # " Hello| w|\xf6r|ld", then a stray byte as at a row's edge, end-of-text, " the".
+    row = [*" Hello wörld".encode(), 0xa9, BYTE_EOT, *b" the"]
+    p = model.route(0, None, torch.tensor([row]))[0]
+    assert (p > 0.5).nonzero().flatten().tolist() == [0, 5, 7, 10, 12, 13, 14, 18]
+    assert model.route(0, None, torch.tensor([row]))[0].equal(p)
+    assert len(model.stages[0].router.remembered) == 1
+
+
+def _parse(level, budget):
+    """The router's parse as a plain walk over the bytes."""
+    ends, spent = [], 0.0
+    for i, cost in enumerate(level):
+        spent += cost
+        ends.append(i == 0 or spent >= budget)
+        spent = 0.0 if ends[-1] else spent
+    return ends
+
+
+def test_surprise_parse_matches_a_walk_over_the_bytes():
+    router = _rule_model("surprise").stages[0].router
+    torch.manual_seed(0)
+    for budget in (0.5, 3.0, 11.0, 400.0):
+        level = torch.rand(5, 257).exp() * torch.rand(5, 1)
+        router.threshold.fill_(budget)
+        got = router(level).bool().tolist()
+        want = [_parse(row.tolist(), budget) for row in level.double()]
+        # The first byte is forced and spends nothing further: it closes a chunk of its own.
+        assert got == want
+
+
+def test_surprise_parse_reads_no_later_byte():
+    router = _rule_model("surprise").stages[0].router
+    router.threshold.fill_(4.0)
+    torch.manual_seed(0)
+    level = torch.rand(3, 300) * 3 + 0.01
+    base = router(level)
+    for t in (1, 50, 299):
+        changed = level.clone()
+        changed[:, t:] = torch.rand_like(changed[:, t:]) * 3 + 0.01
+        assert router(changed)[:, :t].equal(base[:, :t])
+
+
+def test_surprise_runs_long_where_the_predictor_is_sure_and_holds_the_rate():
+    router = _rule_model("surprise").stages[0].router
+    level = torch.cat([torch.full((1, 200), 4.0), torch.full((1, 200), 0.1)], 1)
+    router.threshold.fill_(8.0)
+    p = router(level)[0]
+    assert p[:200].sum() > 10 * p[200:].sum()
+    level = torch.rand(8, 4096).exp()
+    for _ in range(5):
+        rate = router(level).mean()
+        router.calibrate(level, rate)
+    assert router(level).mean().item() == pytest.approx(1 / router.target, rel=0.03)
+
+
+def test_surprise_plan_after_a_step_reads_no_encoder_and_moves_the_budget():
+    model = _rule_model("surprise")
+    router = model.stages[0].router
+    x = torch.randint(0, 256, (4, 64))
+    model.surprise_seen.append((x, torch.rand(4, 64) < 0.25, torch.rand(256) + 1))
+    before = router.threshold.clone()
+    order, rates = model.plan_step(x, x, 2)
+    assert sorted(order.tolist()) == [0, 1, 2, 3] and rates == [None, None]
+    assert not router.threshold.equal(before) and not model.surprise_seen
+
+
 def test_entropy_router_meets_the_budget_and_trains_only_its_head():
     model = _rule_model("entropy")
     router = model.stages[0].router

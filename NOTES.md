@@ -19482,3 +19482,59 @@ Composition, 768 dev expression prompts, new model, paired: `some_step_unseen` (
 Base dev .319 to .3346, +1.56 pp [+.30, +2.78], rising at the end after a dip to .2734 at 5000. Not uniform: algebra__linear_2d .160 to .004, linear_1d .164 to .098, lcm .164 to .090, add_sub_multiple .055 to .016; kth_biggest .445 to .664, mul .074 to .176, mul_div_multiple .078 to .180, closest .566 to .684.
 Forecasts: held + and - at least .5 (25%) not met; held * at least .3 (10%) met on the aggregate, largely sign variants; dev chain minus direct at least +5 pp (10%) met; base down at least 2 pp (50%) not met. I underestimated CE.
 Reading, correcting my RL1 inference: "computing the step is the limit" holds at RL's rate and credit, not for this model under CE at 10x the rate. One rate and mix: rate and loss are not separated. What changed for think100: there is now something to compose, and an external schedule gets +12 pp from it that the direct answer does not reach. That gap is what a thought could plausibly be for. Whether a thought can close it is unmeasured.
+
+## 2026-11-06: H-Net family, what cut placement is worth, and the gap to the control
+
+One seed, `--step-budget 600 --schedule-steps 2000` unless noted; noise about .004 BPB.
+Val BPB at step 600. Control `hbyte_gpt2_ctrl_h1743`: 1.4107 (final 1.3071).
+
+| Arm | BPB | FLOPs/byte | What it is |
+| --- | --- | --- | --- |
+| `m1t1_matched_bpe` | 1.4209 | 67.6M | GPT-2 token ends as cuts: an oracle that peeks |
+| `m1t1_matched_bpe_delayed` | 1.5387 | 67.6M | the same, read a byte late; may still leak |
+| `m1t1_matched` | 1.5609 | 75.8M | learned router |
+| `m1t1_matched_entropy` | 1.5640 | 73.7M | predicted next-byte entropy, thresholded |
+| `m1t1_surprise` | 1.5670 | 75.1M | accumulated realised surprise of an encoder-only predictor |
+| `m1t1_matched_word` | 1.5696 | 63.2M | after each non-word byte |
+| `m1t1_matched_word_delayed` | 1.6063 | 63.2M | prices the delay at about .037 on this rule |
+| `m1t1_value` (removed) | 1.6830 | about 75M | head regressed on measured counterfactual bits |
+
+Reading: causal cut rules cluster within .01. Subtracting the word rule's delay from
+`_bpe_delayed` gives about 1.50, but a red-team review argues 1.50-1.56 since leak may
+remain. So placement is at most about 40% of the .15 gap to the control, on one seed.
+
+**Value router: falsified.** A critic-like head on detached encoder state, with labels
+from swapped cuts and a no-grad decoder rerun. Frozen on its final weights (job 18070),
+a cut's true value retests at Spearman .86 but Q predicts it at .05 pooled, against a
+pre-registered .5. Kept cuts are worth +.04 bits against +2.1 in `m1t1_matched`, and
+main's contribution falls from 2.47 to .78 BPB. `random_minus_router_bpb` is -.0017. A
+review on a CPU proxy also found labels favour existing cuts (random layout: kept +.5,
+added -.15 bits), and rate swings of .01-.95 early. Its code stays in that run's `source`.
+
+**Surprise router: no gain from encoder-only surprise.** The budget holds the rate well
+(std .0046), and a causal parse runs with no loop over bytes. But repeated strings get
+2.29 splits on first use and 2.28 later, `random_minus_router_bpb` is .045, and chunks
+remain fragments. An earlier frozen test (`past` against `past_enc`) showed the whole
+model's surprise does respond to repetition, 2.79 to 1.125 on new words; the encoder's
+goes the wrong way, 2.05 to 3.94. Whole-model surprise was never trained: it needs main's
+output at the router.
+
+**Withdrawn proposal: soft read,** a per-byte view of main's output using distance from
+the cut. Review on `m1t1_matched_ceiling` (CPU stand-ins, not rerun by me): main's fading
+contribution by offset is mostly byte mix. With-main BPB is flat by offset within a byte
+class; a linear probe already recovers offset at 87% from h; and H(boundary | past), up
+to .217 bits/byte, can account for all of the oracle's peek.
+
+**Where the gap seems to be** (same review, moderate confidence): matched minus control
+is +.128 inside words, +.056 spaces and punctuation, +.023 word starts, -.063 control's
+stop term. BPE cuts move the inside-word part by only .015.
+
+**Task benchmark** (`pretraining/task_benchmark.py`, control against
+`hnet_m1t1_matched_ceiling_v7`; `ablation_results/task_benchmark/`): mean accuracy 0/5
+shot 57.6/56.2% against 46.5/46.8% (chance 31.2%); soft BPB 1.18/.98 against 1.60/1.24;
+capitals 96 against 33%; addition 60 against 21%. The ceiling wins only on repetition
+within a text (soft BPB .27/.12 against .38/.54). Both are under chance on `openbookqa`.
+
+Open: threshold arms ratchet in `plan_step`'s `torch.logit(...) + threshold`, so
+`m1t1_matched_threshold` is not a fair test of a threshold.
+
