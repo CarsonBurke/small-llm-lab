@@ -249,6 +249,18 @@ G1_HYBRID_V3N_MTP_T30 = replace(
     stages=(replace(STAGE0_N4, target=3.0),),
 )
 
+# Chunk-Level NextLat (reuses NextLatDynamicsModel on packed chunks, 257-way anchored KL,
+# 0 inference FLOPs!) directly on clean v1 tables + target=3.0 for exact apples-to-apples
+# comparison vs g1_hybrid_t30 and g1_hybrid_v3n_mtp_t30.
+G1_HYBRID_NEXTLAT_T30 = replace(
+    G1_HYBRID_T30,
+    trie_buckets=6_912,  # trim 256 rows (-0.52M) so +0.59M nextlat stays <= 64.05M total!
+    nextlat_weight=0.25,
+    nextlat_proj_factor=0.25,
+    nextlat_kl_weight=1.0,
+    nextlat_cos_weight=0.5,
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -266,6 +278,7 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_t30": G1_HYBRID_T30,
     "g1_hybrid_rd": G1_HYBRID_RD,
     "g1_hybrid_v3n_mtp_t30": G1_HYBRID_V3N_MTP_T30,
+    "g1_hybrid_nextlat_t30": G1_HYBRID_NEXTLAT_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

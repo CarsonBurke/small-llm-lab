@@ -50,6 +50,7 @@ from pretraining.engine.layers import (
     zero_init,
 )
 from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs, segment_reset_ema
+from pretraining.nextlat import NextLatDynamicsModel
 
 # 256 UTF-8 bytes + EOT (256) + 7 reserved control/alignment slots (257..263)
 # for future SFT/VAPO special atoms (<think>, </think>, <answer>, </answer>).
@@ -173,6 +174,13 @@ class HNet3Config:
     # Training-only Next-Chunk Multi-Byte MTP directly on main trunk z_k (0 inference FLOPs).
     mtp_bytes: int = 0
     mtp_weight: float = 0.25
+    # Training-only Chunk-Level NextLat dynamics + 257-way anchored KL (0 inference FLOPs):
+    # predicts z_{k+1}.detach() from (z_k, lifted[k+1].detach()) via NextLatDynamicsModel,
+    # anchored by byte-0 CE of chunk k+2 so nextlat_head cannot collapse.
+    nextlat_weight: float = 0.0
+    nextlat_proj_factor: float = 0.25
+    nextlat_kl_weight: float = 1.0
+    nextlat_cos_weight: float = 0.5
     # Attention backend for packed variable-length sequences ("flex" or SM120 FA4 "fa4").
     attn_backend: str = "flex"
     # Optimizer LR mode
@@ -199,6 +207,10 @@ class HNet3Config:
             raise ValueError("prev_chunk_bits > 0 requires chunk_trie_bits > 0")
         if self.mtp_bytes > 0 and len(self.stages) > 1:
             raise ValueError("mtp_bytes > 0 is currently supported only for 1-stage models")
+        if self.nextlat_weight < 0 or self.nextlat_kl_weight < 0 or self.nextlat_cos_weight < 0:
+            raise ValueError("nextlat weights must be non-negative")
+        if self.nextlat_weight > 0 and len(self.stages) > 1:
+            raise ValueError("nextlat_weight > 0 is currently supported only for 1-stage models")
         if not self.stages:
             raise ValueError("hnet3 needs at least one chunking stage")
         if self.logit_cap <= 0:
@@ -1211,6 +1223,13 @@ class HNet3(nn.Module):
             if config.mtp_bytes > 0
             else None
         )
+        # Training-only Chunk-Level NextLat dynamics + 257-way anchored readout (0 inference FLOPs)
+        self.nextlat_dyn = (
+            NextLatDynamicsModel(config.main.dim, proj_factor=config.nextlat_proj_factor)
+            if config.nextlat_weight > 0
+            else None
+        )
+        self.nextlat_head = Linear(config.main.dim, BYTE_VOCAB, bias=False) if config.nextlat_weight > 0 else None
         self._max_ngram_order = max(config.engram_orders + config.trie_orders, default=0)
         self.powers: dict[int, Tensor] = {}
 
@@ -1374,6 +1393,74 @@ class HNet3(nn.Module):
         nll = F.cross_entropy(logits.reshape(-1, BYTE_VOCAB), tgt.reshape(-1), reduction="sum", ignore_index=-100)
         return nll / n_valid
 
+    def _chunk_nextlat_loss(
+        self,
+        z_inner: Tensor,
+        lifted: Tensor,
+        layout: PackedLayout,
+        inputs: Tensor,
+        valid: Tensor,
+    ) -> Tensor:
+        """Training-only Chunk-Level NextLat loss (0 inference FLOPs, 257-way KL):
+
+        Predicts ``z_{k+1}.detach()`` from ``(z_k, lifted[k+1].detach())`` via the
+        official residual ``NextLatDynamicsModel``, supervised by:
+        1. Scale-invariant cosine hidden matching (prevents MSE scale collapse).
+        2. 257-way functional KL through ``nextlat_head`` (200x cheaper than 50k KL).
+        3. Anchor CE on ``nextlat_head(z_{k+1})`` predicting the real first byte
+           of chunk ``k+2`` (so ``nextlat_head`` cannot collapse to uniform).
+        """
+        M = layout.capacity
+        if M < 2 or self.nextlat_dyn is None or self.nextlat_head is None:
+            return z_inner.new_zeros((), dtype=torch.float32)
+        same_doc = (
+            layout.valid_slot[:-1]
+            & layout.valid_slot[1:]
+            & (layout.chunk_doc_id[:-1] == layout.chunk_doc_id[1:])
+        )
+        if not bool(same_doc.any()):
+            return z_inner.new_zeros((), dtype=torch.float32)
+        z_k = z_inner[0, :-1]
+        e_next = lifted[0, 1:].detach().type_as(z_k)
+        z_tgt = z_inner[0, 1:].detach()
+        z_pred = self.nextlat_dyn(z_k, e_next)
+
+        # 1. Scale-invariant cosine hidden matching
+        mask_f = same_doc.float()
+        n_pairs = mask_f.sum().clamp(min=1.0)
+        cos_err = 1.0 - F.cosine_similarity(z_pred.float(), z_tgt.float(), dim=-1)
+        cos_loss = (cos_err * mask_f).sum() / n_pairs
+
+        # 2. Functional 257-way KL (teacher detached)
+        logits_t_raw = softcap(self.nextlat_head(z_tgt).float())
+        logits_s = softcap(self.nextlat_head(z_pred).float())
+        logp_t = F.log_softmax(logits_t_raw.detach(), dim=-1)
+        logp_s = F.log_softmax(logits_s, dim=-1)
+        kl_per = (logp_t.exp() * (logp_t - logp_s)).sum(-1)
+        kl_loss = (kl_per * mask_f).sum() / n_pairs
+
+        # 3. Anchor CE on nextlat_head(z_tgt) predicting byte 0 of chunk k+2 (strictly causal for z_{k+1})
+        with torch.no_grad():
+            flat_inputs = inputs.flatten()
+            flat_valid = valid.flatten()
+            BL = flat_inputs.numel()
+            pos = layout.end_pos[1:] + 1  # byte right after chunk k+1 ends
+            in_bounds = pos < BL
+            pos_c = pos.clamp(max=BL - 1)
+            tgt_b = flat_inputs[pos_c]
+            has_next = in_bounds & flat_valid[layout.end_pos[1:].clamp(max=BL - 1)] & (tgt_b != BYTE_EOT) & (tgt_b >= 0) & (tgt_b < BYTE_VOCAB)
+            # Only anchor when chunk k+1 is strictly inside the same doc as k+2 (or non-EOT next byte)
+            if M >= 3:
+                same_next = torch.zeros_like(same_doc)
+                same_next[:-1] = layout.valid_slot[1:-1] & layout.valid_slot[2:] & (layout.chunk_doc_id[1:-1] == layout.chunk_doc_id[2:])
+                has_next = has_next & same_next
+            tgt_b = torch.where(has_next, tgt_b, tgt_b.new_full((), -100))
+        ce_loss = F.cross_entropy(logits_t_raw, tgt_b, ignore_index=-100)
+        if not torch.isfinite(ce_loss):
+            ce_loss = z_inner.new_zeros((), dtype=torch.float32)
+
+        return self.config.nextlat_cos_weight * cos_loss + self.config.nextlat_kl_weight * kl_loss + ce_loss
+
     def _run_stage(
         self,
         s: int,
@@ -1522,6 +1609,8 @@ class HNet3(nn.Module):
             )
             if self.training and self.mtp_heads is not None and self.config.mtp_weight > 0 and s == 0 and not ablate_global:
                 aux = aux + self.config.mtp_weight * self._next_chunk_mtp_loss(z_inner, layout, inputs, valid)
+            if self.training and self.nextlat_dyn is not None and self.config.nextlat_weight > 0 and s == 0 and not ablate_global:
+                aux = aux + self.config.nextlat_weight * self._chunk_nextlat_loss(z_inner, lifted, layout, inputs, valid)
 
         if ablate_global and s == 0:
             z_inner = torch.zeros_like(z_inner)
@@ -1815,6 +1904,13 @@ def initialize(model: HNet3, seed: int) -> None:
     zero_init(model.head)
     if model.mtp_heads is not None:
         zero_init(model.mtp_heads)
+    if model.nextlat_dyn is not None:
+        model.nextlat_dyn.norm_x.weight.fill_(1.0)
+        for m in model.nextlat_dyn.mlp.modules():
+            if isinstance(m, nn.Linear):
+                m.weight.normal_(mean=0.0, std=0.02)
+    if model.nextlat_head is not None:
+        zero_init(model.nextlat_head)
     if model.trie_readout is not None:
         model.trie_readout.prefix_embed.weight.normal_()
         if model.trie_readout.prefix_proj is not None:
@@ -1883,6 +1979,8 @@ def direct_outputs(model: HNet3) -> list[nn.Parameter]:
     outputs = [model.head.weight]
     if model.mtp_heads is not None:
         outputs.append(model.mtp_heads.weight)
+    if model.nextlat_head is not None:
+        outputs.append(model.nextlat_head.weight)
     if model.trie_readout is not None:
         outputs.append(model.trie_readout.head.weight)
     if model.chunk_trie is not None:

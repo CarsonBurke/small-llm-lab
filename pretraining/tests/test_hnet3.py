@@ -276,6 +276,35 @@ def test_v3_mtp_aux_loss_and_decoupled_ema_gate_train_and_skip_at_eval():
     assert aux_ev.abs().max().item() == 0.0
 
 
+def test_chunk_nextlat_trains_dynamics_and_skips_at_eval_and_is_causal():
+    torch.manual_seed(0)
+    cfg = _small_attn_config(
+        nextlat_weight=0.25,
+        nextlat_proj_factor=0.5,
+        nextlat_kl_weight=1.0,
+        nextlat_cos_weight=0.5,
+        ratio_weight=0.0,
+    )
+    model = _live_model(cfg)
+    x = torch.randint(0, 256, (2, 48))
+    y = torch.roll(x, -1, 1)
+    model.train()
+    nll_tr, aux_tr = model(x, y)
+    assert aux_tr.mean().item() > 0.0
+    (nll_tr.mean() + aux_tr.mean()).backward()
+    assert model.nextlat_head.weight.grad is not None and model.nextlat_head.weight.grad.abs().sum() > 0
+    dyn_grads = [p.grad.abs().sum().item() for p in model.nextlat_dyn.mlp.parameters() if p.grad is not None]
+    assert dyn_grads and sum(dyn_grads) > 0
+    # Eval must skip NextLat completely (0 aux loss when ratio_weight=0).
+    model.eval()
+    base, aux_ev = model(x, y)
+    assert aux_ev.abs().max().item() == 0.0
+    x2 = x.clone()
+    x2[:, 24:] = torch.randint(0, 256, x2[:, 24:].shape)
+    other, _ = model(x2, y)
+    torch.testing.assert_close(other[:, :24], base[:, :24], atol=1e-5, rtol=1e-5)
+
+
 def test_step_batch_matches_full_forward_exactly():
     torch.manual_seed(1)
     model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))
