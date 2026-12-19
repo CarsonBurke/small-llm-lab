@@ -2,7 +2,7 @@
 
 Reads each run's canonical ``metrics.jsonl`` bench records (512 held-out
 prompts x 16 samples) and, if present, a greedy (T = 0) bench-only run per
-(run, step) (``scripts/submit_greedy_bench_20261021.sh``). For each pair of
+(run, step) (historical ``submit_greedy_bench_20261021.sh``, tag ``pre-cleanup-20261218``). For each pair of
 runs (DG, RLOO) sharing a seed, at one bench step, per prompt:
 
 - ``kt``: log((k + 1/2) / (n + 1)), the Krichevsky-Trofimov estimate of
@@ -168,7 +168,7 @@ def main() -> None:
         raise SystemExit(
             f"greedy accuracy is pre-registered but missing at snapshot step "
             f"{greedy_step} for: {', '.join(missing)} "
-            "(scripts/submit_greedy_bench_20261021.sh RUN STEP); pass "
+            "(produced by the archived submit_greedy_bench_20261021.sh, tag pre-cleanup-20261218); pass "
             "--allow-missing-greedy for a provisional verdict")
     if not missing:
         for run in runs:

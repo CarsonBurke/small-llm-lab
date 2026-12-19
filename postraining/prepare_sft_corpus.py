@@ -1,6 +1,6 @@
 """Build a large single-epoch SFT corpus in the canonical answer-fence schema.
 
-``prepare_sft_traces``/``prepare_sft6_bare`` curate a few tens of thousands of
+``prepare_sft_traces`` curates a few tens of thousands of
 verified traces.  That corpus is the wrong shape for this stage: three epochs
 over the retired v6 traces drove holdout completion CE from 3.9449 to 0.9009
 while the derived policy still scored 0.00 on every DeepMind interpolate
