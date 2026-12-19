@@ -19538,3 +19538,670 @@ within a text (soft BPB .27/.12 against .38/.54). Both are under chance on `open
 Open: threshold arms ratchet in `plan_step`'s `torch.logit(...) + threshold`, so
 `m1t1_matched_threshold` is not a fair test of a threshold.
 
+
+## 2026-11-12: attention credit ratchet sim, sparse routing with a learned, exploring router (`sims/attention_credit/`)
+
+The sim (`sims/attention_credit/README.md`) is a one-layer attention reader with
+frozen superposed embeddings. It reproduces the softmax credit ratchet from
+"Stuck in a Loop": the exact score gradient of key j is -a_j A_j, so a buried
+useful key gets almost no update. The default task: retrieval, n_cues 64,
+context 512, decoys (decoy_match 0.5), local_shortcut 0.5, 1500 steps. Paired
+runs share seeds. Excess is loss above the Bayes optimum in nats, lower is
+better. Sweeps are in `logs/attention_credit/`.
+
+**Earlier results in this line, recorded here for the first time** (5 seeds unless stated):
+- Dense credit rules, from scratch (`explore_v1`):
+  - No rule beats vanilla on loss.
+  - The posterior rules raise answer mass, but they raise decoy mass too, and the
+    average task gets worse in 5 of 5 seeds.
+  - Judge these rules by paired excess, not by attention mass.
+- Lock-release (`ratchet_v2`). Retrieval attention is held at mass 0.9 on the last
+  position for 400 steps, then released. Paired change in retrieval excess:
+  - posterior_cal_half (prior power 0.5): -0.30 at beta 3 (5/5), -0.19 at beta 1 (4/5);
+  - scout_half: -0.10 (4/5);
+  - oracle attention: -1.2.
+
+  A flat prior (tau 0: posterior_cal_flat, scout) and uniform_natural hurt every task.
+- marg_scores_k32 fails because the objective is wrong, not the estimator. Its
+  "read one key alone" counterfactual is off-distribution for a readout that has
+  not been trained.
+- beta > 1 commits early on noise.
+- A shortcut that is right half the time saturates the margin to 30-60 nats.
+- At a locked state, the answer key's advantage is only about 1.2 SD above other
+  keys, and it is the top key in about 10% of rows.
+- Superseded lock pilots: a decoy lock bootstrapped the answer, and a one-sided
+  lock saturated.
+- The scout is a slowly fitted critic used directly as a gradient, which is a
+  persistent-bias risk.
+- `sparse_v1` (CPU, 3 seeds): the counterfactual-utility router at beta 100 shares
+  wq and wk with attention. Its loss took over their gradient share and collapsed
+  attention (routed mass 0.02-0.03).
+- `sparse_v2` (5 seeds), retrieval excess for LSA / dense / oracle:
+  - filler_vocab 0: 1.14 / 0.87 / 0.14;
+  - filler_vocab 64: 0.56 / 0.44 / 0.20.
+
+  The regret-adaptive budget matches LSA at fv64 (0.50) and is worse at fv0 (1.37).
+
+**This round.** The user's direction was "LSA with exploration of alternatives,
+done right". Built in `sparse.py`, with CPU contract tests in
+`tests/test_attention_credit_sim.py`:
+- **Learned router.** It has its own W_rq and W_rk, on detached ln_q/ln_k
+  features, initialised as copies of attention's. Logit:
+  rq · mean(rk)/sqrt(dh) + log n_b.
+  - Target: attention's mass on each read cluster, renormalised over the read set
+    (listwise CE).
+  - By Luce's choice axiom, r = l + c is stationary for every subset, so the fixed
+    point does not depend on the sampling distribution and no IS weights are
+    needed. Tested with free logits: sampled reads recover the ranking, greedy
+    reads never do.
+  - Its loss reaches only its own parameters (tested).
+  - Variants: a Quest-style max/min bound summary instead of the mean; a
+    counterfactual-utility target on its own parameters.
+- **Exploration, training only, from per-member CPU streams:**
+  - `gumbel`: Plackett-Luce over the router.
+  - `slot`: greedy top k-1, plus one draw from 0.5 softmax + 0.5 uniform.
+  - `hindsight`: the last slot drawn from the label's posterior over clusters,
+    logsumexp_j beta A_j(y) on the provisional read.
+- **Bounds:**
+  - `exact`: ranks by attention's true cluster log-mass, using dense compute.
+  - `*_oracle_train`: answer clusters forced into training reads, with the
+    router's top k at eval.
+- **Red-team reviews.** A design review and a code review were done. They found
+  the exact router's underflow, which was fixed before the run.
+
+Pre-registered success criterion: the full method (learned + slot) beats LSA by
+more than 2 paired SE in both filler settings, with eval answer-cluster recall
+of at least 0.90 / 0.98. Credit goes to exploration only if it beats the same
+router without exploration, and to the learned router only if it beats LSA with
+the same exploration.
+
+**Results** (`lsa_explore_v1`, 10 seeds). Paired change in final retrieval
+excess against sparse_lsa (LSA itself: 1.15 at fv0, 0.47 at fv64), as
+fv0 | fv64, with seeds improved in brackets:
+
+| arm | fv0 | fv64 |
+|---|---|---|
+| vanilla (dense) | -0.38±0.10 (8) | -0.11±0.03 (9) |
+| oracle | -1.01±0.12 (10) | -0.29±0.02 (10) |
+| exact (bound) | -0.12±0.09 (5) | -0.13±0.02 (10) |
+| learn | +0.01±0.10 | +0.00±0.02 |
+| learn_slot (the method) | +0.17±0.04 (0) | +0.05±0.02 (3) |
+| learn_gumbel | +0.26±0.09 (1) | +0.20±0.10 (0) |
+| learn_bound_slot | +0.12±0.09 | -0.03±0.01 (8) |
+| learn_utility_slot | +0.25±0.12 | +0.53±0.07 (0) |
+| lsa_slot / lsa_gumbel | +0.07 / +0.27 | +0.00 / +0.21 |
+| learn_hindsight beta 1 | -0.02±0.07 | +0.02±0.03 |
+| lsa_hindsight beta 1 / 4 | -0.15±0.10 / 2.47 abs | +0.05±0.03 / 1.15 abs |
+| lsa_oracle_train | -0.90±0.12 (10) | -0.16±0.02 (10) |
+| learn_oracle_train | -0.91±0.12 (10) | -0.18±0.03 (10) |
+
+**Verdict: the criterion failed.** Every label-free arm is at or below LSA.
+
+**What the curves say:**
+- **The bottleneck is attention's training-time search, not the router.**
+  - Any router whose information comes from attention (LSA, learned, exact) reads
+    the answer cluster in about 45% of rows at step 0. That is the best head of
+    four, at k/K = 12.5% each.
+  - Answer mass stays near 0.01 until step 400+.
+  - The oracle reads it every time and reaches mass 0.40 by step 300.
+  - Forcing the answer in at training only gives eval selection of 0.99 by step
+    800, with LSA's own logits. Training reads deliver all but 0.11-0.13 nats of
+    the oracle's gain.
+- **A router fitted to attention cannot outrank attention.** Even the exact bound
+  only matches dense attention at fv64, and stays worse than dense at fv0, where
+  holder keys make attention's own ranking wrong.
+- **Exploration finds nothing it could not already find.** Routing before
+  attention learns is near random already. A floored slot adds about 1/58 per
+  head, and replacing a greedy slot costs reads later on.
+- **Hindsight does not raise the training-time answer selection** (0.42 against
+  greedy 0.42 at fv0; 0.86 against 0.83 at fv64, beta 4). At beta 4 it raises
+  attention entropy from about 2.1 to 3.9.
+  - Reading: the label-chosen cluster usually holds a key with token y (a chance
+    holder, a decoy, a noisy label), so it leaks y into the read, and attention
+    learns to spread over it.
+  - Posterior sampling is right for a mixture model's likelihood, not for a model
+    evaluated on its greedy read.
+  - The oracle-train bound does not leak, because the binding's location is a
+    function of x, not of y.
+  - Why the proposal misses the binding is untested (its rank of the answer
+    cluster was not logged).
+- **Once attention is trained, the learned router is a slightly better router.**
+  learn_oracle_train against lsa_oracle_train: -0.018±0.007 (fv0) and
+  -0.024±0.007 (fv64), 9/10 seeds each.
+
+**Lock-release** (`lsa_lock_v1`, fv64, 10 seeds). Every routed arm stays locked,
+including the oracle: answer mass 0.08, retrieval excess -0.13±0.09 against LSA.
+The lock holds the always-read window key, so the ratchet is inside the read,
+and no routing choice changes the softmax credit there. posterior_cal_half at
+beta 3 (dense) is the only arm that escapes partially: -0.25±0.07 (9/10). It is
+also +0.017 on local in 0/10 seeds.
+
+**Takeaways:**
+- Sparse routing can only deliver oracle-like reads if something tells the router
+  where the answer is before attention knows it. A label-free router at matched
+  compute has no such source in this sim.
+- The leverage is x-measurable training reads (oracle_train: a curriculum that
+  needs the binding's location) or credit inside the read (posterior rules).
+- Next candidates:
+  - posterior_cal_half inside sparse reads. Sparse runs refuse non-vanilla rules
+    today, and each rule's behaviour on masked keys would need checking first.
+  - A label-free proxy for x-measurable relevance.
+- The negative results above apply to this one-layer sim with frozen embeddings.
+  A deeper model could move keys upstream.
+
+### Follow-up, same day: exact chunk posteriors, and posterior credit inside the read
+
+**What changed.** The user asked for the two earlier chunk ideas to be retried
+properly. One was the CE-against-a-posterior ("CE-like") credit; the other was
+gradient or mass evidence on chunks.
+
+Diagnosis of why the first attempts failed:
+- The counterfactual router scored a cluster by a first-order move onto its
+  *mean* value. That is diluted by about 16 times and off-distribution.
+- The mass target copies attention, so it can never lead it.
+- Posterior rules could not run inside sparse reads at all.
+
+Built in `sparse.py`, "Chunk posteriors":
+- **Exact chunk likelihoods.** L_c(y) = p(y | head h reads chunk c alone, with
+  its own softmax restricted to c, other heads unchanged), through the full
+  nonlinear readout. It is computed for every cluster from the dense scores,
+  so it is training-time dense compute.
+- **Posterior.** rho = softmax(tau log prior + log L).
+  - Uncalibrated at tau 1 (`_raw`), pi - rho is REALM's mixture-likelihood
+    gradient, with L held fixed.
+  - Calibrated (`E_p[rho(y')] - rho(y)`): the bare name is tau 1; `_half` is
+    tau 0.5.
+- **(A) `learn_post*`.** The learned router is trained toward rho over every
+  cluster. Each component reads its cluster together with the window, so
+  window-answered queries get no update.
+- **(B) `*_chunk*`.** The same update on attention's own cluster log-masses
+  inside the read, with the window as one more component. It is off during the
+  lock, as the credit rule is.
+- **Posterior credit rules inside sparse reads.** `credit.posterior` now masks
+  unread keys, and the sweep keys `credit` and `credit_beta` enable it.
+- **Red team.** One bug: the float32 NaN in `answer_lift` under the read mask,
+  fixed and tested. It also led to calibrating the router target, giving it
+  the window, and splitting the raw, tau 1 and tau 0.5 arms apart.
+
+**From scratch** (`lsa_chunk_v1`, 10 seeds). LSA reproduces exactly (1.15 /
+0.47). Paired change in retrieval excess against LSA, fv0 | fv64:
+
+| arm | fv0 | fv64 | note |
+|---|---|---|---|
+| learn_post_raw / learn_post / learn_post_half | +0.30 / +0.43 / +0.44 | +0.20 / +0.59 / +0.79 | worse: 0-2/10 seeds improved |
+| learn_post_chunk | +0.40 | +0.63 | |
+| lsa_chunk_raw / lsa_chunk / lsa_chunk_half | +0.30 / +0.10 / -0.11±0.12 | +0.05 / +0.05 / +0.06 | within noise except raw at fv0 |
+| lsa + posterior_cal_half b1 / b3 | -0.15±0.12 / -0.04 | +0.01 / +0.07 | average +0.11 to +0.28 (0/10) |
+
+**Why the router posterior fails.**
+- Its own telemetry shows the exact chunk likelihood does not single out the
+  answer's cluster. The answer cluster's rank among all clusters stays
+  0.41-0.53 for the whole run (0 = singled out, 0.5 = chance).
+- One label cannot tell the binding's chunk from chunks that hold a chance key
+  with token y. Within-chunk attention is also flat until attention has
+  learned, so the binding key is diluted inside its chunk's read.
+- What separates the binding is the cue match, a function of x, and the
+  router would have to learn that conjunction from a target that is mostly
+  noise. It does not in 1500 steps, and it loses the attention-copy ranking it
+  started with. At fv0 the answer cluster's logit rank stays at 0.49-0.50 all
+  run, and eval selection of the answer cluster is 0.55, against LSA's 0.78.
+
+**Lock-release** (`lsa_chunk_lock_v1`, fv64, 10 seeds). Paired change against
+sparse_lsa, which locks at retrieval excess 1.57:
+
+| arm | retrieve | local | average |
+|---|---|---|---|
+| lsa + posterior_cal_half b3 (masked to the read) | -0.36±0.08 (9) | +0.017 (0) | +0.00 |
+| oracle + posterior_cal_half b3 | -0.72±0.15 (10) | +0.019 (0) | +0.05 |
+| oracle_chunk_half | -0.54±0.14 (8) | +0.012 (1) | -0.15±0.06 (8) |
+| lsa_chunk_half | -0.12±0.05 (10) | +0.006 | -0.10±0.05 |
+| oracle (routing alone) | -0.13±0.09 | | |
+| lsa_chunk / _raw, oracle_chunk / _raw | -0.03 to -0.25, noisy | | |
+| learn_post / learn_post_chunk | +0.04 (still locked) | -0.002 | -0.37±0.12 (9) |
+
+**Reading.**
+- Under a lock, credit inside the read is the lever, and the masked
+  first-order key posterior is the best rule found.
+  - The dense posterior_cal_half gave -0.25 in `lsa_lock_v1`.
+  - Inside LSA's read it gives -0.36, plausibly because masking removes the
+    unread keys from its denominator. That reading is not separately tested.
+  - With the answer cluster guaranteed in the read, it gives -0.72.
+- Chunk-level credit moves mass between chunks but not toward the key, so
+  attention spreads (oracle_chunk_half entropy 2.0 against 0.6). It helps the
+  spread task (average), and does less than the key rule on retrieval.
+- The uncalibrated (`_raw`) forms do nothing or hurt, as the red team
+  predicted. Their error is zero-mean under the mixture's predictive, not the
+  model's.
+- learn_post's average gain under the lock (-0.37, 9/10) is unexplained; it
+  was not investigated. Its retrieval head stays fully locked (top mass 0.98).
+- From scratch, every in-read credit rule costs the average task. That is the
+  dense finding again: posterior rules are a lock-release tool here, not a
+  general improvement.
+
+**Next, if continued:**
+- Key-level posterior credit with exact rather than first-order evidence that
+  stays on-distribution. Single-key reads (marg) are not on-distribution.
+- A router target conditioned on the greedy read: the exact value of adding c
+  to S, as the red team suggested.
+- Probing learn_post's average-task gain.
+
+### Follow-up 2: an uncertainty bonus, a separate mixture scout, and a task gate
+
+**Corrections to the follow-up above.** An independent re-analysis of the raw
+metrics (a Codex session, read-only) reproduced the effect sizes, with three
+corrections:
+- `oracle_chunk_raw` is not null under the lock. It gives -0.25±0.12 (9/10).
+- "Every in-read credit rule costs the average task from scratch" holds for
+  the key posterior only. `lsa_chunk_half` changes average by -0.01±0.01.
+- learn_post's average gain under the lock is no longer unexplained.
+  - Its router keeps training through the lock, since only attention's credit
+    is off. By release it is already -0.23±0.05 better (10/10).
+  - The average-task router rank falls from 0.26 to 0.02.
+  - Most of the gain comes from rescuing LSA seeds 1, 6 and 7, whose average
+    reads miss the marked keys. Another seed improves by spreading its mass
+    (entropy 3.6 against 1.1) while holding less of it on the answer.
+  - The average marker is one shared relation, which is easy for a router.
+    Retrieval needs 64 cue relations, and it stays locked.
+
+**Uncertainty bonus (`probe_bonus` kappa).** The posterior rule's prior gains
+kappa times sigma_j, where sigma_j is the standard deviation of key j's
+advantage under the model's own predictive. The idea is to credit keys whose
+value would change the prediction, the "explore without believing"
+distinction. The result is negative.
+- Lock (`probe_lock_v1`). Against posterior_cal_half without the bonus, dense
+  retrieval changes by:
+  - -0.005±0.013 at kappa 1;
+  - -0.01±0.04 at kappa 3;
+  - +0.10±0.06 at kappa 10.
+  Sparse kappa 10 changes by +0.25±0.07.
+- The bonus does reach the answer: at kappa 10 it raises the answer's
+  credit-prior log mass by 2.7 nats. It does not turn that into learning.
+- From scratch (`probe_v1`), kappa 3 is worse than the bonus-free rule in
+  every cell: +0.10 to +0.28 retrieval, with more sharpening.
+
+**Mixture scout (`mixture.py`; arms `mix_post`, `mix_prior`, and the
+`_locked` variants).** The scout is a separate scorer and a single-key expert
+on the read's detached features. It is trained on the exact hard-attention
+likelihood -log sum_z pi(z) L(y|z). Head 0 is distilled toward the scout's
+posterior, or toward its label-free prior. The scout never enters the read.
+`_locked` also locks the scout's prior during the lock, which is the honest
+test: an explorer with the same history as attention.
+
+Lock-release (`mix_lock_v1`, fv64, 10 seeds). Paired change against vanilla
+(retrieval excess 1.59, accuracy 0.55):
+
+| arm | retrieve | acc | local | average |
+|---|---|---|---|---|
+| oracle_attn (supervised bound) | -1.24±0.01 (10) | 0.91 | +0.004 | -0.11±0.07 |
+| mix_post | -1.07±0.02 (10) | 0.85 | +0.020 | -0.26±0.09 (6) |
+| mix_prior | -1.05±0.03 (10) | 0.85 | +0.020 | -0.26±0.09 (6) |
+| posterior_cal_half_ret b3 | -0.58±0.11 (10) | 0.70 | +0.023 | +0.20±0.07 (3) |
+| mix_post_locked | -0.44±0.12 (10) | 0.67 | +0.011 | -0.13±0.05 (6) |
+| mix_prior_locked | -0.40±0.11 (9) | 0.66 | +0.011 | -0.13±0.05 (6) |
+| posterior_cal_half b3 | -0.27±0.09 (9) | 0.61 | +0.019 | -0.05±0.09 |
+| marg_scores_k32 | +0.01±0.01 (4) | 0.54 | -0.001 | +0.22±0.09 |
+
+Reading:
+- **The exact mixture likelihood escapes a lock.** Its own prior was forced
+  onto the last position for 400 steps. The locked scout's answer rank sits at
+  0.42 through the lock, then falls to 0.11 by step 1500 (prior mass on the
+  answer 0.28). Attention's answer mass tracks the prior's almost exactly
+  (0.26-0.28).
+  - It is still rising at the end of the run, so the -0.44 is a lower bound
+    on where it settles. 1500 steps is not converged.
+  - It beats posterior_cal_half by -0.18±0.07 (7/10).
+  - It beats `marg_scores_k32`, the soft readout fed one key, by -0.45. That
+    supports the expert being on-distribution as the thing that matters.
+- **The label is not needed.** Distilling the label-free prior matches the
+  posterior target to within noise in every arm. What does the work is
+  evidence accumulated in a scorer that is trained on the mixture likelihood
+  and kept out of the read. Shaping attention's gradient per label is not
+  what does it.
+- **An unlocked scout is almost the oracle** (0.85 against 0.91 accuracy).
+  - Its prior learns the binding during the lock (rank 0.47 to 0.24 by step
+    400, 0.008 at the end), and attention follows after release.
+  - This arm is not a fair escape test, since the explorer never had the
+    history. It is what a scout with untouched history buys.
+- **The task gate does not localise the damage.** Restricting the posterior
+  rule to retrieval queries (`_ret`) helps retrieval more (-0.31±0.06 against
+  ungated). It makes average worse by +0.25±0.06.
+  - Under a lock, the rule on average queries is itself part of the average
+    task's escape. So this arm cannot isolate cross-task damage.
+  - The from-scratch `_ret` arm below is the cleaner test.
+
+From scratch (`mix_v1`, 10 seeds). Paired change against vanilla, fv0 | fv64:
+
+| arm | retrieve | acc | average |
+|---|---|---|---|
+| oracle_attn | -0.55±0.16 \| -0.08±0.02 | 0.95 \| 0.93 | +0.06 \| +0.04 |
+| mix_post | -0.28±0.10 (10) \| -0.03±0.02 (6) | 0.86 \| 0.91 | +0.03 \| +0.03 |
+| mix_prior | -0.25±0.08 (10) \| -0.03±0.02 (6) | 0.85 \| 0.91 | +0.04 \| +0.03 |
+| posterior_cal_half b1 | +0.29±0.08 (1) \| +0.10±0.02 (1) | 0.69 \| 0.87 | +0.32 \| +0.14 |
+| vanilla | 0.77 \| 0.36 excess | 0.77 \| 0.90 | 0.57 \| 0.52 excess |
+
+- The scout gets about half the supervised oracle's gain where chance holders
+  make the label ambiguous (fv0). It is neutral where vanilla already ends
+  near the oracle (fv64).
+- Its average-task cost (+0.03) is at or below the oracle's (+0.04 to
+  +0.06). That makes it a cost of steering head 0 toward retrieval, not of
+  the scout's evidence. posterior_cal_half costs +0.14 to +0.32.
+- **From scratch, the damage crosses tasks through shared weights.** Paired
+  against ungated posterior_cal_half b1, fv0 | fv64:
+  - vanilla's average is -0.21±0.01 | -0.14±0.01 better;
+  - the gated `_ret` b1's average is -0.04±0.07 | -0.10±0.01 better.
+  So with the rule never acting on an average query, most of the fv0 cost
+  and about a third of the fv64 cost remain.
+  - At b3 the gate makes average worse still: +0.29±0.05 | +0.06±0.02.
+  - Gated retrieval (acc 0.71 | 0.88) stays below vanilla (0.77 | 0.90).
+  - The gate is not a fix. The rule's update on retrieval rows reshapes the
+    shared wq/wk, and every task reads through them.
+- An independent check of `probe_v1`'s probe tensors finds that posterior
+  credit sharpens average-task attention in all 40 seed-head pairs at fv64
+  (entropy -2.9±0.1). The cost is concentration, not missed keys: answer
+  mass rises by +0.22 while excess worsens.
+  - The logs record no parameter norms or per-task gradient shares, so the
+    norm-growth and gradient-share explanations stay untested.
+
+**Net.**
+- The first-order posterior credit rules were a stand-in for the exact
+  hard-attention mixture likelihood.
+- Optimised in its own parameters and distilled into attention, the mixture
+  escapes a lock that its own history also suffered. It does so faster than
+  any credit rule, and it costs the spread task nothing beyond what steering
+  toward the right keys costs.
+- Next:
+  - Run the locked scout to convergence (3000+ steps).
+  - Distil every head, not only head 0, which needs a per-head expert or a
+    head-assignment step.
+  - Find a mixture likelihood that does not enumerate T keys: sample from the
+    prior plus the read's top-k. That is the version that could reach a real
+    model.
+
+## 2026-11-13: attention credit sim, separating exploration from belief inside the update (`sims/attention_credit/`)
+
+**Question (user).** Can attention explore what it is uncertain about without that changing what it believes, without a separate network such as the scout? Existing modules (sigmoid, null key, NormSoftmax, output gate, differential) were ruled out up front. They change the kernel or the use of a read, not the coupling.
+
+**Ideation** (three independent agents, a lens each). Their findings:
+- **Every exp-family read keeps the gate.** A buried key's credit is at most a_j times a constant. Probability-space pooling (a mixture), or a kernel whose log-slope is large where the weight is small, is required to change that. For example, the Born kernel w = u²/Σu² gives credit ∝ √a, Fisher-Rao dynamics.
+- **Per-key stop-gradient rewrites move a shared optimum.** Rows are not individually stationary there.
+- **The posterior rule's damage is a temperature bias.** The departure from the exact gradient tells every row to push its floor keys lower. In shared W_q, W_k the only way to do that is to raise the head's scale. Measured on CPU, seed 0: the head scale went from 18.7 to 28.6 under the lock, where vanilla ends at 21.
+- **The evaluator is gated by belief too.** At the locked state, the answer's exact single-read likelihood ratio is 1.08 (median), because the readout has only ever read the incumbent.
+
+**Built:**
+- `credit_orth` (`credit.temperature_orthogonal`): the departure is projected per row off the row's centred scores, so exploration cannot change a head's temperature.
+- `credit_guard` (`guard.py`): the departure leaves the backward pass. It keeps its own Adam moments, and its step is projected per head block orthogonal to the exact gradient's momentum. The loss is then a Lyapunov function, and the departure moves only along level sets.
+- The evaluator (`eval_weight`, `eval_mix`): single reads of x-only candidates (8 top + 24 uniform), weighted evenly, train the values, W_o and the readout. The optional restricted mixture acts on the scores.
+- **Red team.** It found that trainable embeddings let the evaluator move the scores, so the evaluator now refuses them. It also found that `probe_keys` returned duplicate keys when top + sample exceeded T, which also affected `marg`; it now raises. Both are covered by tests (203 pass).
+
+**Lock-release** (`channel_lock_v1`, filler_vocab 64, beta 3, 10 seeds). Paired against vanilla (retrieval excess 1.59, accuracy 0.55):
+
+| arm | retrieve | acc | local | average |
+|---|---|---|---|---|
+| posterior_cal_half | -0.27±0.09 (9) | 0.61 | +0.019 | -0.05±0.09 |
+| posterior_cal_half_orth | -0.77±0.09 (10) | 0.75 | +0.041 | -0.27±0.10 (7) |
+| posterior_cal_half_guard | -0.53±0.12 (9) | 0.69 | +0.022 | -0.12±0.09 |
+| **posterior_cal_half_orth_guard** | **-0.98±0.09 (10)** | **0.82** | +0.019 | **-0.33±0.10 (8)** |
+| evaluator / evaluator_mix | +0.06 / +0.05 (1) | 0.53 | +0.02 | +0.20 / +0.19 (0) |
+| evaluator_orth | -0.68±0.11 (9) | 0.73 | +0.078 | -0.03 |
+| (mix_lock_v1) mix_prior_locked | -0.40 | 0.66 | | |
+| (mix_lock_v1) oracle_attn | -1.24 | 0.91 | | |
+
+posterior_cal_half reproduces mix_lock_v1 exactly (1.317), so rows from the two sweeps compare.
+
+**From scratch** (`channel_v1`, beta 1, 10 seeds). Paired against vanilla, filler_vocab 0 | 64:
+
+| arm | retrieve | local | average |
+|---|---|---|---|
+| posterior_cal_half | +0.28±0.10 \| +0.10±0.02 | +0.017 \| +0.022 | +0.21±0.01 \| +0.14±0.01 |
+| posterior_cal_half_orth | +0.21±0.12 \| +0.11±0.02 | +0.011 \| +0.037 | +0.09±0.01 \| +0.08±0.01 |
+| posterior_cal_half_guard | +0.12±0.15 \| +0.01±0.03 | +0.015 \| +0.010 | +0.21±0.02 \| +0.14±0.03 |
+| **posterior_cal_half_orth_guard** | +0.13±0.22 \| **-0.01±0.03** | +0.008 \| +0.014 | **+0.07±0.01 \| +0.05±0.01** |
+| evaluator | +0.30±0.17 \| +0.20±0.04 | +0.042 \| +0.056 | +0.17±0.03 \| +0.12±0.01 |
+
+**Reading:**
+- **The two projections remove different parts of the bias, and they compound.**
+  - orth removes the temperature channel: it halves the average-task cost and lifts lock accuracy from 0.61 to 0.75.
+  - The guard alone keeps the temperature channel. Its scratch average cost equals the plain rule's, but it neutralises retrieval from scratch.
+  - Together:
+    - Lock accuracy is 0.82, between the unlocked scout (0.85) and the locked scout (0.67), with no second network.
+    - Under the lock, the average task improves by -0.33.
+    - From scratch, retrieval is neutral at fv64 and within noise at fv0. The average task still pays +0.05 to +0.07 nats, and that cost is consistent (0-1/10 seeds better).
+- **The remaining cost is flattening, not sharpening.** Average-task top mass is 0.12-0.14 against vanilla's 0.23-0.28, and answer mass is 0.51-0.53 against 0.72-0.78.
+  - The guard is loss-neutral only to first order, and only along one direction per head block. Where the exact momentum is noise, near convergence, the departure moves freely.
+  - Untested candidates:
+    - a finer block partition (per row of W_q, W_k);
+    - projecting against a longer-horizon gradient average;
+    - scaling the departure by the exact gradient's signal-to-noise ratio, so it is projected against more than one direction.
+- **The evaluator is negative.** It learned to tell the answer only weakly: eval_answer_gain rises from 0 to 0.30 nats by release, a ratio of about 1.35, and recall of the answer among candidates is 8%.
+  - Fitting the shared readout to mostly irrelevant single reads costs the main read on every task from scratch (+0.04 to +0.30). This is the shared-weight channel again, on the value side.
+  - Paired with orth, it is worse than orth alone under the lock (0.73 against 0.75).
+  - So the low evidence ratio at the lock is real, but it is not the binding constraint. The bias in the credit was.
+- **Not yet tested here:**
+  - the Born kernel. Its critique is a sharpness cap of about d_h/(d_h + T), and a temperature returns once sharpening is added;
+  - a probability-space head.
+
+## 2026-11-13 (later): modded-nanogpt attention, and what a logit cap does to the ratchet (`sims/attention_credit/`)
+
+**Question.** How does modded-nanogpt-style attention (`../modded-nanogpt/track_1_short/model/attention.py`) compare with the sim's plain attention, with and without the credit rules?
+
+**What was added** (`ModelConfig`, `TrainConfig.optimizer`, `optim.py`):
+- **`qk_norm`.** Per-head RMS norm on q and k with no gain, and a fixed logit `qk_logit_max * cos(q, k)`. Modded uses 0.13 at d_h 64, which is a cap of 8.32. The head has no learnable temperature.
+- **`head_gate`.** A zero-initialised per-head sigmoid gate on each head's read, from the query. The single-read counterfactuals and advantages include it.
+- **`optimizer=muon`.**
+  - `EnsembleMuon` (Nesterov momentum, then ANVIL's six quintic polar maps) runs on W_q, W_k, W_v, W_o and the readout MLP. AdamW runs on the rest.
+  - Steps are RMS-matched to Adam (0.2 sqrt(max dim)), so one lr serves both.
+  - `LevelSetGuard` projects against whichever momentum owns the parameter.
+- Value embeddings, XSA and the sa_lambdas were left out. With one layer and a query that is never among its own keys, they have nothing to act on.
+
+**Lock** (`modded_lock_v1`, fv64, beta 3, 10 seeds). Retrieval accuracy (floor ≈ 0.54, oracle 0.91) | average-task excess:
+
+| | plain AdamW | plain Muon | qk_norm AdamW | qk_norm Muon |
+|---|---|---|---|---|
+| vanilla | 0.545 \| 0.93 | 0.566 \| 0.90 | 0.833 \| 0.43 | 0.887 \| 0.52 |
+| posterior_cal_half | 0.606 \| 0.88 | 0.784 \| 0.91 | 0.767 \| 0.51 | 0.832 \| 0.46 |
+| posterior_cal_half_orth_guard | 0.817 \| 0.60 | 0.909 \| 0.56 | 0.917 \| 0.56 | 0.924 \| 0.55 |
+
+- The head gate changed nothing beyond noise; those cells are left out.
+- The lock under qk_norm is shallower. At release the top mass is 0.92 against 0.99, and the answer mass is about 1e-3 against about 1e-5.
+- The plain head saturates past the lock's 0.9 target, because the local task and CE drive it on.
+
+**From scratch** (`modded_v2`, beta 1, 4 seeds, fv0 | fv64). Total excess, with retrieval accuracy:
+
+| | plain AdamW | plain Muon | qk_norm AdamW | qk_norm Muon |
+|---|---|---|---|---|
+| vanilla | 0.380 (0.84) \| 0.304 (0.92) | 0.260 (0.96) \| 0.266 (0.94) | 0.329 (0.86) \| 0.240 (0.94) | **0.249 (0.93) \| 0.215 (0.94)** |
+| posterior_cal_half | 0.506 \| 0.382 | 0.356 \| 0.338 | 0.531 \| 0.407 | 0.412 \| 0.357 |
+| orth_guard | 0.411 \| 0.304 | 0.342 \| 0.311 | 0.469 \| 0.293 | 0.395 \| 0.317 |
+
+**The cap is the mechanism** (`cap_lock_v1`, `cap_v1`, vanilla, qk_norm, AdamW, 4 seeds). Retrieval accuracy by cap:
+
+| cap | lock | scratch fv0 | scratch fv64 |
+|---|---|---|---|
+| 8.32 | 0.862 | 0.858 | 0.936 |
+| 16 | 0.840 | 0.673 | 0.937 |
+| 32 | 0.545 | 0.548 | 0.802 |
+
+At cap 32 the ratchet returns, both under the lock and from scratch.
+
+**Reading:**
+- **What the cap shows, and what it does not.**
+  - A bounded logit leaves a floor. With the other keys near cosine 0, they keep about 1−m of the mass, where m = e^cap / (e^cap + T − 1). That floor keeps a learning signal on the non-attended keys, and escape tracks it.
+  - This measures the defect; it does not fix it. A capped head buys exploration by giving up confidence, which is the exploration–belief trade-off again.
+  - A confident head should still revise when consistent evidence favours another key. The defect is that softmax multiplies every key's advantage by a_j, so confidence mechanically discards evidence the step has already computed.
+  - "Over-commitment is the problem" (a subagent's reframe, briefly adopted here) is the wrong reading.
+  - The direction is an update under which saturation does not block revision, at full commitment and with the loss's fixed points.
+- **Muon is the second lever, mainly from scratch.**
+  - On plain attention it lifts retrieval from scratch from 0.84 to 0.96 at fv0. Under the lock it adds nothing (0.566).
+  - On qk_norm it adds under the lock too (0.833 to 0.887).
+  - A consistent but weak direction gets a full-size step after orthogonalisation, which is the gradient-share argument in CLAUDE.md applied within a matrix.
+- **The credit rules no longer pay.** On qk_norm + Muon, every credit rule is worse from scratch (+0.10 to +0.16 total). orth_guard adds only +0.04 lock accuracy and costs average-task excess.
+- **Costs of the cap:**
+  - local excess is +0.01 to +0.02;
+  - the head can never be sure;
+  - a fixed cap's maximum mass depends on T. modded-nanogpt raises its scale with the window, by a factor of 0.2 log(new/old) + 1.
+- **The fiber (belief-neutral) credit was dropped.** Its departure was projected, per row and head, onto the null space of d log p(y)/ds = a_j A_j(y).
+  - Under the lock, the half-prior variant had 93% of its departure removed, because the incumbent's column dominates. That confirms a red-team prediction: a hard null space ignores how much attention a key gets.
+  - Every fiber arm went non-finite 50-150 steps after release (an unresolved pinv issue).
+  - Per-row neutrality also does not survive shared W_q and W_k: from scratch, no query move is read-neutral. The code was removed.
+
+**Length** (`length_v1`, `length_lock_v1`, Muon, 4 seeds). Retrieval accuracy:
+
+| T | plain, lock | qk_norm, lock | plain, scratch fv0 \| fv64 | qk_norm, scratch fv0 \| fv64 |
+|---|---|---|---|---|
+| 128 | 0.78 | 0.99 | 0.99 \| 0.98 | 1.00 \| 1.00 |
+| 512 | 0.54 | 0.90 | 0.96 \| 0.94 | 0.93 \| 0.94 |
+| 2048 | 0.56 | 0.56 | 0.69 \| 0.74 | 0.62 \| 0.74 |
+
+- The fixed cap (8.32) and the max-mass cap (m = 0.9, cap 6.9 at T = 128 and 9.8 at T = 2048) do not differ beyond noise at any T.
+- At T = 2048 every arm fails: under the lock, and from scratch. The cap does not solve long contexts; there, the floor's per-key mass is too thin.
+- So T = 2048 is the benchmark that an update which keeps learning on non-attended keys has to pass.
+
+**Attention-Fisher natural gradient: negative** (`natural.py`, `afng_v1`, `afng_lock_v1`, plain attention, AdamW, 4 seeds).
+- **The method.** K-FAC on W_q and W_k with the attention distributions' Fisher (left: E[q q^T]; right: E[Cov_a(x)]; and the W_q counterpart), summed over rows. It is exact for a single row (test). It is on from the release.
+- **Lock.** Retrieval accuracy is 0.54 at damping 0, 1e-2 and 1e-3, at both T = 512 and T = 2048. No escape.
+- **From scratch, T = 512.** Damping 1e-2 lifts retrieval from 0.84 to 0.95 at fv0 but costs the average task (+0.07 to +0.06). Damping 1e-3 is worse everywhere.
+- **From scratch, T = 2048.** No gain.
+- **Why the prediction failed.**
+  - The masses do cancel in the row, as derived, but Adam already removes an overall scale.
+  - Averaged over rows and tasks, Cov_a(x) is close to isotropic, so the preconditioner barely changes the direction.
+
+**Gradient shares at the locked state** (`shares.py`, one seed, 32 batches, CPU). Parts of the W_q and W_k gradient (norm against the total, consistency, and signal-to-noise along the part's mean direction):
+
+| part | norm | consistency | dir SNR plain | dir SNR qk_norm |
+|---|---|---|---|---|
+| retrieval: answer key | 0.086 | 0.66 | 0.083 | 0.70 |
+| retrieval: locked last position | 0.98 | 0.24 | 0.55 | 0.86 |
+| retrieval: other keys | 0.73 | 0.30 | 0.52 | 0.83 |
+| local / average rows | 0.18 / 0.22 | 0.27 / 0.32 | 0.11 / 0.21 | 0.98 / 0.74 |
+
+- **The answer's evidence is consistent but weak.** Along its own direction, the total gradient's SNR per batch is 0.08 in the plain locked head. Under qk_norm it is 0.70, with a similar norm share.
+- **Two hypotheses tested and rejected:**
+  - "Adam's per-element normaliser hides the direction." The per-direction SNR (0.08) is no better than the per-element one (0.16).
+  - "The answer direction overlaps the head's scale direction, which carries the incumbent's label noise." The scale directions hold 9% of it, and removing them leaves the SNR at 0.088.
+- **What the numbers fit.** The answer's signal is a_ans times its evidence. The noise from the incumbent and the floor keys does not shrink with a_ans. The plain lock is about 100x deeper in a_ans than the qk_norm lock.
+- **The defect, stated exactly.**
+  - Gradient descent moves a key's log-odds at a rate proportional to its probability.
+  - Bayesian updating moves log-odds by the evidence, whatever the prior; 11.5 nats overturns a 1e-5 prior.
+  - Per row, the first-order advantage is a poor stand-in for that evidence. It is zero-mean for an irrelevant key, where a log-likelihood ratio is negative in expectation, so removing the a_j weighting turns 500 floor keys into random walks. That is the measured uniform_natural failure.
+
+**Momentum horizon: negative** (`TrainConfig.momentum`, `momentum_lock_v1`, `momentum_lock_adam_v1`, `momentum_v1`, plain attention, 4 seeds).
+- **Hypothesis.** The answer's evidence is consistent across steps. A long window should average the per-step noise out of it, and Muon's polar step should then give it a full-size step.
+- **Mechanism check** (`shares.py --windows`, locked state, CPU):
+  - Averaging 128 batch gradients raises the answer direction's cosine in the mean gradient from 0.01 to 0.14.
+  - The polar step of that mean carries only 0.04 of it. The answer direction is spread over many singular directions, and the polar step flattens them.
+  - Under a Muon-trained lock, the net gradient opposes the answer direction (directional SNR −0.46), so a longer window moves against it more consistently.
+- **Lock, retrieval accuracy:**
+
+  | optimizer | T | default momentum | 0.99 | 0.995 | 0.999 |
+  |---|---|---|---|---|---|
+  | Muon | 512 | 0.54 | 0.540 | 0.539 | 0.531 |
+  | Muon | 2048 | 0.56 | 0.555 | 0.553 | 0.535 |
+  | AdamW β1 | 512 | 0.545 | 0.515 | | 0.253 (destabilised) |
+
+- **From scratch, Muon, retrieval accuracy:**
+
+  | T, fv | 0.95 (length_v1) | 0.99 | 0.999 |
+  |---|---|---|---|
+  | 512, fv0 | 0.96 | 0.917 | 0.632 |
+  | 512, fv64 | 0.94 | 0.923 | 0.754 |
+  | 2048, fv0 | 0.69 | 0.446 | 0.253 |
+  | 2048, fv64 | 0.74 | 0.695 | 0.348 |
+
+  Longer windows only hurt.
+
+**An information bound: overstated, then corrected by red-team.**
+- **First claim.** The soft read sees key j only through a_j v_j, so no transform of the exact gradient can move a saturated head along the answer direction quickly. Revising would then need reads that put mass on keys the head does not attend.
+- **Rejected as stated.** posterior_cal_half_orth_guard escapes the lock to 0.909 (plain attention, Muon) with no extra reads. The per-row score gradient a_j A_j still holds A_j, and re-weighting keys within a row before the rows are summed recovers it.
+- **What survives.** No transform of the W_q, W_k gradient applied after the rows are summed undoes the a_j weighting. AFNG, Muon, and long momentum are all of that kind, and all fail.
+- **The scaling evidence does not discriminate.** The plain/qk_norm SNR ratio (8.5) fits sqrt(a) and linear models equally well:
+  - mean a_ans 5.9e-6 against 4.0e-4 gives sqrt(68) ≈ 8.2;
+  - the floor mass ratio (7.8) gives 68 / 7.8 ≈ 8.7.
+- **The signal rides on a tail.** In the plain lock the median a_ans is 5e-10, about 10^4 below the mean.
+- **Epistemic exploration was designed and dropped before any run.** It sampled scores from a Laplace posterior with K-FAC factors over the bilinear score map.
+  - **It cannot target the answer.** In this sim's dense random features, the answer is no more novel than the floor keys: Mahalanobis distance 19 against 21. What singles it out is the pairing of the query's cue with the key's previous-token cue, and a Kronecker factorisation discards that pairing.
+  - **What it would become.** Fading random score noise, which at best gives the answer about 1/T mass, the cap's floor at higher cost.
+  - **It moves the fixed point.** The smoothed loss rewards widening score gaps, so it pushes the head scale up.
+
+**An evidence-gated sequential test fails the offline gate** (`evidence.py`, one seed per configuration, locked state at step 400, 64 batches, CPU).
+- **The proposal (red-team).** Accumulate unweighted evidence per head, Z = Σ_rows Σ_keys A_ij x_qi x_kj^T. Step along a direction of Z only when its t-statistic clears an anytime threshold of about sqrt(2 log t).
+- **Centring is redundant.** A_ij is already zero-mean under the model's own predictive, because dL/dlogits = p − e_y. So Z is uniform_natural's update in the bilinear score space, plus a gate.
+- **Results**, per configuration (plain AdamW, plain Muon, qk_norm AdamW), uncentred and with each row's mean key advantage removed:
+  - **Floor keys dominate Z.** The retrieval floor keys carry 85-94% of its norm. Their mean direction is Z's mean direction (cosine 0.80-0.98), and it is significant: t 5-14 per head over 64 batches.
+  - **The answer is never among Z's leading directions.** The two leading singular directions have cosine at most 0.33 with it.
+  - **The answer's evidence is often significant, but not reliably.** Its t ranges from −5 to +18 across heads.
+  - **It moves with the decoy's.** Answer and decoy have t and cosines within a few hundredths of each other, in every head and configuration, so Z cannot separate the binding from its sibling decoy.
+  - Removing each row's mean advantage changes none of this.
+- **Reading.** Unweighted evidence is real, but it is mostly "floor keys are worse than the read". Through shared W_q and W_k that pushes the scale up: it is the posterior rule's sharpening channel. A significance gate would fire on that first. Within-row re-weighting (orth_guard) escapes the lock because it is not unweighted: its 0.5 log a prior keeps the floor's share small.
+
+**A tree of the priors** (built twice, independently, by me and by a fresh agent from the code and these notes).
+- **Low-depth priors judged wrong:**
+  - **"One mechanism must fix both the lock and T = 2048 from scratch."** The lock is commitment: top mass 0.99. T = 2048 from scratch is slow discovery with diffuse heads: top mass 0.11-0.45, entropy 4-6, answer mass first passing 0.05 at step 400-900 against 250 at T = 128, and seed 0 still climbing at step 1500 while the cosine schedule has lr at 0.1x. The cap helps the first and not the second.
+  - **"The defect is only the a_j gate in the backward pass."** Belief also lives in the readout (single-read likelihood ratio 1.08) and in the head's scale.
+  - **"The attention weight is the belief."** A head keeps one scalar per key. It is what is read, how much the read counts, and the only record of certainty.
+  - **"uniform_natural fails because floor keys random-walk."** `evidence.py` shows the floor's push is coherent (t 5-14).
+- **Within-row re-weighting is the one update-side branch that works.** Its Bayes reading is suspect. As beta → 0 the rule is credit ∝ a^τ, so what the data supports is the power (0.5), not the posterior. A fixed τ also re-weights heads that are not stuck, which is a plausible source of all the from-scratch cost.
+- **Branch tested on CPU: ungated credit with a per-row temperature projection** (`evidence.py --orth`). It fails.
+  - The floor still carries 85-90% of Z, and its direction is still Z's mean direction (cosine 0.79-0.96).
+  - The answer stays outside Z's leading directions: cosine at most 0.31.
+  - The coherent floor push is spread over the floor keys' feature directions, not along the one temperature direction per row. So the a^½ prior does real work.
+- **Branch queued: split temperature** (`ModelConfig.qk_scale_learned`, `qk_credit_scale`, `credit.SplitTemperatureSoftmax`).
+  - **Mechanism.** Under qk_norm a head's score is beta_h cos(q, k). beta_h is learned, uncapped, and trained by the exact gradient: it is the head's confidence. The read is softmax(beta_h cos). The cosines get the exact gradient evaluated at a fixed reference temperature: beta_h e (A − e.A), with e = softmax(beta_ref cos).
+  - **What it buys.** While beta_h = beta_ref the departure is zero. A head that sharpens past the reference keeps reference-level credit on the keys it has buried. Confidence is never capped, and the departure cannot reach beta_h.
+  - **Lock.** The split is off during the lock.
+  - **Tests.** It is exact at the reference. beta_h and everything downstream of the read get exact gradients. Buried keys get their reference mass as their share of the credit.
+- **Branch queued: long-context timing.** Vanilla at T = 2048 for 4500 steps, and oracle_attn at T = 2048.
+  - **Question.** Is T = 2048 a step-budget problem, a capacity problem (d_h = 16), or a mechanism problem?
+  - **Predictions (the agent's).** Vanilla at 4500 steps reaches ≥ 0.90 in at least 3 of 4 seeds. If oracle_attn stays below 0.90, capacity binds.
+
+**Long context is a step budget, not a mechanism problem** (`longctx_v1`, `longctx_oracle_v1`, T = 2048, Muon, 4 seeds). Retrieval accuracy, fv0 | fv64:
+
+| arm | steps | plain | qk_norm |
+|---|---|---|---|
+| vanilla (length_v1) | 1500 | 0.69 \| 0.74 | 0.62 \| 0.74 |
+| vanilla | 4500 | **0.935 \| 0.953** | 0.850 \| 0.937 |
+| oracle_attn | 1500 | 0.914 \| 0.880 | 0.836 \| 0.840 |
+
+- **Plain vanilla reaches T = 512's accuracy at T = 2048, given 3x the steps.**
+- **The supervised oracle is not a ceiling.** At 1500 steps it is below vanilla at 4500 steps. d_h = 16 does not bind.
+- **The cap slows discovery.** qk_norm at fv0 trails plain (0.85 against 0.935).
+- **Conclusion.** The T = 2048 failure was dilution under a fixed schedule: answer mass 1/T at init, with lr decayed before the head found the cue. It drops off the credit agenda. The credit question is the lock: a committed head revising.
+- **Prediction scored.** The agent predicted ≥ 0.90 in at least 3 of 4 seeds; plain meets it at both fv.
+
+**Natural commitment: vanilla revises** (`shift_v1`, T = 512, fv64, 2500 steps, 4 seeds).
+- **Setup.** For the first `shift_step` steps the last position answers every retrieval query (local_shortcut 1.0). Then comes the configured task: the last position answers none (ls 0) or half (ls 0.5) of the retrieval queries. Data is fresh every step, and eval is always on the final task.
+- **Phase 1 commits every arm on its own.** At the shift the best head's answer mass is 0.01, and retrieval accuracy is at chance (0.09, or 0.54 with ls 0.5).
+- **The commitment is shallow.** Answer mass 0.01 against the forced lock's 1e-5. Mean top mass 0.5-0.6 against 0.99.
+- **Final retrieval accuracy against the unshifted control:**
+
+| | shift 0 (control) | shift 500 | shift 1000 |
+|---|---|---|---|
+| plain AdamW, ls 0 / 0.5 | 0.941 / 0.946 | 0.933 / 0.888 | 0.875 / 0.831 |
+| plain Muon | 0.963 / 0.968 | 0.959 / 0.960 | 0.919 / 0.915 |
+| qk_norm AdamW | 0.957 / 0.967 | 0.964 / 0.961 | 0.931 / 0.918 |
+| qk_norm Muon | 0.966 / 0.974 | 0.971 / 0.972 | 0.935 / 0.929 |
+
+- **After the shift, accuracy recovers at about the from-scratch discovery rate.** For example, plain Muon at shift 1000 reaches 0.78 500 steps later. From scratch it is 0.62 at step 500 and 0.89 at step 750.
+- **The remaining deficits are mostly schedule.** The cosine has lr at 0.55x of peak by step 1000, and shift 1000 leaves 1500 steps on the final task. The largest gap is plain AdamW with a half-right incumbent (ls 0.5): 0.83 against 0.95, still climbing at the end.
+- **No arm stalls the way the forced lock does** (0.54 flat).
+
+**Split temperature: nothing to fix here** (`split_lock_v1`, `split_v1`, qk_norm, Muon, 4 seeds). Retrieval accuracy:
+
+| | lock T=512 | lock T=2048 | scratch T=512 fv0 / fv64 |
+|---|---|---|---|
+| fixed cap 8.32 | 0.897 | 0.562 | 0.934 / 0.943 |
+| learned beta | 0.911 | 0.572 | 0.946 / 0.952 |
+| learned beta, split ref 8.32 | 0.918 | 0.572 | 0.945 / 0.949 |
+| learned beta, split ref 4 | 0.888 | 0.604 | 0.870 / 0.918 |
+| fixed cap, split ref 4 | 0.882 | 0.572 | 0.893 / 0.924 |
+
+- **The learned temperature never ran away.** beta_h ends at 7-18, against the prediction that learnable vanilla would lock with beta above 2x the reference. So split ref 8.32 has almost nothing to correct, and it ties.
+- **A cooler reference (4) costs from scratch** (−0.02 to −0.08) and does not help the lock.
+- **At T = 2048 the lock does not release in any arm.**
+- **The branch is untested in its intended regime:** a head whose learned temperature saturates.
+
+**Where this leaves the line.**
+- In this sim the ratchet (no recovery) appears only under the forced lock on a deep, plain-attention saturation.
+- Ordinary training reaches a commitment through a reliable shortcut, with no forced loss, and it is shallow: vanilla revises at about discovery speed.
+- Long context is a step budget, and a learned temperature does not saturate.
+- The sim has not shown that the problem arises without being forced.
+- The remaining place it could matter is a pretrained model's heads during fine-tuning, which is untested.
