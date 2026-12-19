@@ -128,6 +128,7 @@ def test_matrix_momentum_warms_up_as_pretraining_does():
             parse_args(base + bad)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires queued CUDA validation")
 def test_compiled_cuda_optimizer_checkpoint_roundtrip():
     """Run through mlq: real compiled NorMuon, QKV splits, and fused Adam."""

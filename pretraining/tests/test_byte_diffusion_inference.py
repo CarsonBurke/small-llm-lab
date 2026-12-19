@@ -286,9 +286,12 @@ def test_incremental_clean_append_matches_full_prefill(ngram_enabled: bool) -> N
         pytest.param(
             "cuda",
             False,
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="CUDA is unavailable"
-            ),
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA is unavailable"
+                ),
+            ],
         ),
     ],
 )

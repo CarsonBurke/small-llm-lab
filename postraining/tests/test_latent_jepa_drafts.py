@@ -199,7 +199,7 @@ def test_closed_gates_zero_every_gate_and_restore_it():
     assert all(b.gate_w.eq(1).all() and b.gate_b.eq(1).all() for b in gated_blocks(actor))
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"))])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")])])
 def test_a_static_gated_rollout_matches_the_eager_one_across_prompt_lengths_and_k0(tmp_path, device):
     model, decoder = latent_model()
     model, decoder = model.eval().to(device), decoder.to(device)

@@ -390,6 +390,7 @@ def test_startup_compiles_are_not_billed_to_the_first_pool(tmp_path) -> None:
     assert profiler.close()["compilations_outside_pools"] == []
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_device_timed_measures_a_region_without_a_barrier() -> None:
     events: list = []

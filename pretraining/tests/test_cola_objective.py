@@ -54,6 +54,7 @@ def test_training_budget_requires_complete_fixed_shape_microbatches():
         replace(valid, stage="joint").validate(model)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_joint_loss_uses_entropy_not_gaussian_base_kl():
     # Isolate the uncertain staged objective: moving the mean relative to N(0,I)

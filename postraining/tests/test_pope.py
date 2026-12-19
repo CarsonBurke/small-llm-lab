@@ -87,6 +87,7 @@ def test_zero_phase_variant_initializes_exactly_at_zero() -> None:
     torch.testing.assert_close(attention.delta_c, torch.zeros_like(attention.delta_c))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="set RUN_CUDA_TESTS=1 on CUDA host",
@@ -135,6 +136,7 @@ def test_reference_flash_gqa_forward_and_backward_match_sdpa_oracle() -> None:
         torch.testing.assert_close(actual_grad, expected_grad, rtol=8e-2, atol=8e-2)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="set RUN_CUDA_TESTS=1 on CUDA host",
@@ -158,6 +160,7 @@ def test_reference_flash_gqa_runs_inside_compiled_model_with_backward() -> None:
     assert torch.isfinite(attention.delta_c.grad).all()
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="set RUN_CUDA_TESTS=1 on CUDA host",

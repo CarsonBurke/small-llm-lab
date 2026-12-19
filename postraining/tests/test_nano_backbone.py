@@ -361,6 +361,7 @@ def test_eager_tensor_position_step_accepts_a_bf16_cache():
             assert cache[1].dtype == torch.bfloat16
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not torch.cuda.is_available() or os.environ.get("RUN_CUDA_TESTS") != "1",
     reason="set RUN_CUDA_TESTS=1 on CUDA host",
@@ -392,6 +393,7 @@ def test_eager_step_under_cuda_bf16_autocast():
             assert torch.isfinite(out.logits).all()
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not torch.cuda.is_available() or os.environ.get("RUN_CUDA_TESTS") != "1",
     reason="set RUN_CUDA_TESTS=1 on CUDA host",

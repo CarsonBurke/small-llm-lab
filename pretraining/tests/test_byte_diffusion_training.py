@@ -361,6 +361,7 @@ def test_mapped_training_metadata_plans_batches_and_exact_ar_units(
     assert dataset.training_ar_units(np.empty(0, dtype=np.int64)) == 0
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 def test_cuda_native_mapped_batch_completes_one_logged_update(tmp_path: Path) -> None:
     arrays = _valid_document_aligned_artifact()

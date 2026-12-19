@@ -13,10 +13,13 @@ from pretraining.fresh_lejepa.fresh_lejepa_train_v1_probe_shared_rms_pope_zero_f
 )
 
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
-    reason="set RUN_CUDA_TESTS=1 in the FA4 environment",
-)
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(
+        os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+        reason="set RUN_CUDA_TESTS=1 in the FA4 environment",
+    ),
+]
 
 
 def _attention() -> ZeroPhaseFA4PolarCausalSelfAttention:

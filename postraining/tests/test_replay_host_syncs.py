@@ -45,10 +45,13 @@ from postraining.tests.test_latent_rollout import (  # noqa: E402
 )
 from postraining.latent_rollout import assign_terminal_rewards
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
-    reason="needs CUDA and RUN_CUDA_TESTS=1",
-)
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(
+        os.environ.get("RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+        reason="needs CUDA and RUN_CUDA_TESTS=1",
+    ),
+]
 
 
 def _source_lines(function, needle) -> set[int]:

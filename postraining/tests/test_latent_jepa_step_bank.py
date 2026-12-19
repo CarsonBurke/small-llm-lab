@@ -55,7 +55,7 @@ def _direct_ridge(x, y, fit, folds):
     return {"r2": 1 - np.square(pred - truth).sum() / np.square(truth - truth.mean()).sum(), "rounded": (np.round(pred) == truth).mean(), "ridge": lam}
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="queue through mlq"))])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="queue through mlq")])])
 @pytest.mark.parametrize("shape", ["numeric", "low_rank", "noise"])
 def test_ridge_reads_match_the_direct_solves(device, shape):
     from postraining.latent_jepa.primitive_readout import ridge_reads

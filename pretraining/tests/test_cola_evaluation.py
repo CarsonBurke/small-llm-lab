@@ -165,6 +165,7 @@ def cuda_model(request):
     return model
 
 
+@pytest.mark.gpu
 @cuda_required
 @pytest.mark.parametrize("prompt_length", [0, 3, 4])
 def test_generation_preserves_prefix_accounts_real_work_and_isolates_rng(
@@ -205,6 +206,7 @@ def test_generation_preserves_prefix_accounts_real_work_and_isolates_rng(
     assert torch.equal(torch.cuda.get_rng_state(), cuda_rng)
 
 
+@pytest.mark.gpu
 @cuda_required
 def test_zero_generation_preserves_exact_token_prefix_without_prefill(cuda_model):
     prompt = [cuda_model.config.vocab_size - 1, 0, 254]
@@ -222,12 +224,14 @@ def test_zero_generation_preserves_exact_token_prefix_without_prefill(cuda_model
     assert result["elapsed_seconds"] == 0
 
 
+@pytest.mark.gpu
 @cuda_required
 def test_generation_rejects_context_overflow_instead_of_truncating_prompt(cuda_model):
     with pytest.raises(ValueError, match="exceeds"):
         generate_tokens(cuda_model, [0] * cuda_model.config.seq_len, new_tokens=1)
 
 
+@pytest.mark.gpu
 @cuda_required
 def test_elbo_uses_one_posterior_sample_separates_units_and_restores_training_state(
     cuda_model,
@@ -327,6 +331,7 @@ def test_elbo_rejects_invalid_raw_byte_denominator(source_bytes):
         )
 
 
+@pytest.mark.gpu
 @cuda_required
 def test_evaluation_and_generation_reject_mask_id_as_content(cuda_model):
     ids = torch.zeros((1, cuda_model.config.seq_len), device="cuda", dtype=torch.long)
@@ -339,6 +344,7 @@ def test_evaluation_and_generation_reject_mask_id_as_content(cuda_model):
         generate_tokens(cuda_model, [cuda_model.config.vocab_size], new_tokens=0)
 
 
+@pytest.mark.gpu
 @cuda_required
 def test_partial_prefix_clamps_both_heun_stages_and_final_clean_latents(
     cuda_model, monkeypatch
