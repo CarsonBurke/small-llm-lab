@@ -1190,23 +1190,17 @@ Run every GPU workload through `mlq`. Before a new training campaign, run the
 frozen-policy learnability gate:
 
 ```bash
-# Historical v6 trace lineage (`prepare_sft6_bare`) is retired and archived at tag `pre-cleanup-20261218`.
-# Do not launch new runs from retired v6 traces.
+# Historical v6 trace lineage (`prepare_sft6_bare`, `sft6_bare_a1swap10k_e3`) is retired
+# and archived at tag `pre-cleanup-20261218`. Start from the canonical SFT base below.
 ```
 
-The migration removes only SFT5's legacy prompt suffix. It preserves every
-completion byte, row order, source assignment, and label, and publishes a new
-hash-bound artifact rather than editing SFT5 in place. Run the following gate
-only after that SFT6 job completes successfully:
+Run the following gate on the canonical SFT base (`kda8_sft_omi2_drills_e1`):
 
 ```bash
-mlq submit \
-  --name posttrain_base_gate \
-  --cwd "$PWD" \
-  --max-parallel-runs 1 \
-  -- \
-  python3 -m postraining.train_latent_vapo \
-    --checkpoint postraining/runs/sft6_bare_a1swap10k_e3/sft_final_model.pt \
+.venv/bin/python scripts/snapshot_submit.py \
+  --name posttrain_base_gate --priority 1 -- \
+  .venv/bin/python -m postraining.train_latent_vapo \
+    --checkpoint postraining/runs/kda8_sft_omi2_drills_e1/sft_final_model.pt \
     --output postraining/runs/posttrain_base_gate \
     --reasoning-mode cot \
     --think-tokens \
@@ -1220,13 +1214,10 @@ directory. Its objective, data mixture, exact-only reward, fenced thinking,
 and 24 x 16 fresh-batch topology are defaults:
 
 ```bash
-mlq submit \
-  --name posttrain_dg_broad \
-  --cwd "$PWD" \
-  --max-parallel-runs 1 \
-  -- \
-  python3 -m postraining.train_latent_vapo \
-    --checkpoint postraining/runs/sft6_bare_a1swap10k_e3/sft_final_model.pt \
+.venv/bin/python scripts/snapshot_submit.py \
+  --name posttrain_dg_broad --priority 1 -- \
+  .venv/bin/python -m postraining.train_latent_vapo \
+    --checkpoint postraining/runs/kda8_sft_omi2_drills_e1/sft_final_model.pt \
     --output postraining/runs/posttrain_dg_broad
 ```
 

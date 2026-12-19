@@ -506,7 +506,7 @@ def build_dataset(
 
     implementation_paths = (
         Path(__file__).resolve(),
-        Path(__file__).resolve().parents[1] / "pretraining" / "bolmo_data.py",
+        Path(__file__).resolve().parents[1] / "pretraining" / "bolmo" / "data.py",
         tokenizer_dir / "tokenizer.json",
         tokenizer_dir / tokenizer.spec.ngrams.filename,
         *(item[0] for item in source_discoveries),
@@ -577,7 +577,7 @@ def build_dataset(
         "builder": str(Path(__file__).resolve()),
         "builder_sha256": consumed_before[str(Path(__file__).resolve())]["sha256"],
         "library_sha256": consumed_before[
-            str(Path(__file__).resolve().parents[1] / "pretraining" / "bolmo_data.py")
+            str(Path(__file__).resolve().parents[1] / "pretraining" / "bolmo" / "data.py")
         ]["sha256"],
         "command": list(command) if command is not None else None,
         "source_tokenizer": {

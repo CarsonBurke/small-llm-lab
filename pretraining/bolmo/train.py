@@ -51,7 +51,7 @@ from pretraining.source_muon import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SOURCE = ROOT / "logs/k3_v8_armC_kda8_cosine_nextlat_nope_stop1k_final_model.pt"
 DEFAULT_SOURCE_SHA256 = "b0ce261e7471b8092d1c859bf676b09fad46568991a908518cd010c690c76cc3"
 DEFAULT_SOURCE_CONTEXT = 2048

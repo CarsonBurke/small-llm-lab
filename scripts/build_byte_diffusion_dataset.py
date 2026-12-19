@@ -1641,7 +1641,7 @@ def build_dataset(
         ngrams_path = tokenizer_dir / tokenizer.spec.ngrams.filename
         implementation_paths = (
             *base_implementation_paths,
-            repository / "pretraining" / "bolmo_data.py",
+            repository / "pretraining" / "bolmo" / "data.py",
             repository / "scripts" / "build_bolmo_dataset.py",
             spec_path,
             ngrams_path,

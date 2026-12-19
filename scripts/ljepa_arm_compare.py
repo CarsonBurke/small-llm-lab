@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 CONTROL = ROOT / "postraining/runs/ljepa_rl_think8_latent_clip_nokl_lr1e-5_std0.10_enc_dec_marginal_maxrl_group_nocritic_normuon_mwarm_v1_20261029"
 BENCHES = (3000, 3500, 4000, 4500, 5000, 5500, 6000)
 BAR = 0.02
