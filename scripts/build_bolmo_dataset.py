@@ -24,7 +24,7 @@ import numpy as np
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pretraining.bolmo_data import (
+from pretraining.bolmo.data import (
     BOLMO_DATA_SCHEMA,
     BYTE_VOCAB_SIZE,
     BolmoExample,

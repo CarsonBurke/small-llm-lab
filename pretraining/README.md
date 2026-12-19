@@ -556,7 +556,7 @@ inferred.
 
 ## Bolmo byteification of the Arm-C checkpoint
 
-`pretraining/bolmo.py` and `pretraining/train_bolmo.py` implement the two-stage
+`pretraining/bolmo/model.py` and `pretraining/bolmo/train.py` implement the two-stage
 recipe from *Bolmo: Byteifying the Next Generation of Language Models*. This
 is a new model lineage; it does not alter the source trainer or checkpoint.
 The source is pinned by SHA-256 to the 1,000-step Arm-C KDA/NoPE checkpoint.
@@ -642,7 +642,7 @@ before failing closed:
 mlq submit --name bolmo_armC_paper_v3_stage1 --cwd "$PWD" --max-parallel-runs 1 -- \
   "$PWD/.venv/bin/python" scripts/ablation.py \
     --steps 2000 --name bolmo_armC_paper_v3_stage1 \
-    --script pretraining/train_bolmo.py \
+    --script pretraining/bolmo/train.py \
     --env BOLMO_DATA_PATH=data/datasets/k3mix_v8_armC_bolmo_byte2048_paper_v3 \
     --env STOP_AFTER_STEP=667 --env RUN_ID=bolmo_armC_paper_v3
 ```
@@ -730,7 +730,7 @@ mlq submit --name bolmo_armC_paper_v3_1k --cwd "$PWD" --max-parallel-runs 1 \
   --after-success <stage1-job-id> -- \
   "$PWD/.venv/bin/python" scripts/ablation.py \
     --steps 2000 --name bolmo_armC_paper_v3_1k \
-    --script pretraining/train_bolmo.py \
+    --script pretraining/bolmo/train.py \
     --env BOLMO_DATA_PATH=data/datasets/k3mix_v8_armC_bolmo_byte2048_paper_v3 \
     --env STOP_AFTER_STEP=1000 \
     --env RUN_ID=bolmo_armC_paper_v3 \

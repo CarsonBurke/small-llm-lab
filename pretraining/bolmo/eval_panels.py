@@ -27,7 +27,7 @@ Read-only with respect to both datasets and the checkpoint. Run through mlq: it
 executes a model on the GPU.
 
     mlq submit --name bolmo_panels --cwd "$PWD" --max-parallel-runs 1 -- \
-      .venv/bin/python -m pretraining.eval_bolmo_panels \
+      .venv/bin/python -m pretraining.bolmo.eval_panels \
         --checkpoint logs/bolmo_armC_srcopt_v2_final_model.pt \
         --train-data data/datasets/k3mix_v8_armC_bolmo_byte2048_epoch1 \
         --panel-data data/datasets/k3mix_v8_armC_bolmo_byte2048_panels
@@ -41,8 +41,8 @@ from pathlib import Path
 
 import torch
 
-from pretraining.bolmo import BolmoArchitecture, BolmoModel
-from pretraining.train_bolmo import (
+from pretraining.bolmo.model import BolmoArchitecture, BolmoModel
+from pretraining.bolmo.train import (
     ExampleStream,
     artifact_paths,
     evaluate,

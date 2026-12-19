@@ -19,7 +19,7 @@ import numpy as np
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pretraining.bolmo_data import SourceTokenByteifier, validate_source_tokenizer
+from pretraining.bolmo.data import SourceTokenByteifier, validate_source_tokenizer
 from pretraining.byte_diffusion.data import (
     AtomicDocument,
     AtomicIdManifest,

@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from scripts.ablation import MetricsWriter, parse_log_line
-from pretraining.train_bolmo import (
+from pretraining.bolmo.train import (
     ExampleStream,
     PerHeadMuon,
     SOURCE_LR_REPORT,
@@ -27,7 +27,7 @@ from pretraining.train_bolmo import (
     validate_stage1_resume_checkpoint,
     validate_training_contract,
 )
-from pretraining.bolmo import BolmoArchitecture, BolmoLoss, BolmoModel
+from pretraining.bolmo.model import BolmoArchitecture, BolmoLoss, BolmoModel
 from pretraining.nanogpt_mini.nanogpt_mini_kda_model import Block, RMSNorm
 
 

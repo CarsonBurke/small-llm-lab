@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from pretraining.bolmo_data import (
+from pretraining.bolmo.data import (
     BYTE_VOCAB_SIZE,
     ByteifiedTokens,
     ExpandedSuffixMatcher,

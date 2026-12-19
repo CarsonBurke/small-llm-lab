@@ -24,7 +24,7 @@ from typing import Iterator, Mapping, Sequence
 import torch
 from torch import Tensor
 
-from pretraining.bolmo import (
+from pretraining.bolmo.model import (
     BolmoArchitecture,
     BolmoBatch,
     BolmoLoss,
@@ -35,7 +35,7 @@ from pretraining.bolmo import (
     SOURCE_EOT_ID,
     parameter_report,
 )
-from pretraining.bolmo_data import (
+from pretraining.bolmo.data import (
     BOLMO_DATA_SCHEMA,
     load_example_shard,
     scored_source_token_count,

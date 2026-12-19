@@ -6,7 +6,7 @@ import math
 import torch
 from torch import nn
 
-from pretraining.bolmo import (
+from pretraining.bolmo.model import (
     BYTE_EOT_ID,
     BolmoArchitecture,
     BolmoBatch,

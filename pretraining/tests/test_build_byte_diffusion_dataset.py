@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from pretraining.bolmo_data import SourceTokenByteifier
+from pretraining.bolmo.data import SourceTokenByteifier
 from pretraining.byte_diffusion.data import AtomicDocument, AtomicIdManifest, pack_documents
 from pretraining.byte_diffusion.patching import (
     CausalEntropyPatcher,
