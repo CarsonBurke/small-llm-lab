@@ -106,7 +106,7 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                     seg_ends = ends | (inputs == 256)
                     strings = block_prefix_hash(inputs, seg_ends, model.powers_for(T, inputs.device))
                 if model.chunk_memory is not None:
-                    c_ids = torch.where(layout.valid_slot, hash_bucket(strings.flatten()[layout.end_pos], model.chunk_memory.bits), strings.new_zeros(layout.capacity)).unsqueeze(0)
+                    c_ids = model.chunk_memory.ids_from_strings(strings.flatten()[layout.end_pos], layout.valid_slot)
                     lifted = model.chunk_memory(lifted, c_ids)
                 if model.chunk_trie is not None:
                     prefix_ids = torch.where(seg_ends, strings.new_zeros(()), hash_bucket(strings, model.chunk_trie.bits))

@@ -198,3 +198,115 @@ def test_throughput_microbenchmark_prints_step_ms():
         assert util > 0.80
         del model
         torch.cuda.empty_cache()
+
+
+def test_triton_segment_reset_ema_matches_reference_fwd_and_bwd():
+    from pretraining.hnet3.scan import segment_reset_ema, segment_reset_ema_ref
+
+    torch.manual_seed(0)
+    for M, D, dtype, non_contig in (
+        (1, 32, torch.float32, False),
+        (127, 64, torch.float32, False),
+        (128, 64, torch.float32, False),
+        (129, 96, torch.bfloat16, True),
+        (300, 128, torch.bfloat16, False),
+        (513, 512, torch.float32, False),
+    ):
+        z_base = torch.randn(1, M, D, device="cuda", dtype=dtype)
+        w_ref = (0.05 + 0.9 * torch.rand(1, M, device="cuda", dtype=torch.float32)).requires_grad_(True)
+        st_ref = torch.randn(D, device="cuda", dtype=dtype, requires_grad=True)
+        seg = torch.zeros(M, device="cuda", dtype=torch.bool)
+        seg[0] = False  # deliberately test kernel forcing s_0 = 1!
+        if M > 10:
+            seg[torch.randint(1, M, (max(1, M // 30),), device="cuda")] = True
+
+        z_ref = z_base.clone().requires_grad_(True)
+        y_ref = segment_reset_ema_ref(z_ref, w_ref, seg, st_ref)
+        dy = torch.randn_like(y_ref)
+        y_ref.backward(dy)
+
+        if non_contig:
+            z_tri_leaf = z_base.transpose(1, 2).contiguous().transpose(1, 2).detach().clone().requires_grad_(True)
+        else:
+            z_tri_leaf = z_base.detach().clone().requires_grad_(True)
+        w_tri = w_ref.detach().clone().requires_grad_(True)
+        st_tri = st_ref.detach().clone().requires_grad_(True)
+        y_tri = segment_reset_ema(z_tri_leaf, w_tri, seg, st_tri)
+        y_tri.backward(dy)
+
+        atol, rtol = (2e-2, 2e-2) if dtype == torch.bfloat16 else (1e-4, 1e-4)
+        w_atol, w_rtol = (5e-2, 5e-2) if dtype == torch.bfloat16 else (1e-3, 1e-3)
+        torch.testing.assert_close(y_tri, y_ref, atol=atol, rtol=rtol)
+        torch.testing.assert_close(z_tri_leaf.grad, z_ref.grad, atol=atol, rtol=rtol)
+        torch.testing.assert_close(w_tri.grad, w_ref.grad, atol=w_atol, rtol=w_rtol)
+        torch.testing.assert_close(st_tri.grad, st_ref.grad, atol=w_atol, rtol=w_rtol)
+
+
+def test_v2_hybrid_forward_backward_bf16_and_legacy_g1_hybrid_state_dict():
+    # Ensure bf16 embedding_bag + unigram order-1 + dual-hash chunk memory work on CUDA
+    # (Use _live_gpu_model so zero-init readout heads don't block step-0 trunk/memory grads.)
+    for name in ("g1_hybrid", "g1_hybrid_v2", "g1_hybrid_v2_d12", "g1_hybrid_v2_t30"):
+        cfg = dataclasses.replace(VARIANTS[name], seq_len=1024)
+        model = _live_gpu_model(cfg)
+        with torch.no_grad():
+            if model.embed.ngram_gain is not None:
+                model.embed.ngram_gain.fill_(0.2)
+            if model.chunk_memory is not None:
+                model.chunk_memory.gain.fill_(0.2)
+        x = torch.randint(0, 256, (2, 1024), device="cuda")
+        y = torch.roll(x, -1, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            nll, aux = model(x, y)
+        (nll.mean() + aux.mean()).backward()
+        assert torch.isfinite(nll).all()
+        assert model.embed.byte_embed.weight.grad is not None and torch.isfinite(model.embed.byte_embed.weight.grad).all()
+        if model.trie_readout is not None:
+            g = model.trie_readout.prefix_embed.weight.grad
+            assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+        if model.chunk_memory is not None:
+            g = model.chunk_memory.embed.weight.grad
+            assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+        del model
+        torch.cuda.empty_cache()
+
+    # Check exact state_dict compatibility with historical hnet3_g1_hybrid_s2000 checkpoint
+    repo_root = Path(__file__).resolve().parents[2]
+    ckpt = repo_root / "ablation_results/hnet3_g1_hybrid_s2000/final_model.pt"
+    if ckpt.exists():
+        payload = torch.load(ckpt, map_location="cuda", weights_only=False)
+        legacy = build_model(VARIANTS["g1_hybrid"]).cuda()
+        legacy.load_state_dict(payload["model"], strict=True)
+        del legacy
+        torch.cuda.empty_cache()
+
+
+def test_g1_hybrid_v2_microbatch_24_headroom():
+    for mb in (12, 24):
+        cfg = VARIANTS["g1_hybrid_v2"]
+        model = _live_gpu_model(cfg)
+        model.compile_parts()
+        model.prepare("cuda")
+        x = torch.randint(0, 256, (mb, 8192), device="cuda")
+        y = torch.roll(x, -1, 1)
+        torch.cuda.reset_peak_memory_stats()
+        for _ in range(3):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                nll, aux = model(x, y)
+            (nll.sum() + aux.sum()).backward()
+            model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        reps = 6
+        for _ in range(reps):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                nll, aux = model(x, y)
+            (nll.sum() + aux.sum()).backward()
+            model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        ms = 1000.0 * (time.perf_counter() - t0) / reps
+        est_step = ms * (216 / mb)
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        print(f"MB_BENCH g1_hybrid_v2 mb={mb}: {ms:.1f} ms/mb, est {est_step:.0f} ms/step, peak={peak:.2f} GiB")
+        assert peak < 30.0
+        del model
+        torch.cuda.empty_cache()

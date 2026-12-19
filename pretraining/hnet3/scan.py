@@ -734,3 +734,362 @@ def causal_rotary_pool(
     if v.is_cuda and HAS_TRITON:
         return _CausalRotaryPoolFn.apply(v, w, g, cos_f, sin_f, eps)
     return causal_rotary_pool_ref(v, w, g, cos_f, sin_f, eps)
+
+
+# --------------------------------------------------------------------------
+# Fused 2-pass Triton scan for segment-resetting packed chunk EMA
+# --------------------------------------------------------------------------
+
+
+def segment_reset_ema_ref(
+    z: Tensor,
+    w: Tensor,
+    is_seg_start: Tensor,
+    start_vec: Tensor,
+) -> Tensor:
+    """Exact pure-PyTorch reference for ``zbar_k = w_k z_k + (1 - w_k) * base_k``
+    where ``base_k = start_vec`` if ``k == 0 or is_seg_start[k]`` else ``zbar_{k-1}``."""
+    if z.dim() != 3 or z.size(0) != 1 or z.size(1) <= 0:
+        raise ValueError(f"expected (1, M>0, D), got {tuple(z.shape)}")
+    M, D = z.size(1), z.size(2)
+    if w.shape != (1, M) or is_seg_start.shape != (M,) or start_vec.shape != (D,):
+        raise ValueError(
+            f"shape mismatch: z={tuple(z.shape)}, w={tuple(w.shape)}, "
+            f"is_seg_start={tuple(is_seg_start.shape)}, start_vec={tuple(start_vec.shape)}"
+        )
+    zf = z.float()[0]
+    wf = w.float()[0]
+    sf = is_seg_start.bool().clone()
+    sf[0] = True
+    st = start_vec.float()
+    out = torch.empty((M, D), device=z.device, dtype=torch.float32)
+    prev = st
+    for k in range(M):
+        base = st if sf[k] else prev
+        wk = wf[k]
+        prev = wk * zf[k] + (1.0 - wk) * base
+        out[k] = prev
+    return out.unsqueeze(0).to(z.dtype)
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _ema_fwd_chunk_kernel(
+        Z,
+        W,
+        SEG,
+        START,
+        A_CHUNK,
+        B_CHUNK,
+        M,
+        D,
+        stride_zm,
+        stride_bm,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        k = tl.program_id(0)
+        pd = tl.program_id(1)
+        t0 = k * BLOCK_T
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        st_vec = tl.load(START + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        y_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        a_acc = 1.0
+
+        for i in range(BLOCK_T):
+            t = t0 + i
+            valid = t < M
+            wt = tl.load(W + t, mask=valid, other=0.0).to(tl.float32)
+            seg_raw = tl.load(SEG + t, mask=valid, other=0).to(tl.int32)
+            is_s = (seg_raw != 0) | (t == 0)
+            s_f = tl.where(is_s, 1.0, 0.0)
+            zt = tl.load(Z + t * stride_zm + offs_d, mask=mask_d & valid, other=0.0).to(tl.float32)
+            at = tl.where(valid, (1.0 - wt) * (1.0 - s_f), 1.0)
+            bt = tl.where(valid, wt * zt + (1.0 - wt) * s_f * st_vec, 0.0)
+            y_acc = at * y_acc + bt
+            a_acc = at * a_acc
+
+        if pd == 0:
+            tl.store(A_CHUNK + k, a_acc)
+        tl.store(B_CHUNK + k * stride_bm + offs_d, y_acc, mask=mask_d)
+
+    @triton.jit
+    def _ema_fwd_inter_kernel(
+        A_CHUNK,
+        B_CHUNK,
+        INIT_Y,
+        K,
+        D,
+        stride_bm,
+        BLOCK_D: tl.constexpr,
+    ):
+        pd = tl.program_id(0)
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        y_prev = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for k in range(K):
+            tl.store(INIT_Y + k * stride_bm + offs_d, y_prev, mask=mask_d)
+            ak = tl.load(A_CHUNK + k).to(tl.float32)
+            bk = tl.load(B_CHUNK + k * stride_bm + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            y_prev = ak * y_prev + bk
+
+    @triton.jit
+    def _ema_fwd_apply_kernel(
+        Z,
+        W,
+        SEG,
+        START,
+        INIT_Y,
+        Y_OUT,
+        M,
+        D,
+        stride_zm,
+        stride_bm,
+        stride_ym,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        k = tl.program_id(0)
+        pd = tl.program_id(1)
+        t0 = k * BLOCK_T
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        st_vec = tl.load(START + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        y_acc = tl.load(INIT_Y + k * stride_bm + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+
+        for i in range(BLOCK_T):
+            t = t0 + i
+            valid = t < M
+            wt = tl.load(W + t, mask=valid, other=0.0).to(tl.float32)
+            seg_raw = tl.load(SEG + t, mask=valid, other=0).to(tl.int32)
+            is_s = (seg_raw != 0) | (t == 0)
+            s_f = tl.where(is_s, 1.0, 0.0)
+            zt = tl.load(Z + t * stride_zm + offs_d, mask=mask_d & valid, other=0.0).to(tl.float32)
+            at = tl.where(valid, (1.0 - wt) * (1.0 - s_f), 1.0)
+            bt = tl.where(valid, wt * zt + (1.0 - wt) * s_f * st_vec, 0.0)
+            y_acc = at * y_acc + bt
+            tl.store(Y_OUT + t * stride_ym + offs_d, y_acc, mask=mask_d & valid)
+
+    @triton.jit
+    def _ema_bwd_chunk_kernel(
+        DY,
+        W,
+        SEG,
+        LAM_START,
+        M,
+        D,
+        stride_ym,
+        stride_bm,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        k = tl.program_id(0)
+        pd = tl.program_id(1)
+        t0 = k * BLOCK_T
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        lam_next = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for ri in range(BLOCK_T):
+            i = BLOCK_T - 1 - ri
+            t = t0 + i
+            valid = t < M
+            wt = tl.load(W + t, mask=valid, other=0.0).to(tl.float32)
+            seg_raw = tl.load(SEG + t, mask=valid, other=0).to(tl.int32)
+            is_s = (seg_raw != 0) | (t == 0)
+            s_f = tl.where(is_s, 1.0, 0.0)
+            at = tl.where(valid, (1.0 - wt) * (1.0 - s_f), 1.0)
+            dyt = tl.load(DY + t * stride_ym + offs_d, mask=mask_d & valid, other=0.0).to(tl.float32)
+            lam_t = dyt + lam_next
+            lam_next = tl.where(valid, at * lam_t, lam_next)
+
+        tl.store(LAM_START + k * stride_bm + offs_d, lam_next, mask=mask_d)
+
+    @triton.jit
+    def _ema_bwd_inter_kernel(
+        A_CHUNK,
+        LAM_START,
+        NEXT_LAM,
+        K,
+        D,
+        stride_bm,
+        BLOCK_D: tl.constexpr,
+    ):
+        pd = tl.program_id(0)
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        lam_carry = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for rk in range(K):
+            k = K - 1 - rk
+            tl.store(NEXT_LAM + k * stride_bm + offs_d, lam_carry, mask=mask_d)
+            ak = tl.load(A_CHUNK + k).to(tl.float32)
+            lsk = tl.load(LAM_START + k * stride_bm + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            lam_carry = lsk + ak * lam_carry
+
+    @triton.jit
+    def _ema_bwd_apply_kernel(
+        Z,
+        W,
+        SEG,
+        START,
+        Y_F32,
+        DY,
+        NEXT_LAM,
+        DZ,
+        DW_PART,
+        DSTART_PART,
+        M,
+        D,
+        stride_zm,
+        stride_ym,
+        stride_bm,
+        stride_dwp,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        k = tl.program_id(0)
+        pd = tl.program_id(1)
+        t0 = k * BLOCK_T
+        offs_d = pd * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+
+        st_vec = tl.load(START + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        lam_next = tl.load(NEXT_LAM + k * stride_bm + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        dstart_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for ri in range(BLOCK_T):
+            i = BLOCK_T - 1 - ri
+            t = t0 + i
+            valid = t < M
+            wt = tl.load(W + t, mask=valid, other=0.0).to(tl.float32)
+            seg_raw = tl.load(SEG + t, mask=valid, other=0).to(tl.int32)
+            is_s = (seg_raw != 0) | (t == 0)
+            s_f = tl.where(is_s, 1.0, 0.0)
+            at = tl.where(valid, (1.0 - wt) * (1.0 - s_f), 1.0)
+            dyt = tl.load(DY + t * stride_ym + offs_d, mask=mask_d & valid, other=0.0).to(tl.float32)
+            lam_t = dyt + lam_next
+
+            dz_t = wt * lam_t
+            tl.store(DZ + t * stride_zm + offs_d, dz_t, mask=mask_d & valid)
+
+            zt = tl.load(Z + t * stride_zm + offs_d, mask=mask_d & valid, other=0.0).to(tl.float32)
+            has_prev = valid & (t > 0) & (~is_s)
+            y_prev = tl.load(Y_F32 + (t - 1) * stride_ym + offs_d, mask=mask_d & has_prev, other=0.0).to(tl.float32)
+            base = tl.where(is_s, st_vec, y_prev)
+            dw_vec = tl.where(mask_d & valid, lam_t * (zt - base), 0.0)
+            dw_t = tl.sum(dw_vec, axis=0)
+            if valid:
+                tl.store(DW_PART + pd * stride_dwp + t, dw_t)
+
+            dstart_acc += tl.where(valid, lam_t * (1.0 - wt) * s_f, 0.0)
+            lam_next = tl.where(valid, at * lam_t, lam_next)
+
+        tl.store(DSTART_PART + k * stride_bm + offs_d, dstart_acc, mask=mask_d)
+
+
+class _SegmentResetEmaFn(torch.autograd.Function):
+    BLOCK_T = 128
+    BLOCK_D = 64
+
+    @staticmethod
+    def forward(ctx, z: Tensor, w: Tensor, is_seg_start: Tensor, start_vec: Tensor):
+        if z.dim() != 3 or z.size(0) != 1 or z.size(1) <= 0:
+            raise ValueError(f"expected (1, M>0, D), got {tuple(z.shape)}")
+        M, D = z.size(1), z.size(2)
+        if w.shape != (1, M) or is_seg_start.shape != (M,) or start_vec.shape != (D,):
+            raise ValueError(
+                f"shape mismatch: z={tuple(z.shape)}, w={tuple(w.shape)}, "
+                f"is_seg_start={tuple(is_seg_start.shape)}, start_vec={tuple(start_vec.shape)}"
+            )
+        z_c = z[0].contiguous()
+        w_c = w[0].float().contiguous()
+        seg_c = is_seg_start.to(torch.uint8).contiguous()
+        st_c = start_vec.float().contiguous()
+
+        BLOCK_T = _SegmentResetEmaFn.BLOCK_T
+        BLOCK_D = _SegmentResetEmaFn.BLOCK_D
+        K = math.ceil(M / BLOCK_T)
+        ND = math.ceil(D / BLOCK_D)
+
+        a_chunk = torch.empty((K,), device=z.device, dtype=torch.float32)
+        b_chunk = torch.empty((K, D), device=z.device, dtype=torch.float32)
+        init_y = torch.empty((K, D), device=z.device, dtype=torch.float32)
+        y_f32 = torch.empty((M, D), device=z.device, dtype=torch.float32)
+
+        _ema_fwd_chunk_kernel[(K, ND)](
+            z_c, w_c, seg_c, st_c, a_chunk, b_chunk,
+            M, D, z_c.stride(0), b_chunk.stride(0),
+            BLOCK_T=BLOCK_T, BLOCK_D=BLOCK_D,
+        )
+        _ema_fwd_inter_kernel[(ND,)](
+            a_chunk, b_chunk, init_y,
+            K, D, b_chunk.stride(0),
+            BLOCK_D=BLOCK_D,
+        )
+        _ema_fwd_apply_kernel[(K, ND)](
+            z_c, w_c, seg_c, st_c, init_y, y_f32,
+            M, D, z_c.stride(0), b_chunk.stride(0), y_f32.stride(0),
+            BLOCK_T=BLOCK_T, BLOCK_D=BLOCK_D,
+        )
+
+        ctx.save_for_backward(z_c, w_c, seg_c, st_c, a_chunk, y_f32)
+        ctx.z_dtype = z.dtype
+        ctx.w_dtype = w.dtype
+        ctx.start_dtype = start_vec.dtype
+        return y_f32.unsqueeze(0).to(z.dtype)
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):
+        z_c, w_c, seg_c, st_c, a_chunk, y_f32 = ctx.saved_tensors
+        M, D = z_c.shape
+        dy_f32 = dy[0].float().contiguous()
+
+        BLOCK_T = _SegmentResetEmaFn.BLOCK_T
+        BLOCK_D = _SegmentResetEmaFn.BLOCK_D
+        K = math.ceil(M / BLOCK_T)
+        ND = math.ceil(D / BLOCK_D)
+
+        lam_start = torch.empty((K, D), device=z_c.device, dtype=torch.float32)
+        next_lam = torch.empty((K, D), device=z_c.device, dtype=torch.float32)
+        dz_f32 = torch.empty((M, D), device=z_c.device, dtype=torch.float32)
+        dw_part = torch.empty((ND, M), device=z_c.device, dtype=torch.float32)
+        dstart_part = torch.empty((K, D), device=z_c.device, dtype=torch.float32)
+
+        _ema_bwd_chunk_kernel[(K, ND)](
+            dy_f32, w_c, seg_c, lam_start,
+            M, D, dy_f32.stride(0), lam_start.stride(0),
+            BLOCK_T=BLOCK_T, BLOCK_D=BLOCK_D,
+        )
+        _ema_bwd_inter_kernel[(ND,)](
+            a_chunk, lam_start, next_lam,
+            K, D, lam_start.stride(0),
+            BLOCK_D=BLOCK_D,
+        )
+        _ema_bwd_apply_kernel[(K, ND)](
+            z_c, w_c, seg_c, st_c, y_f32, dy_f32, next_lam,
+            dz_f32, dw_part, dstart_part,
+            M, D, z_c.stride(0), y_f32.stride(0), lam_start.stride(0), dw_part.stride(0),
+            BLOCK_T=BLOCK_T, BLOCK_D=BLOCK_D,
+        )
+
+        dz = dz_f32.unsqueeze(0).to(ctx.z_dtype)
+        dw = dw_part.sum(0).unsqueeze(0).to(ctx.w_dtype)
+        dstart = dstart_part.sum(0).to(ctx.start_dtype)
+        return dz, dw, None, dstart
+
+
+@torch.compiler.disable
+def segment_reset_ema(
+    z: Tensor,
+    w: Tensor,
+    is_seg_start: Tensor,
+    start_vec: Tensor,
+) -> Tensor:
+    """Fused 2-pass Triton segment-resetting chunk EMA on CUDA, exact PyTorch on CPU."""
+    if z.is_cuda and HAS_TRITON and z.size(0) == 1:
+        return _SegmentResetEmaFn.apply(z, w, is_seg_start, start_vec)
+    return segment_reset_ema_ref(z, w, is_seg_start, start_vec)

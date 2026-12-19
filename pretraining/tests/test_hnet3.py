@@ -22,6 +22,7 @@ from pretraining.hnet3.model import (
     packed_ema_chunks,
     parameter_report,
     flops_per_byte,
+    raw_ngram_hashes,
 )
 from pretraining.hnet3.scan import causal_rotary_pool_ref, make_chunk_rotary_freqs
 from pretraining.hnet3.variants import VARIANTS
@@ -187,7 +188,11 @@ def test_unary_delta_router_is_causal_and_calibrated():
 
 def test_full_model_causality_and_eot_isolation_on_cpu():
     torch.manual_seed(0)
-    for extra in ({}, {"chunk_mem_bits": 8, "chunk_trie_bits": 8}):
+    for extra in (
+        {},
+        {"chunk_mem_bits": 8, "chunk_trie_bits": 8},
+        {"chunk_mem_bits": 6, "chunk_mem_hashes": 2, "chunk_trie_bits": 6, "trie_orders": (1, 2, 3), "trie_order_buckets": (257, 32, 64)},
+    ):
         model = _live_model(_small_attn_config(**extra))
         if model.chunk_memory is not None:
             with torch.no_grad():
@@ -221,14 +226,55 @@ def test_step_batch_matches_full_forward_exactly():
     torch.testing.assert_close(nll_step, nll_fwd, atol=1e-4, rtol=1e-4)
 
 
+def test_raw_ngram_hashes_match_engine_hashed_ngram_ids():
+    from pretraining.engine.layers import hashed_ngram_ids
+
+    torch.manual_seed(0)
+    x = torch.randint(0, 257, (3, 40))
+    raw = raw_ngram_hashes(x, 6)
+    for orders, buckets in (((2, 3, 4, 5, 6), 12_288), ((1, 2, 3, 4), 7_168)):
+        ref = hashed_ngram_ids(x, orders, buckets)
+        got = torch.stack([torch.remainder(raw[n - 1], buckets) + i * buckets for i, n in enumerate(orders)])
+        assert torch.equal(got, ref)
+
+
+def test_trie_unigram_order1_has_zero_dead_rows_and_v2_stays_under_64m():
+    from pretraining.engine.layers import BYTE_VOCAB
+
+    model = _live_model(_small_attn_config(trie_orders=(1, 2, 3), trie_order_buckets=(257, 32, 64)))
+    assert model.trie_readout.prefix_embed.num_embeddings == 257 + 32 + 64
+    # Feed every byte 0..256 (including BYTE_EOT=256) through the real TriePrefixReadout
+    # and verify ALL 257 unigram rows receive non-zero gradients (bijection, 0 dead rows).
+    x = torch.arange(BYTE_VOCAB).view(1, -1)
+    inner = torch.randn(1, BYTE_VOCAB, model.config.main.dim)
+    logits = model.trie_readout(inner, x)
+    (logits * torch.randn_like(logits)).sum().backward()
+    order1_grad_norms = model.trie_readout.prefix_embed.weight.grad[:257].norm(dim=-1)
+    assert (order1_grad_norms > 0).all(), f"dead order-1 rows: {(order1_grad_norms == 0).sum().item()}"
+
+    with pytest.raises(ValueError, match="chunk_mem_hashes"):
+        _small_attn_config(chunk_mem_hashes=5)
+    with pytest.raises(ValueError, match="order 1"):
+        _small_attn_config(trie_orders=(1, 2), trie_order_buckets=(64, 64))
+
+    for name in ("g1_hybrid_v2", "g1_hybrid_v2_d12", "g1_hybrid_v2_t30"):
+        full = build_model(VARIANTS[name])
+        rep = parameter_report(full)
+        fl = sum(flops_per_byte(full).values())
+        assert rep["total"] <= 64_100_000, f"{name} total params {rep['total']} > 64.1M"
+        assert fl < 71.1e6, f"{name} FLOPs/B {fl/1e6:.2f}M >= GPT-2 71.1M"
+
+
 @pytest.mark.parametrize("name", sorted(VARIANTS))
 def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
+    src = VARIANTS[name]
     cfg = dataclasses.replace(
-        VARIANTS[name],
+        src,
         engram_buckets=64,
         trie_buckets=64,
-        chunk_mem_bits=min(VARIANTS[name].chunk_mem_bits, 6),
-        chunk_trie_bits=min(VARIANTS[name].chunk_trie_bits, 6),
+        trie_order_buckets=tuple(b if n == 1 else min(b, 64) for n, b in zip(src.trie_orders, src.trie_order_buckets)),
+        chunk_mem_bits=min(src.chunk_mem_bits, 6),
+        chunk_trie_bits=min(src.chunk_trie_bits, 6),
     )
     model = build_model(cfg)
     initialize(model, 0)

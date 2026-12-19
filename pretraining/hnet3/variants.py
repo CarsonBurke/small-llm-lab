@@ -147,12 +147,49 @@ G2_KDA12_D640_HYBRID = HNet3Config(
     confidence="none",
 )
 
+# v2 Hybrid Champions:
+# - Reallocates the 3.54M dead rows in TriePrefixReadout order=1 to an exact 257-row
+#   unigram table + larger order 3/4/5 tables (0 dead rows, +1 order of context).
+# - Dual-hash ChunkWordMemory (2 x 8192) to cut word-lookup collisions at 0 extra FLOPs.
+# - Raises max_chunk_fraction 0.5 -> 0.65 to eliminate the 2.0% val dropped_end_fraction.
+# All stay strictly <= 64.05M total params and < 71.1M FLOPs/byte (GPT-2 control budget).
+TRIE_V2_ORDERS = (1, 2, 3, 4, 5)
+TRIE_V2_BUCKETS = (257, 2_048, 8_192, 9_216, 9_216)  # 28,929 rows x 512 = 14.81M (0 dead rows!)
+TRIE_V2_BUCKETS_D12 = (257, 2_048, 6_144, 7_168, 7_168)  # 22,785 rows x 512 = 11.67M
+
+G1_HYBRID_V2 = replace(
+    G1_HYBRID,
+    stages=(replace(STAGE0_N4, target=3.6),),
+    max_chunk_fraction=0.65,
+    trie_orders=TRIE_V2_ORDERS,
+    trie_order_buckets=TRIE_V2_BUCKETS,
+    chunk_mem_bits=13,
+    chunk_mem_hashes=2,  # 2 x 8,192 x 512 = 8.4M -> 63.50M total, 48.05M FLOPs/B
+)
+
+G1_HYBRID_V2_D12 = replace(
+    G1_HYBRID_V2,
+    main=MainConfig(dim=512, layout="k3T1k3T1k3T1", kda_heads=3, mlp_hidden=2070),  # +6.24M trunk params
+    engram_buckets=10_240,  # 13.11M
+    trie_order_buckets=TRIE_V2_BUCKETS_D12,  # 11.67M
+    chunk_mem_bits=13,
+    chunk_mem_hashes=2,  # 2 x 8,192 x 512 = 8.39M -> 63.97M total, 60.36M FLOPs/B
+)
+
+G1_HYBRID_V2_T30 = replace(
+    G1_HYBRID_V2,
+    stages=(replace(STAGE0_N4, target=3.0),),  # 63.50M total, 53.95M FLOPs/B
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
     "g1_lex": G1_LEX,
     "g1_word": G1_WORD,
     "g1_hybrid": G1_HYBRID,
+    "g1_hybrid_v2": G1_HYBRID_V2,
+    "g1_hybrid_v2_d12": G1_HYBRID_V2_D12,
+    "g1_hybrid_v2_t30": G1_HYBRID_V2_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

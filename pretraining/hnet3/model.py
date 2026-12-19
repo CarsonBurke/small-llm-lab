@@ -49,7 +49,7 @@ from pretraining.engine.layers import (
     softcap,
     zero_init,
 )
-from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs
+from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs, segment_reset_ema
 
 # 256 UTF-8 bytes + EOT (256) + 7 reserved control/alignment slots (257..263)
 # for future SFT/VAPO special atoms (<think>, </think>, <answer>, </answer>).
@@ -59,7 +59,6 @@ CONFIDENCES = ("none", "ste", "direct")
 LR_MODES = ("uniform", "batch_only")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
-EMA_DOUBLINGS = 8
 RECOMPILE_LIMIT = 4096
 _LAYOUT = re.compile(r"([kKaAtT])(\d+)")
 
@@ -143,10 +142,15 @@ class HNet3Config:
     # Boundary-invariant Trie-factorized prefix-modulated trunk readout (output)
     trie_orders: tuple[int, ...] = ()
     trie_buckets: int = 6_144
+    # Optional per-order bucket sizes for TriePrefixReadout (empty = uniform trie_buckets).
+    # When set and order 1 is present, order 1 uses a direct unigram table (zero dead rows).
+    trie_order_buckets: tuple[int, ...] = ()
     # Chunk-anchored hashed lexical memories (Stage 0):
     # - chunk_mem_bits > 0: Engram-gated completed-chunk word embedding into Lift
+    # - chunk_mem_hashes > 1: multi-salt dual/k-hash average for collision resistance
     # - chunk_trie_bits > 0: chunk-prefix modulated trunk readout (row 0 = dedicated chunk-start slot)
     chunk_mem_bits: int = 0
+    chunk_mem_hashes: int = 1
     chunk_trie_bits: int = 0
     # Optimizer LR mode
     lr_mode: str = "uniform"
@@ -162,6 +166,20 @@ class HNet3Config:
             raise ValueError("logit_cap must be positive")
         if not 0 < self.max_chunk_fraction <= 1:
             raise ValueError("max_chunk_fraction must be in (0, 1]")
+        if self.trie_order_buckets and len(self.trie_order_buckets) != len(self.trie_orders):
+            raise ValueError(
+                f"trie_order_buckets length ({len(self.trie_order_buckets)}) must match trie_orders ({len(self.trie_orders)})"
+            )
+        if self.trie_order_buckets and any(b <= 0 for b in self.trie_order_buckets):
+            raise ValueError(f"trie_order_buckets must be positive: {self.trie_order_buckets}")
+        if self.trie_order_buckets:
+            for n, b in zip(self.trie_orders, self.trie_order_buckets):
+                if n == 1 and b < BYTE_VOCAB:
+                    raise ValueError(f"trie_order_buckets entry for order 1 must be >= {BYTE_VOCAB}, got {b}")
+        if not 1 <= self.chunk_mem_hashes <= len(_CHUNK_HASH_SALTS):
+            raise ValueError(
+                f"chunk_mem_hashes must be in [1, {len(_CHUNK_HASH_SALTS)}], got {self.chunk_mem_hashes}"
+            )
         dims = [s.dim for s in self.stages] + [self.main.dim]
         if dims != sorted(dims):
             raise ValueError(f"stage widths must not shrink inward: {dims}")
@@ -360,7 +378,7 @@ def build_doc_block_mask(doc_id: Tensor, window: int | None = None) -> BlockMask
     NB = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
     pad = NB * BLOCK_SIZE - M
     if pad > 0:
-        doc_pad = torch.cat([doc_id, doc_id.new_full((pad,), int(doc_id[-1].item()) + 1)])
+        doc_pad = torch.cat([doc_id, (doc_id[-1:] + 1).expand(pad)])
     else:
         doc_pad = doc_id
     d_blocks = doc_pad.view(NB, BLOCK_SIZE)
@@ -508,6 +526,40 @@ class FiLMDecoder(Stack):
 # --------------------------------------------------------------------------
 
 
+# Independent odd 64-bit salts for multi-hash ChunkWordMemory.
+_CHUNK_HASH_SALTS = (
+    0x0000000000000000,
+    -0x61C8864680B583EB,  # signed int64 wrap of 0x9E3779B97F4A7C15
+    -0x40A7B892E31B1A47,  # signed int64 wrap of 0xBF58476D1CE4E5B9
+    -0x6B2FB644ECCEEB4D,  # signed int64 wrap of 0x94D049BB133114B3
+)
+
+
+def raw_ngram_hashes(x: Tensor, max_order: int) -> Tensor:
+    """Compute mixed 64-bit causal n-gram hashes ``(max_order, B, T)`` ONCE.
+    Order ``n`` sits at index ``n - 1``. Matches ``pretraining.engine.layers.hashed_ngram_ids``
+    bit-for-bit after ``torch.remainder(hashes[n - 1], buckets)``."""
+    x_l = x.long()
+    pad = torch.full_like(x_l[:, :1], BYTE_VOCAB)
+    h = torch.zeros_like(x_l)
+    shifted = x_l
+    out = []
+    for i in range(max_order):
+        if i:
+            shifted = torch.cat([pad.expand(-1, i), x_l[:, :-i]], dim=1)
+        h = (h * 0x100000001B3) ^ (shifted + 1)
+        mixed = h ^ (h >> 29)
+        mixed = mixed * 0x5BD1E995
+        out.append(mixed ^ (mixed >> 32))
+    return torch.stack(out)
+
+
+def _lookup_bag_sum(ids_flat: Tensor, weight: Tensor) -> Tensor:
+    """Fused multi-order embedding lookup + sum via ``F.embedding_bag`` (avoids
+    materializing ``K`` full ``(B, T, D)`` intermediate tensors)."""
+    return F.embedding_bag(ids_flat, weight, mode="sum")
+
+
 class EngramByteEmbed(nn.Module):
     """Raw byte embedding plus Engram-gated multi-scale hashed byte n-grams.
 
@@ -527,35 +579,75 @@ class EngramByteEmbed(nn.Module):
         self.ngram_gain = nn.Parameter(torch.zeros(dim)) if orders else None
         self.in_norm = RMSNorm(dim)
 
-    def forward(self, inputs: Tensor) -> Tensor:
-        e_byte = self.byte_embed(inputs).float()
+    def forward(self, inputs: Tensor, raw_hashes: Tensor | None = None) -> Tensor:
+        B, T = inputs.shape
+        e_byte = self.byte_embed(inputs)
         if self.ngram_embed is None:
-            return self.in_norm(e_byte).type_as(self.byte_embed.weight)
+            return self.in_norm(e_byte.float()).type_as(self.byte_embed.weight)
         with torch.no_grad():
-            ids = hashed_ngram_ids(inputs, self.orders, self.buckets)
-        e_ng = torch.zeros_like(e_byte)
-        for order_ids in ids.unbind(0):
-            e_ng = e_ng + self.ngram_embed(order_ids).float()
-        e_ng = e_ng * (1.0 / math.sqrt(len(self.orders)))
+            if raw_hashes is not None:
+                ids = torch.stack(
+                    [torch.remainder(raw_hashes[n - 1], self.buckets) + idx * self.buckets for idx, n in enumerate(self.orders)],
+                    dim=-1,
+                )
+            else:
+                ids = hashed_ngram_ids(inputs, self.orders, self.buckets).permute(1, 2, 0)
+            ids_flat = ids.reshape(B * T, len(self.orders))
+        scale = 1.0 / math.sqrt(len(self.orders))
+        e_ng = _lookup_bag_sum(ids_flat, self.ngram_embed.weight).view(B, T, self.dim)
+        e_byte_f = e_byte.float()
+        e_ng_f = e_ng.float() * scale
         # Engram context gate: damps hash collisions that disagree with the byte state
-        agreement = (norm(e_byte) * norm(e_ng)).sum(-1, keepdim=True) / math.sqrt(self.dim)
-        gated = e_ng * torch.sigmoid(agreement)
-        return self.in_norm(e_byte + self.ngram_gain * gated).type_as(self.byte_embed.weight)
+        agreement = (norm(e_byte_f) * norm(e_ng_f)).sum(-1, keepdim=True) / math.sqrt(self.dim)
+        gated = e_ng_f * torch.sigmoid(agreement)
+        return self.in_norm(e_byte_f + self.ngram_gain * gated).type_as(self.byte_embed.weight)
 
 
 class ChunkWordMemory(nn.Module):
     """Engram-gated lookup embedding for each completed chunk's exact byte string,
-    added into the lifted chunk vector before the main trunk. Row 0 is padding."""
+    added into the lifted chunk vector before the main trunk. Row 0 is padding.
 
-    def __init__(self, bits: int, inner_dim: int):
+    When ``num_hashes > 1``, uses independent salted tables averaged via
+    ``1/sqrt(num_hashes)`` to slash hash collisions without extra FLOPs.
+    """
+
+    def __init__(self, bits: int, inner_dim: int, num_hashes: int = 1):
         super().__init__()
+        if not 1 <= num_hashes <= len(_CHUNK_HASH_SALTS):
+            raise ValueError(f"num_hashes must be in [1, {len(_CHUNK_HASH_SALTS)}], got {num_hashes}")
         self.bits = bits
         self.inner_dim = inner_dim
-        self.embed = nn.Embedding((1 << bits) + 1, inner_dim).bfloat16()
+        self.num_hashes = num_hashes
+        table_rows = (1 << bits) + 1 if num_hashes == 1 else num_hashes * (1 << bits) + 1
+        self.embed = nn.Embedding(table_rows, inner_dim).bfloat16()
         self.gain = nn.Parameter(torch.zeros(inner_dim))
 
+    def ids_from_strings(self, strings: Tensor, valid_slot: Tensor) -> Tensor:
+        """Return ``(1, M)`` ids when ``num_hashes == 1`` or ``(M, K)`` ids when ``num_hashes > 1``."""
+        if self.num_hashes == 1:
+            return torch.where(
+                valid_slot,
+                hash_bucket(strings, self.bits),
+                strings.new_zeros(valid_slot.shape),
+            ).unsqueeze(0)
+        stride = 1 << self.bits
+        cols = []
+        zeros = strings.new_zeros(valid_slot.shape)
+        for h_idx in range(self.num_hashes):
+            salt = _CHUNK_HASH_SALTS[h_idx]
+            mixed = strings if h_idx == 0 else (strings ^ salt) * 0x5BD1E995
+            mixed = mixed if h_idx == 0 else (mixed ^ (mixed >> 32))
+            bucket = torch.remainder(mixed, stride) + 1 + h_idx * stride
+            cols.append(torch.where(valid_slot, bucket, zeros))
+        return torch.stack(cols, dim=-1)
+
     def forward(self, lifted: Tensor, chunk_ids: Tensor) -> Tensor:
-        mem = self.embed(chunk_ids).float()
+        if self.num_hashes == 1:
+            mem = self.embed(chunk_ids).float()
+        else:
+            B, M, D = lifted.shape
+            mem = _lookup_bag_sum(chunk_ids.reshape(B * M, self.num_hashes), self.embed.weight).view(B, M, D).float()
+            mem = mem * (1.0 / math.sqrt(self.num_hashes))
         agreement = (norm(lifted.float()) * norm(mem)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
         return lifted + (self.gain * (mem * torch.sigmoid(agreement))).type_as(lifted)
 
@@ -589,27 +681,64 @@ class TriePrefixReadout(nn.Module):
     Hashes the trailing ``m in trie_orders`` bytes to produce a modulation vector
     ``m_t in R^{d_main}`` and scores ``W_trie(z_routed * (1 + gain * m_t))``.
     Acts as a differentiable trie-factorized LM head at <1M FLOPs/byte.
+
+    When ``order_buckets`` is provided, uses per-order table sizes and maps
+    order 1 directly to ``inputs`` (zero hashing and zero dead rows).
     """
 
-    def __init__(self, inner_dim: int, orders: tuple[int, ...], buckets: int):
+    def __init__(
+        self,
+        inner_dim: int,
+        orders: tuple[int, ...],
+        buckets: int,
+        order_buckets: tuple[int, ...] = (),
+    ):
         super().__init__()
         self.inner_dim = inner_dim
         self.orders = orders
         self.buckets = buckets
-        self.prefix_embed = nn.Embedding(len(orders) * buckets, inner_dim).bfloat16()
+        self.order_buckets = order_buckets
+        if order_buckets:
+            offsets = []
+            cur = 0
+            for b in order_buckets:
+                offsets.append(cur)
+                cur += b
+            self.order_offsets = tuple(offsets)
+            total_rows = cur
+        else:
+            self.order_offsets = tuple(i * buckets for i in range(len(orders)))
+            total_rows = len(orders) * buckets
+        self.prefix_embed = nn.Embedding(total_rows, inner_dim).bfloat16()
         self.prefix_gain = nn.Parameter(torch.full((inner_dim,), 0.1))
         self.head = Linear(inner_dim, BYTE_VOCAB, bias=False)
 
-    def forward(self, inner: Tensor, inputs: Tensor) -> Tensor:
+    def forward(self, inner: Tensor, inputs: Tensor, raw_hashes: Tensor | None = None) -> Tensor:
+        B, T, _ = inner.shape
         with torch.no_grad():
-            ids = hashed_ngram_ids(inputs, self.orders, self.buckets)
-        m = torch.zeros(inner.shape, device=inner.device, dtype=torch.float32)
-        for order_ids in ids.unbind(0):
-            m = m + self.prefix_embed(order_ids).float()
+            if self.order_buckets:
+                cols = []
+                for n, b, off in zip(self.orders, self.order_buckets, self.order_offsets):
+                    if n == 1:
+                        cols.append(inputs.long().clamp(0, b - 1) + off)
+                    elif raw_hashes is not None:
+                        cols.append(torch.remainder(raw_hashes[n - 1], b) + off)
+                    else:
+                        cols.append(hashed_ngram_ids(inputs, (n,), b)[0] + off)
+                ids_flat = torch.stack(cols, dim=-1).reshape(B * T, len(self.orders))
+            elif raw_hashes is not None:
+                ids_flat = torch.stack(
+                    [torch.remainder(raw_hashes[n - 1], self.buckets) + off for n, off in zip(self.orders, self.order_offsets)],
+                    dim=-1,
+                ).reshape(B * T, len(self.orders))
+            else:
+                ids_flat = hashed_ngram_ids(inputs, self.orders, self.buckets).permute(1, 2, 0).reshape(B * T, len(self.orders))
+        m = _lookup_bag_sum(ids_flat, self.prefix_embed.weight).view(B, T, self.inner_dim).float()
         m = m * (1.0 / math.sqrt(len(self.orders)))
-        agreement = (norm(inner.float()) * norm(m)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
+        inner_f = inner.float()
+        agreement = (norm(inner_f) * norm(m)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
         mod = 1.0 + self.prefix_gain * (m * torch.sigmoid(agreement))
-        return self.head((inner.float() * mod).type_as(inner))
+        return self.head((inner_f * mod).type_as(inner))
 
 
 # --------------------------------------------------------------------------
@@ -737,26 +866,12 @@ def packed_ema_chunks(
 ) -> Tensor:
     """Segment-resetting chunk EMA on packed ``(1, M, D)``:
 
-        zbar_k = P_k z_k + (1 - P_k) * (start_vec if is_seg_start[k] else zbar_{k-1})
+        zbar_k = P_k z_k + (1 - P_k) * (start_vec if k == 0 or is_seg_start[k] else zbar_{k-1})
 
-    Exact to float32 via ``EMA_DOUBLINGS = 8`` pointer doublings (covers up to
-    256 consecutive chunks with ``P_k >= 0.1``) and resets cleanly across every
-    packed row and document boundary.
+    Dispatches to the exact 2-pass Triton scan on CUDA and exact PyTorch
+    recurrence on CPU (zero pointer-doubling ``torch.cat`` allocations).
     """
-    w = weight.float().unsqueeze(-1)  # (1, M, 1)
-    seg = is_seg_start.float()[None, :, None]  # (1, M, 1)
-    st = start_vec.float()[None, None, :]  # (1, 1, D)
-    a = (1.0 - w) * (1.0 - seg)  # (1, M, 1)
-    b = w * z.float() + (1.0 - w) * seg * st  # (1, M, D)
-    M = z.size(1)
-    steps = min(EMA_DOUBLINGS, math.ceil(math.log2(max(M, 2))))
-    for i in range(steps):
-        s = 1 << i
-        if s >= M:
-            break
-        b = torch.cat([b[:, :s], b[:, s:] + a[:, s:] * b[:, :-s]], dim=1)
-        a = torch.cat([a[:, :s], a[:, s:] * a[:, :-s]], dim=1)
-    return b.type_as(z)
+    return segment_reset_ema(z, weight, is_seg_start, start_vec)
 
 
 def deadband_compression_loss(
@@ -839,7 +954,6 @@ def pack_chunks(
     # Every row start is always a segment boundary.
     flat_doc_starts[::L] = True
     flat_doc_id = flat_doc_starts.long().cumsum(0) - 1
-    num_docs = int(flat_doc_id[-1].item()) + 1
 
     end_pos_real = flat_ends.nonzero(as_tuple=False).squeeze(-1)
     total_chunks = int(end_pos_real.numel())
@@ -853,7 +967,8 @@ def pack_chunks(
     else:
         end_pos = end_pos_real[:capacity]
 
-    chunk_doc_id = torch.where(valid_slot, flat_doc_id[end_pos], flat_doc_id.new_full((capacity,), num_docs))
+    pad_doc = (flat_doc_id[-1:] + 1).expand(capacity)
+    chunk_doc_id = torch.where(valid_slot, flat_doc_id[end_pos], pad_doc)
     is_seg_start = torch.ones(capacity, dtype=torch.bool, device=device)
     if capacity > 1:
         is_seg_start[1:] = chunk_doc_id[1:] != chunk_doc_id[:-1]
@@ -902,12 +1017,17 @@ class HNet3(nn.Module):
         self.main = Stack(config.main.stack, config.main.layout)
         self.head = Linear(d0, BYTE_VOCAB)
         self.trie_readout = (
-            TriePrefixReadout(dims[1], config.trie_orders, config.trie_buckets)
+            TriePrefixReadout(dims[1], config.trie_orders, config.trie_buckets, config.trie_order_buckets)
             if config.trie_orders
             else None
         )
-        self.chunk_memory = ChunkWordMemory(config.chunk_mem_bits, dims[1]) if config.chunk_mem_bits else None
+        self.chunk_memory = (
+            ChunkWordMemory(config.chunk_mem_bits, dims[1], config.chunk_mem_hashes)
+            if config.chunk_mem_bits
+            else None
+        )
         self.chunk_trie = ChunkPrefixReadout(config.chunk_trie_bits, dims[1]) if config.chunk_trie_bits else None
+        self._max_ngram_order = max(config.engram_orders + config.trie_orders, default=0)
         self.powers: dict[int, Tensor] = {}
 
         self.aux_scale = 1.0  # compression + optional entropy loss scaled internally
@@ -1017,10 +1137,11 @@ class HNet3(nn.Module):
         routed_inner: Tensor | None,
         inputs: Tensor | None,
         prefix_ids: Tensor | None = None,
+        raw_hashes: Tensor | None = None,
     ) -> Tensor:
         logits = self.head(out)
         if self.trie_readout is not None and routed_inner is not None and inputs is not None:
-            logits = logits + self.trie_readout(routed_inner, inputs)
+            logits = logits + self.trie_readout(routed_inner, inputs, raw_hashes)
         if self.chunk_trie is not None and routed_inner is not None and prefix_ids is not None:
             logits = logits + self.chunk_trie(routed_inner, prefix_ids)
         logits = softcap(logits.float())
@@ -1110,11 +1231,7 @@ class HNet3(nn.Module):
                 seg_ends = ends | (inputs == BYTE_EOT)
                 strings = block_prefix_hash(inputs, seg_ends, self.powers_for(L, inputs.device))
             if self.chunk_memory is not None:
-                chunk_ids = torch.where(
-                    layout.valid_slot,
-                    hash_bucket(strings.flatten()[layout.end_pos], self.chunk_memory.bits),
-                    strings.new_zeros(layout.capacity),
-                ).unsqueeze(0)
+                chunk_ids = self.chunk_memory.ids_from_strings(strings.flatten()[layout.end_pos], layout.valid_slot)
                 lifted = self.part(("chunk_memory",), layout.capacity, self.chunk_memory)(lifted, chunk_ids)
             if self.chunk_trie is not None:
                 prefix_ids = torch.where(seg_ends, strings.new_zeros(()), hash_bucket(strings, self.chunk_trie.bits))
@@ -1206,12 +1323,16 @@ class HNet3(nn.Module):
             # Reset only at real document starts, not between consecutive EOT padding bytes.
             doc_starts[:, 1:] = (inputs[:, :-1] == BYTE_EOT) & (inputs[:, 1:] != BYTE_EOT)
 
-        x = self.part(("embed",), T, self.embed)(inputs)
+        raw_hashes = None
+        if self._max_ngram_order > 0:
+            with torch.no_grad():
+                raw_hashes = raw_ngram_hashes(inputs, self._max_ngram_order)
+        x = self.part(("embed",), T, self.embed)(inputs, raw_hashes)
         out, aux, readout_ctx = self._run_stage(
             0, x, valid, doc_starts, inputs, T, B, ablate_global, boundaries
         )
         routed_inner, prefix_ids = readout_ctx
-        nll = self.part(("readout",), T, self.readout)(out, targets, routed_inner, inputs, prefix_ids)
+        nll = self.part(("readout",), T, self.readout)(out, targets, routed_inner, inputs, prefix_ids, raw_hashes)
         self.last_stats = self.stats(aux) if self.collect_stats else {}
         return nll, aux * valid.float()
 
@@ -1222,7 +1343,11 @@ class HNet3(nn.Module):
         if T > 1:
             # Reset only at real document starts, not between consecutive EOT padding bytes.
             doc_starts[:, 1:] = (inputs[:, :-1] == BYTE_EOT) & (inputs[:, 1:] != BYTE_EOT)
-        x = self.part(("embed",), T, self.embed)(inputs)
+        raw_hashes = None
+        if self._max_ngram_order > 0:
+            with torch.no_grad():
+                raw_hashes = raw_ngram_hashes(inputs, self._max_ngram_order)
+        x = self.part(("embed",), T, self.embed)(inputs, raw_hashes)
         stage = self.stages[0]
         h = self.part(("encoder", 0), T, stage.encoder)(x, self.window_mask_for(stage.encoder, T, x.device))
         return torch.sigmoid(self.part(("router", 0), T, stage.router)(h, doc_starts))
