@@ -261,6 +261,14 @@ G1_HYBRID_NEXTLAT_T30 = replace(
     nextlat_cos_weight=0.5,
 )
 
+# Champion 2,000-step candidate: combines v2_t30's record step-600 win (1.4572 BPB,
+# on_space=0.463, drop=0.0004, dual-hash ChunkWordMemory, 0 dead order-1 rows)
+# while restoring order=2 to 7,168 for code/math parity with v1.
+G1_HYBRID_CHAMP_T30 = replace(
+    G1_HYBRID_V2_T30,
+    trie_order_buckets=(257, 7_168, 7_168, 7_168, 7_168),  # 28,929 rows x 512 = 14.81M
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -279,6 +287,7 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_rd": G1_HYBRID_RD,
     "g1_hybrid_v3n_mtp_t30": G1_HYBRID_V3N_MTP_T30,
     "g1_hybrid_nextlat_t30": G1_HYBRID_NEXTLAT_T30,
+    "g1_hybrid_champ_t30": G1_HYBRID_CHAMP_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

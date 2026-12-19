@@ -8970,3 +8970,39 @@ New active pretraining family `pretraining/hnet3/` (`families/catalog.py` key `h
   - 0/5-shot average: **51.92% / 50.10%** (soft BPB **1.306 / 1.099**) vs old 2k H-Net **46.51% / 46.77%** (soft BPB 1.598 / 1.242) and GPT-2 control **57.56% / 56.17%** (soft BPB 1.177 / 0.983).
   - **`basic_addition` 0-shot: 84.0% (0.53 BPB) vs GPT-2's 60.5% (0.89 BPB) and old H-Net's 21.0% (2.30 BPB) — +23.5 pp over GPT-2 and +63.0 pp over old H-Net.**
   - Also beats GPT-2 on `hellaswag` (30.4/30.2% vs 30.1/29.1%), `arc_challenge` (19.7/19.4% vs 17.7/17.7%), `boolq` 5-shot (62.4% vs 61.8%), and repetition soft BPB (`basic_repeated_word` 0.21/0.11 vs 0.38/0.54). Remaining gap to GPT-2 is concentrated in proper-noun memorization (`basic_capitals` 45.8% vs 95.8%; `sciq` 31.6% vs 46.3%).
+
+
+## 2026-12-19 (continued): `hnet3` speed profiling, dead-row/projection fixes, target compression, MTP vs Chunk-NextLat
+
+All experiments hold the main trunk **strictly fixed** at the exact `12.49M` `d=512` `k3T1k3T1` backbone (`<= 64.05M` total params).
+
+**Systems profiling & optimizations (`--time-components`, step 20, `g1_hybrid`, RTX 5090):**
+- Original baseline (`43948`): `89.80 ms/mb` (`1691 ms/step`, `13.97 GiB`), `ms_other=13.85`, `ms_main=35.70`, `ms_decoder_0=17.63`, `ms_encoder_0=14.08`, `ms_readout=4.41`, `ms_embed=2.23`.
+- Fused 2-pass Triton `segment_reset_ema` + deduplicated `raw_ngram_hashes` + `F.embedding_bag` lookup fusion + GPU-side pad-doc sync removal (`43953`): **`ms_other` 13.85 → 6.73 ms (-51.4%)**, `82.37 ms/mb` (`1601 ms/step`, `13.19 GiB`, exact step-25 BPB parity `3.252`).
+- `microbatch=24` (`MB_BENCH` in `43952`) gave no speedup over `mb=12` (`164.4 ms/mb`, est `1480 ms/step`, `20.91 GiB` vs `81.3 ms/mb`, est `1464 ms/step`, `10.74 GiB`); GPU is already compute-saturated at `mb=12`.
+- Factored low-rank lookup tables + SM120 FA4 varlen attention (`V3_BENCH` in `43974`, passed SDPA fwd+bwd parity): **`g1_hybrid_v3_full` = `79.7 ms/mb` (`9.99 GiB`, -28.5% VRAM)**; **`g1_hybrid_v3_full_fa4` = `78.2 ms/mb` (est `1407 ms/step`, `10.11 GiB`, -12.9% ms/mb vs baseline)**.
+- Audited `hnet3_g1_hybrid_s2000/final_model.pt` on CPU: `TriePrefixReadout` order-1 table had **258 / 7,168 active rows (96.4% dead = 3.54M dead params; active rows hit norm `788.3` vs init `22.6`)**; all 5 lookup tables grew to `std ≈ 12.0–13.2` (`p50 norm 201–288`) under `bf16` AdamW `lr=0.7`, matching `hbyte_gpt2_ctrl_h1743`'s `embed.weight` (`std=11.66`, `p50=268.2`). SVD effective rank matched factored dims (`engram_o3` r64=50.6%, `chunk_mem` r128=48.0%, `trie_o3` r128=41.8%).
+
+**600-step mechanistic ablations (FineWeb-Edu, `seq_len=8192`, `schedule_steps=2000`):**
+
+| Run (job) | Val BPB | F8K | BPC | `on_sp` / `after_sp` | Drop | `word_init` | Code / Math | Pool / EMA / Cos | `step_ms` | Realized FL/B |
+|---|---:|---:|---:|---|---:|---:|---|---|---:|---:|
+| `g1_hybrid_s600` (43910) | 1.4685 | 1.4708 | 3.14 | 0.000 / 0.219 | 0.0246 | 3.691 | 0.850 / 0.813 | 0.856 / 0.499 / -0.016 | 1708 | 52.5M |
+| `g1_hybrid_v2_s600` (43966) | 1.4711 | 1.4880 | 3.10 | 0.000 / 0.225 | 0.0005 | 3.693 | 0.885 / 0.876 | 0.654 / 0.983 / -0.344 | 2295 | 52.5M |
+| **`g1_hybrid_v2_t30_s600`** (43968) | **1.4572** | 1.4783 | 2.85 | **0.463 / 0.000** | **0.0004** | **3.655** | 0.892 / 0.870 | 0.972 / 0.531 / -0.177 | 1731 | 55.7M |
+| **`g1_hybrid_t30_s600`** (43985) | **1.4587** | 1.4771 | 2.80 | **0.455 / 0.000** | **0.0004** | **3.657** | 0.885 / 0.847 | 0.766 / 0.779 / -0.184 | **1692** | 56.3M |
+| `g1_hybrid_rd_s600` (43986) | 1.6640 | 1.7108 | ∞ (0) | 0.000 / 0.000 | 0.0000 | 3.905 | 1.181 / 1.049 | 0.000 / 0.000 / 0.000 | 2922 | 23.4M |
+| `g1_hybrid_v3_factored_s600` (43975) | `nan` @100 | — | 3.51 | — | — | — | — | — | 1504 | — |
+| `g1_hybrid_v3_mtp_s600` (43976) | `nan` @100 | — | 3.49 | — | — | — | — | — | 1639 | — |
+| `g1_hybrid_v3_full_s600` (43977) | 1.5229 | 1.5449 | 3.32 | 0.000 / 0.267 | 0.0000 | 3.756 | 0.992 / 0.933 | 0.924 / 0.000 / 0.000 | 1612 | 50.0M |
+| `g1_hybrid_v3_full_fa4_t30` (43978) | `nan` @0 | — | 2.96 | — | — | — | — | — | — | — |
+| `g1_hybrid_v3n_mtp_t30_s600` (43987) | 1.5006 | 1.5205 | 2.93 | 0.108 / 0.231 | 0.0004 | 3.714 | 0.944 / 0.929 | 0.629 / 0.945 / -0.242 | 1712 | 56.7M |
+| `g1_hybrid_nextlat_t30_s600` (43988) | 1.4651 | 1.4861 | 2.73 | **0.442 / 0.005** | 0.0005 | **3.659** | 0.924 / 0.894 | 0.673 / 0.492 / **+0.253** | 1839 | 56.7M |
+
+**Key conclusions:**
+1. **`target=3.0` + `max_chunk_fraction=0.65` reliably wins** (`v2_t30`: **`1.4572`**, `t30`: **`1.4587`** vs `s600`: `1.4685`): eliminates val drops (`0.0246 → 0.0004`), flips immediately to **Cartesia v2 non-lazy boundaries (`on_space=0.455–0.463`, `after_space=0.000`) by step 600**, and cuts `word_initial` by **-0.034 BPB** at `1692–1731 ms/step` (`15M` FLOPs/B below GPT-2's `71.1M`).
+2. **Chunk-Level NextLat (`1.4651`) decisively beat 4-byte MTP (`1.5006`) by `-0.0355 BPB`** and **reversed the `pool`/`EMA` router gradient conflict from `-0.184` to `+0.253`** while converging steadily (`@100: +0.041 → @600: +0.0064` behind `t30`). Its `nextlat_head` grad (`134.6k`) was ~2.2× `main` (`60.2k`) at `nextlat_weight=0.25`, leaving room for a lighter weight in follow-up.
+3. **Negative results:**
+   - Constant-`λ` Lagrangian RD (`g1_hybrid_rd`, `λ=0.15` nats/chunk from step 0) suffered chicken-and-egg collapse to `0` chunks (`1.6640` BPB = clean trunk-off floor); RD needs a warmup phase or dual-ascent/floor controller while the trunk initializes.
+   - Unnormalized factored projections (`v3_factored`, `v3_mtp`) caused a 14× grad blowup (`trie_readout` `356k` vs `24.7k`) and `bf16` NaN; fixed by `norm(...)` before `self.proj(...)` (`43987` ran clean).
+   - `g1_hybrid_v3_full_fa4_t30` (`43978`) hit `val@0 = nan` under FA4 (flex `43977` was clean at step 0); FA4 needs a dedicated `val`-panel edge-case repro before production use.
