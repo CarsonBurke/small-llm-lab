@@ -8931,3 +8931,42 @@ Annotated git tag `pre-cleanup-20261218` (`0eecdaf`) preserves everything remove
 - Removed duplicate tracked PDF (`postraining/vapo_2504.05118v3.pdf`), consolidated 7 PDFs from `pretraining/byte_diffusion/papers/` into `papers/`, untracked generated blobs (`data/problem_registry/v1/{ngrams.npy,registry.parquet}`, 6 identical `vapo_broad_*_mbpp_source.jsonl`), and consolidated `.gitignore` at root.
 - Reorganized `docs/latent_jepa_*` into `docs/latent_jepa/`, moved `docs/ljepa_arm_compare.py` into `scripts/`, moved `pretraining/bolmo*` into `pretraining/bolmo/`, and moved `chunk_memory`/`recurrent_slots` README stubs into `pretraining/nanogpt_mini/`.
 - Recorded that the historical KDA8 base checkpoint `logs/nanogpt_gpt2_kda8_kkkdkkkd_triton_mbs32_optimized_2k_final_model.pt` was deleted locally on 2026-11-29 (`archive/cleanup_logs/disk_cleanup_20261129.log`); `postraining/runs/kda8_sft_omi2_drills_e1/sft_final_model.pt` remains present.
+
+
+## 2026-12-19: `hnet3` (Causal HiT-HNet: Rotary Soft-Chunk Pooling, Packed `cu_seqlens`, and Hybrid Lexical Readout)
+
+New active pretraining family `pretraining/hnet3/` (`families/catalog.py` key `hnet3`, spec in `pretraining/hnet3/FAMILY.md`), synthesizing Cartesia "From Tokens to Bytes" I & II, HiT (`arXiv:2611.22962`), and H-Net++ (`arXiv:2508.05628`).
+
+**Core mechanisms & systems wins (verified by 63 CPU + 28 GPU contract tests):**
+- **Fused 2-pass Triton Causal Rotary Soft-Chunk Pooling (`scan.py`):** $S_t = g_t R(\theta) S_{t-1} + \omega_t W_v h_t$, $Z_t = g_t Z_{t-1} + \omega_t$ with $g_t = 1 - p_{t-1}$ (half DC, half rotary phases). Delivers exact non-zero task gradients to both boundary and non-boundary positions (`router_grad_pool_share = 0.66--0.99`, `router_dp_pool_non_end = 0.16--0.31`), removing the STE lock-in ratchet (`confidence="none"`).
+- **Analytical `O((M/128)^2)` packed `cu_seqlens` execution:** Packs all microbatch rows into one static-grid flat tensor with FLA KDA `cu_seqlens`, `BlockMask.from_kv_blocks` (~40 KB vs 4.1 GiB eager `create_block_mask`), and segment-reset Dechunk EMA. Eliminates `plan_step` double-encoding, achieves **94--97% pack utilization** and **1.48--1.56 s/step** (1.4--1.5x faster than old `hnet_v2_unary` at 2.10 s/step) with 0.0% dropped ends early and ~2% at 2k steps. Bug caught and fixed on `43890`: aligned validation rows pad tails with thousands of consecutive `BYTE_EOT` bytes, so `doc_starts` must check `(x[t-1] == BYTE_EOT) & (x[t] != BYTE_EOT)` to keep `cu_seqlens` segment counts below CUDA's `gridDim.y = 65535` limit.
+- **Deadband batch-wide compression budget + `UnaryDeltaRouter` with logit softcap `6.0`:** Zero ratio-loss gradient inside `[rho - 0.015, rho + 0.015]` while keeping `p_given_end = 0.94--0.997` and `p_given_rest = 0.003--0.004`.
+
+**Measured pretraining runs (1 seed, FineWeb-Edu val BPB, `rows=216`, `seq_len=8192`):**
+
+| Run (job) | Variant | Params (Main / Lookup) | Realized FLOPs/B | Steps / Sched | Val BPB | `on_sp` / `after_sp` | Code / Math BPB |
+|---|---|---:|---:|---|---:|---|---|
+| `hbyte_gpt2_ctrl_v7` | GPT-2 control | 64.1M (12.5M / 51.5M) | 71.1M | 523 / 2000 | 1.4165 | — | — |
+| `hnet_m1t1_matched_v7` | old H-Net | 17.6M (12.5M / 0.1M) | 75.8M | 600 / 2000 | 1.5609 | 0.004 / 0.256 | 0.946 / 0.881 |
+| `hnet_m1t1_budget_memory15_v7` | old H-Net + mem | 64.3M (12.5M / 46.2M) | ~71.0M | 600 / 2000 | 1.5261 | 0.241 / 0.268 | 0.942 / 0.869 |
+| `hnet3_g1_pure_s600` (43889) | `g1_pure` | 15.9M (12.5M / 0.1M) | 48.0M | 600 / 2000 | 1.5624 | 0.000 / 0.438 | 0.963 / 0.878 |
+| `hnet3_g1_lex_s600_v2` (43892) | `g1_lex` | 48.6M (12.5M / 32.6M) | 48.1M | 600 / 2000 | 1.4694 | 0.000 / 0.530 | 0.851 / 0.815 |
+| `hnet3_g1_lex_gumbel_s600_v2` (43893) | `g1_lex_gumbel` | 48.6M (12.5M / 32.6M) | 48.1M | 600 / 2000 | 1.4688 | 0.000 / 0.580 | 0.851 / 0.814 |
+| `hnet3_g1_lex_ent_s600` (43898) | `g1_lex_ent` | 48.7M (12.5M / 32.6M) | 49.0M | 600 / 2000 | 1.4848 | 0.000 / 0.271 | 0.856 / 0.818 |
+| `hnet3_g1_word_s600` (43908) | `g1_word` | 41.2M (12.5M / 25.2M) | 48.0M | 600 / 2000 | 1.4882 | 0.312 / 0.015 | 0.883 / 0.831 |
+| `hnet3_g1_hybrid_s600` (43910) | `g1_hybrid` | 63.4M (12.5M / 47.3M) | 52.4M | 600 / 2000 | **1.4685** | 0.000 / 0.219 | **0.850 / 0.813** |
+| `hnet3_g2_kda12_d640_s600` (43899) | `g2_kda12_d640` | 63.9M (32.6M / 27.6M) | 80.5M | 600 / 2000 | 1.4727 | 0.000 / 0.123 | 0.866 / 0.818 |
+| `hnet3_g2_kda8_d768_s600` (43900) | `g2_kda8_d768` | 63.6M (30.8M / 28.9M) | ~69.3M | 600 / 2000 | 1.4755 | — | — |
+| `hnet3_g2_kda12_d640_hybrid_s600` (43911) | `g2_kda12_d640_hybrid` | 63.8M (32.6M / 27.3M) | ~70.4M | 600 / 2000 | 1.4981 | — | — |
+| `hbyte_gpt2_ctrl_h1743` | GPT-2 control | 64.1M (12.5M / 51.5M) | 71.1M | 1743 / 2000 | 1.3071 | — | — |
+| `hnet_m1t1_matched_ceiling_v7` | old H-Net 2k | 17.6M (12.5M / 0.1M) | ~75M | 2000 / 2000 | 1.3981 | 0.010 / 0.168 | — |
+| **`hnet3_g1_hybrid_s2000`** (43913) | **`g1_hybrid`** | **63.4M (12.5M / 47.3M)** | **49.7M** | **2000 / 2000** | **1.3210** | **0.543 / 0.092** | **0.711 / 0.694** |
+
+**Key scientific readings:**
+- **Rotary Soft-Chunk Pooling + packed `cu_seqlens` alone (`g1_pure`):** matches old `m1t1_matched` (1.5624 vs 1.5609) at 37% less FLOPs/byte and 1.42x faster wall-clock.
+- **Boundary-invariant Engram + Trie (`g1_lex`) vs chunk-anchored (`g1_word`) vs `g1_hybrid`:** `g1_lex` dropped BPB by -0.093 (1.4694) with strong inside-word/code accuracy; `g1_word` flipped boundaries to Cartesia v2 non-lazy (`on_space = 0.312`, `after_space = 0.015`, `word_initial = 3.684`) but lost +0.030 inside words; combining both in `g1_hybrid` achieved **1.3210 BPB** at 2,000 steps (-0.0771 BPB better than old 2k H-Net `1.3981`, within +0.0139 of GPT-2 `1.3071` using **20% fewer total FLOPs**: `1.76e17` vs `2.21e17`) and spontaneously converged to **Cartesia v2 boundaries** (`on_space = 0.543`, `after_space = 0.092`, `s0_bytes_per_chunk = 3.42`).
+- **Negative ablations:** Annealed Gumbel exploration (`g1_lex_gumbel`, 1.4688) is neutral (Rotary Soft-Chunk Pooling already explores); forcing an early entropy prior (`g1_lex_ent`, 1.4848) hurts by +0.0154; raising 1-stage compression target to `4.5--4.7` (`g2_kda12_d640*`) hurts at 600 steps relative to `3.6--4.0`.
+- **Downstream `task_benchmark.py` (`ablation_results/task_benchmark/ctrl_h1743_vs_hnet3_g1_hybrid_s2000.json`, job 43914):**
+  - 0/5-shot average: **51.92% / 50.10%** (soft BPB **1.306 / 1.099**) vs old 2k H-Net **46.51% / 46.77%** (soft BPB 1.598 / 1.242) and GPT-2 control **57.56% / 56.17%** (soft BPB 1.177 / 0.983).
+  - **`basic_addition` 0-shot: 84.0% (0.53 BPB) vs GPT-2's 60.5% (0.89 BPB) and old H-Net's 21.0% (2.30 BPB) — +23.5 pp over GPT-2 and +63.0 pp over old H-Net.**
+  - Also beats GPT-2 on `hellaswag` (30.4/30.2% vs 30.1/29.1%), `arc_challenge` (19.7/19.4% vs 17.7/17.7%), `boolq` 5-shot (62.4% vs 61.8%), and repetition soft BPB (`basic_repeated_word` 0.21/0.11 vs 0.38/0.54). Remaining gap to GPT-2 is concentrated in proper-noun memorization (`basic_capitals` 45.8% vs 95.8%; `sciq` 31.6% vs 46.3%).

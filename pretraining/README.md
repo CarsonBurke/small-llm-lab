@@ -10,6 +10,7 @@ New families run on one engine, with matched clocks, manifests and telemetry:
 
 - [`docs/families.md`](../docs/families.md): the system, and how to add a family
 - [`hnet/FAMILY.md`](hnet/FAMILY.md): H-Net v1 and the v2 readings
+- [`hnet3/FAMILY.md`](hnet3/FAMILY.md): Causal HiT-HNet (rotary soft-chunk pooling and hybrid lexical readout)
 - [`hbyte/FAMILY.md`](hbyte/FAMILY.md): hierarchical byte models and their token control
 - [`nanogpt_mini/FAMILY.md`](nanogpt_mini/FAMILY.md): the KDA base lineage, with standalone trainers
 
