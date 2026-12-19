@@ -86,10 +86,11 @@ from pretraining.engine.layers import (
     zero_init,
 )
 
-ROUTERS = ("pair", "unary", "self", "stride", "word", "bpe", "entropy", "surprise")
+ROUTERS = ("pair", "unary", "self", "stride", "word", "bpe", "entropy", "surprise", "model_surprise")
 # Fixed rules, to measure what placement is worth; no loss reaches them.
 RULE_ROUTERS = ("stride", "word", "bpe")
 FIRST = ("forced", "start")
+MEMORY_KEYS = ("hash", "learned")
 ALIGNMENTS = ("same", "delayed", "previous")
 POOLS = ("end", "mean", "attn")
 RATE_CONTROLS = ("loss", "threshold")
@@ -216,12 +217,16 @@ class HNetConfig:
     coupling: str = "pad"
     # log2 rows of each hashed string memory at the byte stage (0 means none).
     memory_bits: int = 0
+    # Who names a table's rows: a hash of the chunk's string, or the byte state's
+    # nearest codes (`LearnedKeys`), so the model decides what counts as the same.
+    memory_keys: str = "hash"
 
     def __post_init__(self):
         for name, value, allowed in (
             ("router", self.router, ROUTERS),
             ("first", self.first, FIRST),
             ("alignment", self.alignment, ALIGNMENTS),
+            ("memory_keys", self.memory_keys, MEMORY_KEYS),
             ("pool", self.pool, POOLS),
             ("dechunk", self.dechunk, DECHUNKS),
             ("confidence", self.confidence, CONFIDENCES),
@@ -239,7 +244,7 @@ class HNetConfig:
             raise ValueError("delayed alignment has no chunk at position 0, so it needs first='start'")
         if self.rate_control == "threshold" and self.router != "unary":
             raise ValueError("a threshold moves a classifier's logits; only the unary router has them")
-        if self.router in (*RULE_ROUTERS, "entropy", "surprise") and (len(self.stages) > 1 or self.stages[0].router_encoder):
+        if self.router in (*RULE_ROUTERS, "entropy", "surprise", "model_surprise") and (len(self.stages) > 1 or self.stages[0].router_encoder):
             raise ValueError(f"the {self.router} router decides from the byte stage's own bytes or state")
         if self.pool == "attn" and self.alignment != "same":
             raise ValueError("the attention pool reads a chunk's bytes through the route of the 'same' alignment")
@@ -371,6 +376,61 @@ class Lift(nn.Module):
         return self.norm(x if memory is None else x + memory.type_as(x))
 
 
+class LearnedKeys(nn.Module):
+    """A table's row from the byte state: the state's parts each take their nearest
+    code, and the row is the combination. Online k-means moves the codes, with no
+    gradient, and a code nothing reads restarts on a state. Row 0 stays the empty
+    prefix. Reads nothing later than the state it names."""
+
+    PARTS = 3
+    DECAY = 0.995
+
+    def __init__(self, bits: int, dim: int):
+        super().__init__()
+        if bits % self.PARTS:
+            raise ValueError(f"memory_bits must split into {self.PARTS} parts")
+        self.codes = 1 << bits // self.PARTS
+        self.part_dim = dim // self.PARTS
+        self.register_buffer("codebook", torch.zeros(self.PARTS, self.codes, self.part_dim))
+        self.register_buffer("counts", torch.zeros(self.PARTS, self.codes))
+        self.register_buffer("sums", torch.zeros(self.PARTS, self.codes, self.part_dim))
+        self.register_buffer("ready", torch.zeros((), dtype=torch.bool))
+        self.register_buffer("radix", self.codes ** torch.arange(self.PARTS))
+
+    def split(self, h: Tensor) -> Tensor:
+        return h.detach().float()[..., : self.PARTS * self.part_dim].view(*h.shape[:2], self.PARTS, self.part_dim)
+
+    def nearest(self, h: Tensor) -> Tensor:
+        scores = (self.split(h).unsqueeze(-2) @ self.codebook.transpose(-1, -2)).squeeze(-2)
+        return (self.codebook.square().sum(-1) - 2 * scores).argmin(-1)
+
+    def forward(self, h: Tensor) -> Tensor:
+        with torch.autocast(h.device.type, enabled=False):
+            return 1 + (self.nearest(h) * self.radix).sum(-1)
+
+    @torch.no_grad()
+    def update(self, h: Tensor) -> None:
+        with torch.autocast(h.device.type, enabled=False):
+            states = self.split(h).flatten(0, 1)  # (N, parts, part_dim)
+            drawn = states[torch.randint(states.size(0), (self.codes,), device=h.device)].transpose(0, 1)
+            if not self.ready:
+                self.codebook.copy_(drawn)
+                self.sums.copy_(drawn)
+                self.counts.fill_(1)
+                self.ready.fill_(True)
+            codes = self.nearest(h).flatten(0, 1).unsqueeze(-1)  # (N, parts, 1)
+            count = states.new_zeros(self.codes, self.PARTS).scatter_add(0, codes.squeeze(-1), states.new_ones(codes.shape[:2])).t()
+            total = states.new_zeros(self.codes, self.PARTS, self.part_dim).scatter_add(
+                0, codes.expand_as(states), states
+            ).transpose(0, 1)
+            self.counts.lerp_(count, 1 - self.DECAY)
+            self.sums.lerp_(total, 1 - self.DECAY)
+            live = self.counts >= 1
+            self.codebook.copy_(torch.where(live.unsqueeze(-1), self.sums / self.counts.clamp(min=1e-6).unsqueeze(-1), drawn))
+            self.sums.copy_(torch.where(live.unsqueeze(-1), self.sums, drawn))
+            self.counts.copy_(torch.where(live, self.counts, 1))
+
+
 class StringMemory(nn.Module):
     """Hashed tables of the strings a router's chunks spell, as in
     `pretraining.hbyte`: the inner network reads each completed chunk, and the
@@ -378,10 +438,11 @@ class StringMemory(nn.Module):
     wherever the boundaries fall, so a table stays meaningful as the router moves.
     Row 0 is the empty prefix just after an end."""
 
-    def __init__(self, bits: int, dim: int, inner_dim: int):
+    def __init__(self, bits: int, dim: int, inner_dim: int, keys: str = "hash"):
         super().__init__()
         rows = (1 << bits) + 1
         self.bits = bits
+        self.keys = LearnedKeys(bits, dim) if keys == "learned" else None
         # bf16 storage, like the other lookup tables.
         self.chunk_embed = nn.Embedding(rows, inner_dim).bfloat16()
         self.chunk_gain = nn.Parameter(torch.zeros(inner_dim))
@@ -684,6 +745,35 @@ class SurpriseRouter(EntropyRouter):
         self.threshold.fill_(math.log(BYTE_VOCAB) * self.target)
 
 
+class ModelSurpriseRouter(SurpriseRouter):
+    """The same parse, spending what the whole network lost on each byte. Training
+    has that loss for every byte already, so a small head on the detached state
+    learns to read it once the byte is in: no pass of main or the decoder of its
+    own, and no counterfactual. It starts level, as an even stride."""
+
+    def __init__(self, dim: int, target: float, first: str):
+        super().__init__(dim, target, first)
+        self.out = Linear(dim, 1)
+
+    def level(self, h: Tensor, inputs: Tensor) -> Tensor:
+        with torch.autocast(h.device.type, enabled=False):
+            return F.softplus(self.out(self.hidden(h.detach().float()).relu()).squeeze(-1))
+
+    def loss(self, h: Tensor, inputs: Tensor, nll: Tensor, valid: Tensor) -> Tensor:
+        """Output ``t`` was scored on byte ``t + 1``, the one state ``t + 1`` has just read."""
+        error = (self.level(h[:, 1:], inputs[:, 1:]) - nll[:, :-1].detach().float()).square()
+        scored = valid[:, :-1]
+        return torch.where(scored, error, 0).sum() / scored.sum().clamp(min=1)
+
+    @torch.no_grad()
+    def reset(self) -> None:
+        normal_init(self.hidden.weight)
+        self.hidden.bias.zero_()
+        self.out.weight.zero_()
+        self.out.bias.zero_()
+        self.threshold.fill_(math.log(2) * self.target)
+
+
 ROUTER_TYPES = {
     "pair": PairRouter,
     "unary": UnaryRouter,
@@ -693,6 +783,7 @@ ROUTER_TYPES = {
     "bpe": BpeRouter,
     "entropy": EntropyRouter,
     "surprise": SurpriseRouter,
+    "model_surprise": ModelSurpriseRouter,
 }
 
 
@@ -894,17 +985,18 @@ class HNet(nn.Module):
         dims = [s.dim for s in config.stages] + [config.main.dim]
         self.stages = nn.ModuleList(Stage(s, dims[i + 1], config) for i, s in enumerate(config.stages))
         self.main = Isotropic(config.main.stack, config.main.layout)
-        self.memory = StringMemory(config.memory_bits, d0, dims[1]) if config.memory_bits else None
+        self.memory = StringMemory(config.memory_bits, d0, dims[1], config.memory_keys) if config.memory_bits else None
         self.powers: dict[int, Tensor] = {}
         self.head = Linear(d0, BYTE_VOCAB)
         # A measuring router's auxiliary is its own head's fit, whole.
         rule = config.rate_control == "threshold" or config.router in RULE_ROUTERS
-        self.aux_scale = 1.0 if config.router in ("entropy", "surprise") else 0.0 if rule else config.ratio_weight
+        self.aux_scale = 1.0 if config.router in ("entropy", "surprise", "model_surprise") else 0.0 if rule else config.ratio_weight
         self.aux_report = None  # the ratio loss is logged per stage in last_stats
         self.last_stats: dict[str, Tensor] = {}
         self.collect_stats = True  # the engine clears this on steps it will not log
         self.last_trace: list[StageTrace] = []
         self.surprise_seen: list[tuple[Tensor, Tensor, Tensor]] = []
+        self.surprise_state: Tensor | None = None
         self.masks: dict[tuple[int, int], BlockMask] = {}
         self.compiled: dict[object, object] = {}
         self._compile = False
@@ -939,6 +1031,8 @@ class HNet(nn.Module):
         if self.memory is not None:
             self.compiled[("chunk_memory",)] = torch.compile(self.memory.read_chunk, dynamic=False)
             self.compiled[("prefix_memory",)] = torch.compile(self.memory.read_prefix, dynamic=False)
+            if self.memory.keys is not None:
+                self.compiled[("memory_keys",)] = torch.compile(self.memory.keys, dynamic=False)
         self.compiled[("main",)] = torch.compile(self.main, dynamic=False)
         self.compiled[("embed",)] = torch.compile(self.embed, dynamic=False)
         self.compiled[("readout",)] = torch.compile(self.readout, dynamic=False)
@@ -1057,7 +1151,13 @@ class HNet(nn.Module):
         if stage.pool is not None:
             selected = selected + self.part(("pool", s), inputs.size(1) * capacity, stage.pool)(h, ends, chunks.route, chunks.valid)
         memory = None
-        if self.memory is not None and s == 0:
+        if self.memory is not None and s == 0 and self.memory.keys is not None:
+            if self.training:
+                self.memory.keys.update(h)
+            rows = self.part(("memory_keys",), inputs.size(1), self.memory.keys)(h)
+            chunks.prefix_id = torch.where(ends, 0, rows)
+            memory = self.part(("chunk_memory",), capacity, self.memory.read_chunk)(torch.gather(rows, 1, chunks.end_index))
+        elif self.memory is not None and s == 0:
             strings = block_prefix_hash(inputs, ends, self.powers_for(inputs.size(1), inputs.device))
             chunks.prefix_id = torch.where(ends, 0, hash_bucket(strings, self.memory.bits))
             completed = hash_bucket(torch.gather(strings, 1, chunks.end_index), self.memory.bits)
@@ -1139,7 +1239,10 @@ class HNet(nn.Module):
         else:
             p = self.route(s, h, inputs)
         step = None if step_rates is None else step_rates[s]
-        if isinstance(stage.router, EntropyRouter):
+        if isinstance(stage.router, ModelSurpriseRouter):
+            rate = p.new_zeros(())  # `forward` adds its fit, once the row's loss exists
+            self.surprise_state = h
+        elif isinstance(stage.router, EntropyRouter):
             rate = self.part(("router_loss", s), L, stage.router.loss)(h, inputs, valid)
         else:
             rate = ratio_loss(p, valid, stage.config.target, self.config.ratio_form, self.config.ratio_scope, step)
@@ -1207,7 +1310,23 @@ class HNet(nn.Module):
         out, rate, readout = self.run_stage(0, x, valid, inputs, ablate_global, boundaries, step_rates)
         nll = self.part(("readout",), T, self.readout)(out, targets, *readout)
         self.last_stats = self.stats(rate) if self.collect_stats else {}
+        if self.surprise_state is not None:
+            h, self.surprise_state = self.surprise_state, None
+            rate = rate + self.part(("router_loss", 0), T, self.stages[0].router.loss)(h, inputs, nll, valid)
+            if self.collect_stats:
+                self.last_stats |= self.surprise_stats(h, inputs, nll, valid)
         return nll, rate * valid
+
+    @torch.no_grad()
+    def surprise_stats(self, h: Tensor, inputs: Tensor, nll: Tensor, valid: Tensor) -> dict[str, Tensor]:
+        """How well the head reads the network's loss, and the budget it spends."""
+        router = self.stages[0].router
+        with torch.autocast(h.device.type, enabled=False):
+            have = router.level(h[:, 1:], inputs[:, 1:])[valid[:, :-1]].double()
+            want = nll[:, :-1].detach()[valid[:, :-1]].double()
+            a, b = have - have.mean(), want - want.mean()
+            corr = (a * b).sum() / (a.square().sum() * b.square().sum()).sqrt().clamp(min=1e-12)
+        return {"s0_surprise_corr": corr.float(), "s0_surprise_budget": router.threshold, "s0_surprise_mean": want.mean().float()}
 
     @torch.no_grad()
     def stats(self, rate: Tensor) -> dict[str, Tensor]:
@@ -1236,6 +1355,9 @@ class HNet(nn.Module):
             }
         main = self.flop_costs["main"] + self.slot_flop_costs["main"] * self.last_trace[-1].capacity
         stats["flops_per_byte"] = p.new_tensor(float(flops + executed * main))
+        if self.memory is not None and self.memory.keys is not None:
+            ids = self.last_trace[0].chunks.prefix_id
+            stats["memory_rows_read"] = p.new_tensor(float(torch.unique(ids).numel()))
         return stats
 
     @cached_property
@@ -1267,6 +1389,8 @@ class HNet(nn.Module):
                 costs[key] += 6 * stage.lift.proj.weight.numel()
         if self.memory is not None:
             costs["stage0"] += 6 * self.memory.prefix_head.weight.numel()
+            if self.memory.keys is not None:  # forward only, and no parameters to count it
+                costs["stage0"] += 2 * self.memory.keys.codebook.numel()
         return costs
 
     @cached_property

@@ -145,6 +145,9 @@ VARIANTS: dict[str, HNetConfig] = {
     # prices the delay alone, which `m1t1_matched_bpe_delayed` pays with its own.
     # Cuts at a budget of realised surprise. 3.1 bytes a chunk ran at 75M FLOPs, not 71M.
     "m1t1_surprise": replace(M1T1_MATCHED, router="surprise", stages=(replace(M1T1_MATCHED.stages[0], target=3.1),)),
+    # The whole network's own loss on each byte, read by a small head on the state.
+    # 3.55 bytes a chunk is estimated from `m1t1_surprise`'s 75M at 3.1, for 71M.
+    "m1t1_model_surprise": replace(M1T1_MATCHED, router="model_surprise", stages=(replace(M1T1_MATCHED.stages[0], target=3.55),)),
     "m1t1_matched_word_delayed": replace(M1T1_MATCHED, router="word", alignment="delayed", first="start"),
     # The blog's BLT-like baseline, online and on this encoder's own state.
     "m1t1_matched_entropy": replace(M1T1_MATCHED, router="entropy"),
@@ -160,6 +163,10 @@ VARIANTS: dict[str, HNetConfig] = {
     # near 71M FLOPs, and the arm without it, the rest of its path, at the same rate.
     "m1t1_budget_memory15": replace(
         _memory(M1T1_MATCHED), memory_bits=15, stages=(replace(M1T1_MATCHED.stages[0], target=3.77),)
+    ),
+    # The rows named by the byte state's nearest codes rather than a chunk's string.
+    "m1t1_budget_learned15": replace(
+        _memory(M1T1_MATCHED), memory_bits=15, memory_keys="learned", stages=(replace(M1T1_MATCHED.stages[0], target=3.77),)
     ),
     "m1t1_budget_project": replace(_project(M1T1_MATCHED), stages=(replace(M1T1_MATCHED.stages[0], target=3.77),)),
     "m1t1_attn_pool": replace(M1T1, pool="attn"),

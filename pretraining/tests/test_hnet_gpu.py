@@ -108,7 +108,7 @@ def test_a_future_byte_never_moves_an_earlier_score(stages, reading):
         assert (other[:, t:] != base[:, t:]).any()
 
 
-@pytest.mark.parametrize("router", ["stride", "word", "entropy", "surprise"])
+@pytest.mark.parametrize("router", ["stride", "word", "entropy", "surprise", "model_surprise"])
 def test_a_future_byte_never_moves_a_score_under_a_fixed_rule(router):
     model = model_for(HNetConfig(stages=ONE, main=ATTENTION_MAIN, seq_len=512, router=router))
     torch.manual_seed(0)
@@ -383,6 +383,28 @@ def test_engine_runs_a_family_end_to_end(tmp_path: Path, monkeypatch):
     assert (identity.family, identity.variant, identity.declared) == ("hnet", "v2_unary", True)
     model = family.build(family.config(args))
     model.load_state_dict(payload["model"], strict=True)
+
+
+def test_learned_keys_train_a_step_name_rows_causally_and_compile():
+    config = dataclasses.replace(VARIANTS["m1t1_budget_learned15"], seq_len=512)
+    model = model_for(config)
+    torch.manual_seed(0)
+    x = torch.randint(0, 256, (4, 512), device="cuda")
+    y = torch.randint(0, 256, (4, 512), device="cuda")
+    model.train()
+    model.plan_step(x, y, 4)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss, aux = model(x, y)
+    (loss.sum() + model.aux_scale * aux.sum()).backward()
+    assert loss.isfinite().all() and model.memory.keys.ready
+    assert model.last_stats["memory_rows_read"] > 16
+    assert model.memory.prefix_embed.weight.grad is None or model.memory.prefix_gain.grad is not None
+    model.zero_grad(set_to_none=True)
+    model.eval()
+    base = nll(model, x, y)
+    changed = x.clone()
+    changed[:, 300:] = torch.randint(0, 256, changed[:, 300:].shape, device="cuda")
+    assert (nll(model, changed, y)[:, :300] - base[:, :300]).abs().max() < 0.05
 
 
 @pytest.mark.parametrize("variant", ["m1t1_matched_bpe", "m1t1_matched_bpe_delayed"])

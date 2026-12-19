@@ -14,6 +14,7 @@ from pretraining.engine.data import BYTE_EOT
 from pretraining.engine.optim import OptimizerConfig, build_optimizers
 from pretraining.hnet.family import chunk_length_counts, HNetFamily, boundary_behaviour
 from pretraining.hnet.model import (
+    LearnedKeys,
     Chunks,
     HNetConfig,
     MainConfig,
@@ -294,6 +295,85 @@ def test_surprise_plan_after_a_step_reads_no_encoder_and_moves_the_budget():
     order, rates = model.plan_step(x, x, 2)
     assert sorted(order.tolist()) == [0, 1, 2, 3] and rates == [None, None]
     assert not router.threshold.equal(before) and not model.surprise_seen
+
+
+def test_model_surprise_starts_as_an_even_stride_and_fits_only_its_head():
+    model = _rule_model("model_surprise", target=4.0)
+    router = model.stages[0].router
+    h = torch.randn(2, 64, 256, requires_grad=True)
+    x = torch.randint(0, 256, (2, 64))
+    level = router.level(h, x)
+    assert level.allclose(torch.full_like(level, math.log(2)))
+    router.threshold.fill_(math.log(2) * 3.999)
+    assert router(level)[0].nonzero().flatten().tolist()[:4] == [0, 4, 8, 12]
+    nll = torch.rand(2, 64)
+    router.loss(h, x, nll, torch.ones(2, 64, dtype=torch.bool)).backward()
+    assert h.grad is None and router.out.weight.grad.abs().sum() > 0
+
+
+def test_model_surprise_fits_the_byte_each_state_has_just_read():
+    router = _rule_model("model_surprise", target=4.0).stages[0].router
+    torch.manual_seed(0)
+    h = torch.randn(32, 64, 256)
+    # The loss of output t belongs to byte t + 1, so it is a function of state t + 1.
+    want = torch.cat([h[:, 1:, 0].abs(), torch.zeros(32, 1)], 1)
+    x = torch.zeros(32, 64, dtype=torch.long)
+    valid = torch.ones(32, 64, dtype=torch.bool)
+    opt = torch.optim.Adam(router.parameters(), 3e-3)
+    first = router.loss(h, x, want, valid).item()
+    for _ in range(400):
+        opt.zero_grad()
+        loss = router.loss(h, x, want, valid)
+        loss.backward()
+        opt.step()
+    assert loss.item() < first / 4
+
+
+def _clustered_states(seed=0, length=512):
+    """Rows of states drawn from two far apart points."""
+    torch.manual_seed(seed)
+    centers = torch.stack([torch.full((36,), 3.0), torch.full((36,), -3.0)])
+    which = torch.randint(2, (4, length))
+    return centers[which] + torch.randn(4, length, 36) * 0.05, which
+
+
+def test_learned_keys_name_rows_inside_the_table_and_reserve_the_empty_prefix():
+    keys = LearnedKeys(15, 36)
+    h, _ = _clustered_states()
+    keys.update(h)
+    rows = keys(h)
+    assert rows.shape == h.shape[:2] and rows.min() >= 1 and rows.max() <= 1 << 15
+
+
+def test_learned_keys_tell_clusters_apart_and_stay_put_once_fit():
+    keys = LearnedKeys(15, 36)
+    h, which = _clustered_states()
+    for _ in range(200):
+        keys.update(h)
+    rows = keys(h)
+    assert not set(rows[which == 0].tolist()) & set(rows[which == 1].tolist())
+    # Each code ends at the mean of its own states, within the data's range.
+    used = keys.counts >= 1
+    assert keys.codebook[used].abs().max() < 3.5
+    before = keys.codebook.clone()
+    keys.update(h)
+    assert (keys.codebook[used] - before[used]).abs().max() < 0.2
+
+
+def test_learned_keys_restart_a_code_nothing_reads():
+    keys = LearnedKeys(15, 36)
+    h, _ = _clustered_states()
+    keys.update(h)
+    keys.codebook[0, 0] = 1e6
+    keys.sums[0, 0] = 1e6
+    keys.counts[0, 0] = 0.5
+    keys.update(h)
+    assert keys.codebook[0, 0].abs().max() < 4
+
+
+def test_learned_keys_need_bits_that_split_into_parts():
+    with pytest.raises(ValueError, match="split"):
+        LearnedKeys(14, 36)
 
 
 def test_entropy_router_meets_the_budget_and_trains_only_its_head():
