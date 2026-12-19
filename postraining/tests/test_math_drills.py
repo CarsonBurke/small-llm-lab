@@ -567,7 +567,7 @@ def test_a_wrapper_policy_is_read_from_its_rollout_policy_schema():
             )
 
 
-DRILL_CORPUS = Path(__file__).resolve().parents[1] / "data" / "math_drills" / "v4"
+DRILL_CORPUS = Path(__file__).resolve().parents[2] / "data" / "math_drills" / "v4"
 
 
 @pytest.mark.skipif(

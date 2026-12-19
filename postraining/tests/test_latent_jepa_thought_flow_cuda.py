@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from postraining.latent_jepa.thought_flow_probe import HeadThoughts, fit_head
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fit_moves_weighted_rows_and_thought_map_uses_the_head():
     device = torch.device("cuda")
     hs = torch.randn(40000, 8, device=device).half()
