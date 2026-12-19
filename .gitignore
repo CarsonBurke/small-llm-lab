@@ -1,8 +1,11 @@
 # Large / regenerated local artifacts
-data/
-ablation_results/
-reports/
-postraining/readiness/
+/data/
+/postraining/data/
+/postraining/runs/
+/ablation_results/
+/reports/
+/postraining/readiness/
+/scratch_bench/
 
 __pycache__/
 .pytest_cache/
@@ -18,7 +21,7 @@ tb_logs/
 /.worktrees/
 
 # MiniCPM5 post-training artifacts
-postraining/minicpm5_runs/
+/postraining/minicpm5_runs/
 
 # Consolidated worktree-era artifacts, source snapshots, and local notes
 /archive/
