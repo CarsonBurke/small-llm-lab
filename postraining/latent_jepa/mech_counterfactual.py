@@ -1,5 +1,5 @@
 """Exact counterfactual answers for C1's interchange interventions
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §4, §5.3 C1). CPU only.
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §4, §5.3 C1). CPU only.
 
 An interchange of variable V from a donor into a recipient asks: if the
 recipient's computation used the donor's value of V and its own value of every

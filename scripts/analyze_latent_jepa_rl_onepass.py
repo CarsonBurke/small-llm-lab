@@ -1,5 +1,5 @@
 """Endpoints of the one-pass latent RL comparison
-(docs/latent_jepa_rl_onepass_protocol_20261027.md): a critic arm (pathwise
+(docs/latent_jepa/latent_jepa_rl_onepass_protocol_20261027.md): a critic arm (pathwise
 or expected) against the score control.
 
 Reads each arm's ``outcomes_dev_iter{N}.jsonl`` (mean-latent free runs on the

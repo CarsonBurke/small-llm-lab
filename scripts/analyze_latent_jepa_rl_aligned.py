@@ -1,5 +1,5 @@
 """Endpoints of the main-aligned latent RL runs
-(docs/latent_jepa_rl_main_aligned_protocol_20261027.md): each arm's paired
+(docs/latent_jepa/latent_jepa_rl_main_aligned_protocol_20261027.md): each arm's paired
 change from its own iteration 0.
 
 Reads each run's ``outcomes_dev_iter{N}.jsonl`` (the 4,608-prompt dev panel,

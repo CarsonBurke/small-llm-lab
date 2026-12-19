@@ -1,5 +1,5 @@
 """The deterministic thinking rollout with causal-path interventions, for the
-thought-mechanism study's C1 and C3 (docs/latent_jepa_thought_mechanism_plan_20261029.md
+thought-mechanism study's C1 and C3 (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md
 §5.3). It computes what ``text.episode_rollout(think=True)`` computes at the
 policy's mean: each thought is mu of the state before it, the answer latents
 are mu fed back, and tokens are argmax. On top of that it adds explicit

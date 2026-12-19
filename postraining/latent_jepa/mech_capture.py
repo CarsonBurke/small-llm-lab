@@ -1,5 +1,5 @@
 """State capture for the thought-mechanism study
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §5.1).
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.1).
 
 The same dev prompts go through each checkpoint:
 

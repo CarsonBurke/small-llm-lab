@@ -1,5 +1,5 @@
 """The pre-registered causal specs, built mechanically from the probe report
-and the necessity v2 outcomes (docs/latent_jepa_thought_mechanism_plan_20261029.md
+and the necessity v2 outcomes (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md
 §5.3a). CPU only; reads JSON, runs no model. ``--kind``:
 
 - ``single`` (C1 job 1, ``mech_causal``): for each primary interchange

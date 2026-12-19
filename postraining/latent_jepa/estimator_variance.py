@@ -1,5 +1,5 @@
 """Frozen-policy gradient diagnostic for the latent RL estimators
-(docs/latent_jepa_rl_onepass_protocol_20261027.md, Amendment 3).
+(docs/latent_jepa/latent_jepa_rl_onepass_protocol_20261027.md, Amendment 3).
 
 At the start policy (the 90k latent parent, its prototype decoder, the gate
 critic as warm-started), every estimator's actor gradient is computed on the

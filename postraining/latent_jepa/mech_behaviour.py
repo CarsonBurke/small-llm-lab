@@ -1,5 +1,5 @@
 """The behavioural layer of the thought-mechanism study
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §4.0). CPU only; reads
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §4.0). CPU only; reads
 the runs' bench outcomes, runs no model.
 
 For every dev bench iteration of each run (``outcomes_dev_iter{N}.jsonl``:

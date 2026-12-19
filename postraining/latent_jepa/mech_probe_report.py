@@ -1,5 +1,5 @@
 """The probe report and C1's pre-registered site rule, from ``mech_probes``
-output (docs/latent_jepa_thought_mechanism_plan_20261029.md §5.2, §5.3a).
+output (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.2, §5.3a).
 CPU only; reads parquet shards, runs no model.
 
 Per (checkpoint, module, target, split) it reports:

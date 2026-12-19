@@ -1,5 +1,5 @@
 """C2, superposition against separate sampled trajectories, from the capture's
-group run (docs/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C2).
+group run (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C2).
 CPU analysis of captured arrays; no model runs here.
 
 The capture's group run holds, per focus prompt, 16 policy draws of the

@@ -8,7 +8,7 @@ pass@8 loss whose paired per-prompt CI excludes zero; anything else is
 outcomes (the parent policy): hard (det wrong, 0/8 sampled right), reachable
 (det wrong, >=1/8), solved (det right).
 
-Usage: python docs/local/ljepa_arm_compare.py ARM_RUN_DIR [--control RUN_DIR]
+Usage: python scripts/ljepa_arm_compare.py ARM_RUN_DIR [--control RUN_DIR]
 """
 
 import argparse

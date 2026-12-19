@@ -1,5 +1,5 @@
 """C1, subspace interchange with exact counterfactuals, for the thought-mechanism
-study (docs/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C1, §5.3a).
+study (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C1, §5.3a).
 
 Per pre-registered spec (``--spec``, ``mech_c1_spec``'s JSON: the Holm family
 size, the MDE convention and the specs), on each checkpoint:

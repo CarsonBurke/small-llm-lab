@@ -235,7 +235,7 @@ def test_sealed_protocols_find_their_snapshots_in_the_archive():
 
     assert recorded_path("/elsewhere/x") == Path("/elsewhere/x")
     assert recorded_path("/old/repo/.worktrees/a/b") == REPO / "archive/worktree_era/a/b"
-    protocol = json.loads((REPO / "docs/latent_jepa_saved_replay_protocol_v3_20261026.json").read_text())
+    protocol = json.loads((REPO / "docs/latent_jepa/latent_jepa_saved_replay_protocol_v3_20261026.json").read_text())
     snapshot = recorded_path(protocol["source_snapshot"]["path"])
     if not snapshot.exists():
         pytest.skip("worktree-era archive not present")

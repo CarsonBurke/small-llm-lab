@@ -1,5 +1,5 @@
 """C3, the causal paths by which thoughts reach the answer, for the
-thought-mechanism study (docs/latent_jepa_thought_mechanism_plan_20261029.md
+thought-mechanism study (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md
 §5.3 C3, §5.3a).
 
 Thoughts reach the answer only through attention keys and values: slot j's

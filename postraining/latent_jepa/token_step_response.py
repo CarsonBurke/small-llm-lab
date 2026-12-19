@@ -1,5 +1,5 @@
 """Frozen-parent step response of the token arm's score update
-(docs/latent_jepa_token_rl_bottleneck_protocol_20261027.md). Nothing is trained.
+(docs/latent_jepa/latent_jepa_token_rl_bottleneck_protocol_20261027.md). Nothing is trained.
 
 Reward is exact match of the decoded answer, so a prompt's expected reward at
 temperature t is the probability of its gold completion (the answer's ids,

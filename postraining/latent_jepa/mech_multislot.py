@@ -1,6 +1,6 @@
 """C1 multi-slot: the subspace interchange at every slot where the variable is
 decodable, for the thought-mechanism study
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C1, §5.3a).
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C1, §5.3a).
 
 C1 job 1 swapped one pre-registered site and found nothing, but a code carried
 redundantly over several slots, or re-derived by later slots from the

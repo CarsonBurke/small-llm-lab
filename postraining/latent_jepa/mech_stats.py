@@ -1,5 +1,5 @@
 """Paired tests, Holm, bootstrap CIs and the pre-registered MDE for the
-mechanism study's causal jobs (docs/latent_jepa_thought_mechanism_plan_20261029.md
+mechanism study's causal jobs (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md
 §5.3, §5.3a). CPU only.
 
 A causal contrast compares two conditions on the same recipients: a (N,)

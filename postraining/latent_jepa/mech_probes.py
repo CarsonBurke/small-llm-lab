@@ -1,5 +1,5 @@
 """Linear and reduced-rank probes of the exact intermediates on captured states
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §5.2). CPU only, on
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.2). CPU only, on
 ``mech_capture`` arrays. No model runs here.
 
 For every checkpoint, focus module, target variable (``TARGETS``), split

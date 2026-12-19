@@ -1,5 +1,5 @@
 """Exact intermediate variables of DeepMind Mathematics questions, for the
-thought-mechanism study (docs/latent_jepa_thought_mechanism_plan_20261029.md).
+thought-mechanism study (docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md).
 
 ``parse(module, question)`` returns a ``Problem``. It holds the question's
 template (numbers and option letters masked), the exact variables of the

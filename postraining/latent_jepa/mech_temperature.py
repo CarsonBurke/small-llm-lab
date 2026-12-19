@@ -1,5 +1,5 @@
 """C2 follow-up: thought content against decoder temperature
-(docs/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C2). CPU only; reads
+(docs/latent_jepa/latent_jepa_thought_mechanism_plan_20261029.md §5.3 C2). CPU only; reads
 the capture's group run and C2's exact candidate probabilities, runs no model.
 
 Per prompt, the group run holds 16 policy draws. Each draw s has its sampled
