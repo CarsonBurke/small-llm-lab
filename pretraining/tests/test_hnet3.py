@@ -1,0 +1,244 @@
+"""CPU contract tests for `hnet3` (Causal HiT-HNet)."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+import torch
+
+from pretraining.engine.layers import BYTE_EOT
+from pretraining.engine.optim import OptimizerConfig, build_optimizers
+from pretraining.hnet3.family import HNet3Family
+from pretraining.hnet3.model import (
+    HNet3Config,
+    MainConfig,
+    StageConfig,
+    UnaryDeltaRouter,
+    build_model,
+    deadband_compression_loss,
+    initialize,
+    pack_chunks,
+    packed_ema_chunks,
+    parameter_report,
+    flops_per_byte,
+)
+from pretraining.hnet3.scan import causal_rotary_pool_ref, make_chunk_rotary_freqs
+from pretraining.hnet3.variants import VARIANTS
+
+
+def _small_attn_config(**overrides) -> HNet3Config:
+    base = HNet3Config(
+        stages=(StageConfig(dim=128, encoder="a1", decoder="a1", target=4.0, encoder_window=32, decoder_window=32),),
+        main=MainConfig(dim=128, layout="t1", mlp_hidden=256),
+        seq_len=64,
+        engram_orders=(2, 3),
+        engram_buckets=64,
+        trie_orders=(1, 2),
+        trie_buckets=64,
+    )
+    return dataclasses.replace(base, **overrides)
+
+
+def _live_model(cfg: HNet3Config):
+    model = build_model(cfg)
+    initialize(model, 0)
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.ndim == 2 and not p.any():
+                p.normal_(std=0.05, generator=gen)
+        if model.embed.ngram_gain is not None:
+            model.embed.ngram_gain.fill_(0.5)
+        if model.trie_readout is not None:
+            model.trie_readout.prefix_gain.fill_(0.5)
+    return model.float()
+
+
+def test_rotary_pool_ref_is_order_sensitive_and_causal():
+    cos_f, sin_f = make_chunk_rotary_freqs(8)
+    v_cat = torch.tensor([[[1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0], [0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0]]])
+    v_tac = v_cat.flip(1)
+    w = torch.ones(1, 2)
+    g = torch.tensor([[0.0, 1.0]])
+    y_cat = causal_rotary_pool_ref(v_cat, w, g, cos_f, sin_f)
+    y_tac = causal_rotary_pool_ref(v_tac, w, g, cos_f, sin_f)
+    # DC half is permutation-invariant; rotary half distinguishes order!
+    torch.testing.assert_close(y_cat[0, 1, :4], y_tac[0, 1, :4])
+    assert (y_cat[0, 1, 4:] - y_tac[0, 1, 4:]).abs().max() > 0.1
+
+
+def test_rotary_pool_sends_exact_nonzero_gradient_to_non_boundary_p():
+    """Core thesis: interior non-boundary bytes (b_j = 0) receive exact,
+    non-zero gradients from main-network outputs through g_{j+1} = 1 - p_j."""
+    torch.manual_seed(0)
+    cfg = _small_attn_config(ratio_weight=0.0)
+    model = _live_model(cfg)
+    x = torch.randint(0, 256, (2, 32))
+    y = torch.randint(0, 256, (2, 32))
+
+    # Manual forward hooking p directly to inspect dp on non-boundary positions
+    doc_starts = torch.zeros_like(x, dtype=torch.bool)
+    doc_starts[:, 0] = True
+    h = model.stages[0].encoder(model.embed(x), model.window_mask_for(model.stages[0].encoder, 32, "cpu"))
+    p = torch.sigmoid(model.stages[0].router(h, doc_starts)).detach().requires_grad_(True)
+    ends = p.detach() > 0.5
+    assert (~ends).any() and ends.any()
+    pooled = model.stages[0].pool(h, p, doc_starts)
+    layout = pack_chunks(ends, doc_starts, 64)
+    selected = pooled.flatten(0, 1)[layout.end_pos].unsqueeze(0) * layout.valid_slot[None, :, None]
+    lifted = model.stages[0].lift(selected)
+    # Use a directional loss (RMSNorm makes lifted.square().sum() nearly constant).
+    loss = (lifted * torch.randn_like(lifted)).sum()
+    loss.backward()
+    # Non-boundary bytes strictly before a chunk end MUST get non-zero gradient!
+    non_ends = (~ends)
+    assert p.grad[non_ends].abs().max() > 1e-2
+
+
+def test_deadband_compression_loss_is_zero_inside_band_and_restoring_outside():
+    valid = torch.ones(1, 100, dtype=torch.bool)
+    # Target 4.0 -> rho = 0.25, deadband = 0.015 -> band [0.235, 0.265]
+    p_in = torch.tensor([[0.9] * 25 + [0.1] * 75], requires_grad=True)
+    loss_in = deadband_compression_loss(p_in, valid, 4.0, 0.015)
+    loss_in.backward()
+    assert loss_in.item() == 0.0 and p_in.grad.abs().max() == 0.0
+
+    p_hi = torch.tensor([[0.9] * 35 + [0.1] * 65], requires_grad=True)
+    loss_hi = deadband_compression_loss(p_hi, valid, 4.0, 0.015)
+    loss_hi.backward()
+    assert (p_hi.grad > 0).all()  # pushes p down
+
+    p_lo = torch.tensor([[0.9] * 15 + [0.1] * 85], requires_grad=True)
+    loss_lo = deadband_compression_loss(p_lo, valid, 4.0, 0.015)
+    loss_lo.backward()
+    assert (p_lo.grad < 0).all()  # pushes p up
+
+
+def test_packed_ema_matches_reference_and_resets_across_segments():
+    torch.manual_seed(0)
+    M, D = 20, 8
+    z = torch.randn(1, M, D)
+    w = 0.5 + 0.5 * torch.rand(1, M)
+    seg = torch.zeros(M, dtype=torch.bool)
+    seg[[0, 7, 15]] = True
+    start = torch.randn(D)
+
+    got = packed_ema_chunks(z, w, seg, start)
+    # Naive reference
+    ref = torch.zeros_like(z)
+    prev = start.clone()
+    for k in range(M):
+        base = start if seg[k] else prev
+        prev = w[0, k] * z[0, k] + (1.0 - w[0, k]) * base
+        ref[0, k] = prev
+    torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_pack_chunks_isolates_rows_and_eot_documents():
+    # 2 rows of 10 bytes; row 0 has an EOT at index 4 -> doc_start at 5
+    ends = torch.tensor([
+        [0, 1, 0, 1, 0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 0, 0, 0, 0, 1, 0],
+    ], dtype=torch.bool)
+    doc_starts = torch.zeros_like(ends)
+    doc_starts[:, 0] = True
+    doc_starts[0, 5] = True  # new doc in row 0
+
+    layout = pack_chunks(ends, doc_starts, 20)
+    route = layout.route_flat.view(2, 10)
+    # Row 0 before first end: route 0 (start vector)
+    assert route[0, 0].item() == 0
+    # Row 0 pos 5 is new doc start BEFORE its first chunk at pos 6: MUST route to 0!
+    assert route[0, 5].item() == 0
+    assert route[0, 6].item() > 0
+    # Row 1 pos 0, 1 before its first chunk at pos 2: MUST route to 0 (no cross-row leak!)
+    assert route[1, 0].item() == 0 and route[1, 1].item() == 0
+    assert route[1, 2].item() > route[0, 9].item()
+
+
+def test_consecutive_eot_padding_does_not_explode_cu_seqlens():
+    # Aligned validation rows end with thousands of consecutive BYTE_EOT padding bytes.
+    x = torch.full((2, 200), BYTE_EOT)
+    x[:, :20] = torch.randint(0, 256, (2, 20))
+    doc_starts = torch.zeros_like(x, dtype=torch.bool)
+    doc_starts[:, 0] = True
+    doc_starts[:, 1:] = (x[:, :-1] == BYTE_EOT) & (x[:, 1:] != BYTE_EOT)
+    ends = torch.ones_like(x, dtype=torch.bool)
+    layout = pack_chunks(ends, doc_starts, 512)
+    # 2 rows + 1 trailing pad segment = at most 3 segments, NOT 360!
+    assert layout.cu_seqlens.numel() <= 4 and layout.cu_seqlens.dtype == torch.int64
+
+
+def test_unary_delta_router_is_causal_and_calibrated():
+    torch.manual_seed(0)
+    router = UnaryDeltaRouter(128, target=4.0, logit_cap=6.0)
+    router.reset()
+    h = torch.randn(4, 500, 128)
+    doc_starts = torch.zeros(4, 500, dtype=torch.bool)
+    doc_starts[:, 0] = True
+    p = torch.sigmoid(router(h, doc_starts))
+    assert (p > 0.5).float().mean().item() == pytest.approx(0.25, abs=0.06)
+    # Future perturbation cannot move earlier probabilities
+    h2 = h.clone()
+    h2[:, 250:] = torch.randn_like(h2[:, 250:])
+    assert torch.equal(router(h, doc_starts)[:, :250], router(h2, doc_starts)[:, :250])
+
+
+def test_full_model_causality_and_eot_isolation_on_cpu():
+    torch.manual_seed(0)
+    for extra in ({}, {"chunk_mem_bits": 8, "chunk_trie_bits": 8}):
+        model = _live_model(_small_attn_config(**extra))
+        if model.chunk_memory is not None:
+            with torch.no_grad():
+                model.chunk_memory.gain.fill_(0.5)
+        if model.chunk_trie is not None:
+            with torch.no_grad():
+                model.chunk_trie.prefix_gain.fill_(0.5)
+        x = torch.randint(0, 256, (2, 48))
+        x[0, 20] = BYTE_EOT
+        y = torch.randint(0, 256, (2, 48))
+        base, _ = model(x, y)
+        for t in (5, 21, 35):
+            x2 = x.clone()
+            x2[:, t:] = torch.randint(0, 256, x2[:, t:].shape)
+            other, _ = model(x2, y)
+            torch.testing.assert_close(other[:, :t], base[:, :t], atol=1e-5, rtol=1e-5)
+
+
+def test_step_batch_matches_full_forward_exactly():
+    torch.manual_seed(1)
+    model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))
+    model.eval()
+    x = torch.randint(0, 256, (3, 36))
+    x[1, 15] = BYTE_EOT
+    y = torch.roll(x, -1, 1)
+    nll_fwd, _ = model(x, y)
+    logits_step = model.step_batch(x)
+    nll_step = torch.nn.functional.cross_entropy(
+        logits_step.flatten(0, 1), y.flatten(), reduction="none"
+    ).view_as(y)
+    torch.testing.assert_close(nll_step, nll_fwd, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("name", sorted(VARIANTS))
+def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
+    cfg = dataclasses.replace(
+        VARIANTS[name],
+        engram_buckets=64,
+        trie_buckets=64,
+        chunk_mem_bits=min(VARIANTS[name].chunk_mem_bits, 6),
+        chunk_trie_bits=min(VARIANTS[name].chunk_trie_bits, 6),
+    )
+    model = build_model(cfg)
+    initialize(model, 0)
+    family = HNet3Family()
+    part = family.partition(model, None)
+    build_optimizers(model, part.lookup, part.head, OptimizerConfig(), part.lr_scale)
+    rep = parameter_report(model)
+    flops = flops_per_byte(model)
+    assert rep["main"] > 0 and flops["main"] > 0
+    # Verify real full-size parameter & FLOP budgets match design!
+    full = build_model(VARIANTS[name])
+    full_flops = sum(flops_per_byte(full).values())
+    assert full_flops < 72.0e6, f"{name} exceeds GPT-2 71.1M FLOPs/byte: {full_flops/1e6:.2f}M"

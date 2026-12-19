@@ -114,6 +114,15 @@ FAMILIES: dict[str, Family] = {
             base="hbyte",
         ),
         Family(
+            key="hnet3",
+            status="active",
+            summary="Causal HiT-HNet: rotary soft-chunk pooling, packed cu_seqlens trunk, and trie lexical readout",
+            doc="pretraining/hnet3/FAMILY.md",
+            atom="byte",
+            pretrain_entry="pretraining.hnet3.family:HNet3Family",
+            base="hnet",
+        ),
+        Family(
             key="minicpm5",
             status="active",
             summary="MiniCPM5 through Hugging Face, post-training only",

@@ -424,6 +424,16 @@ def load_run(name: str) -> Loaded:
         model.compile_parts()
         model.prepare("cuda", lengths=BYTE_LENGTHS)
         return Loaded(model, model, lambda prompt, answer: byte_atoms(prompt, answer), BYTE_LENGTHS, BYTE_ROW_BYTES)
+    if family["key"] == "hnet3":
+        from pretraining.hnet3.model import build_model
+        from pretraining.hnet3.variants import VARIANTS
+
+        model = build_model(replace(VARIANTS[family["variant"]], seq_len=8192)).cuda()
+        model.load_state_dict(payload["model"])
+        model.eval()
+        model.compile_parts()
+        model.prepare("cuda", lengths=BYTE_LENGTHS)
+        return Loaded(model, model, lambda prompt, answer: byte_atoms(prompt, answer), BYTE_LENGTHS, BYTE_ROW_BYTES)
     if family["key"] == "hbyte" and family["config"]["atom"] == "gpt2":
         from pretraining.hbyte.model import HashConfig, LocalConfig, ModelConfig, TrunkConfig, build_model
 
