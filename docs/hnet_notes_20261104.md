@@ -897,3 +897,58 @@ behaviors aren't learned until late into training", DNA). So short gates can mea
 - The notes were red-teamed by an independent reviewer against code, paper, blog, and viewer data, and corrected.
   That review did not cover the GitHub issues, the transformers PR, or the vaibhav, lucidrains, and KidIkaros repos.
 - Nothing was executed from any download. Scripts: `scripts/`. Paper text: `refs/paper_clean.txt`.
+
+---
+
+## 8. Re-read for per-token results, 2026-11-06
+
+Sources: both posts re-read in full; `smollm3-figure` and `train-dynamics-figure` modules decoded; main-horse's
+pages; a red-team pass recomputed these, and its corrections are applied here. Our matched runs and the queued
+step-count arms are in `NOTES.md`.
+
+**The per-token result (Fig 7), from the figure's data.** Columns: tokens, HellaSwag, ARC, PIQA, WinoGrande,
+CommonsenseQA, MMLU, average, phase. H-Net's phase 1 (cooldown) starts at .855T; SmolLM3's phases change at 8.02T
+and 10.0T.
+
+| Tokens | H-Net avg | SmolLM3 avg |
+|---|---|---|
+| .094T | 55.7 | 53.9 |
+| .47T | 59.9 | 57.8 |
+| .94-1.0T | 63.1-63.8 (cooling) | 59.0-60.0 |
+| 11.04T | | 63.8 (cooled) |
+
+The vertical gap is about 2 points at .1T and about 4 near 1T (2.2-3.3 before H-Net cools). ">10x" is a horizontal
+reading across a plateau: 62 is reached at .77T vs 8.3T, and 60-61 gives only 3.6-5.3x.
+
+**Val BPB.** 1.28x compute is about .011 BPB at their rungs (Table 2, about .05 per half decade). At our slope
+(about .105 per half decade) it would be about .022. The large multipliers are on downstream evals.
+
+**Scale.** Same FLOP convention as ours (head about 6 FLOPs per param per token). Fig 7's first checkpoint (.0059T,
+about 26B bytes, 4.44 GFLOPs/byte) is about 450x our 2000-step run's 2.5e17 FLOPs; 1T is about 75,000x. The ladder
+starts near 1e18. Fig 8: outer stages 43% of FLOPs, stage 0 alone eight Mamba-2 layers (ours: four layers in all).
+
+**Chunker over training (Fig 9).** One text, 9.34M bytes per step, frames carry no p or batch rate; that it is the
+Fig 7 run is unproven. Toggles index code points (decode with `Array.from`, not UTF-8 bytes).
+
+| Train bytes | Step | S0 bytes/chunk | S1 | Note |
+|---|---|---|---|---|
+| 0-.5B | 0-54 | 1.8-2.5 | cuts vanish by step 54 | |
+| 1-2B | 110-210 | 4.5-12.7 | no cuts | spaces avoided, after-space .015 at 2B vs base rate .135 |
+| 3.5B | 374 | about 70 (minimum 23 chunks at step 343) | no cuts | |
+| 5.1B | 546 | 27 | no cuts until step 937 | after-space .53, midword .06: word cuts are back |
+| 26B | 2826 | 5.5 | 13 | Jaccard to final .62 (chance about .11) |
+| 100B | 10627 | 4.6 | 9 | Jaccard .85 |
+| 671B | 71856 | 4.4 | 8.4 | |
+
+The main network gets almost nothing for the first 1000 steps, and word cuts arrive with cuts sparse and the rate
+far from its target. Our arms hold about 2.7 bytes per chunk from step 10 on.
+
+**main-horse's table.** Near parity at 3e16-1e18 on tuned v1 (byte H-Net 1.29588 vs BPE 1.30214 at 1e17). His BPB
+is on training batches, so absolutes don't compare with our val. The FLOP multiplier isn't stated; his BPE rows imply
+his units are about ours. His step ratio H-Net/BPE is 2.0, 8.0, 2.7, 1.3: the 69k-step row is an outlier.
+
+**Ladder matching.** "FLOP- and parameter-matched" cannot hold for blocks evaluated per byte: FLOP-matching a head
+allows about 28k x D params, 1/9 of the 2 x 128k x D total. It's loose, or params run at chunk rate. Nothing
+published settles this.
+
+**Still unstated:** router mechanism, auxiliary loss, chunk pool, gradient path, batch sizes, sequence length.
