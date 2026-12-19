@@ -121,7 +121,7 @@ Unresolved: seed robustness of full-value targets; exact-precision limits; optim
 Canonical run root: `/home/marvin/Documents/repositories/parameter-golf/postraining/runs`. Every result-table link names its exact run directory and canonical `metrics.jsonl`. New artifacts were never written into the protected original source tree.
 
 - [Exact training commands and job IDs](latent_jepa_geometry_commands_20261024.jsonl). All used `mlq`, max parallel runs 1 and priority 1.
-- [Exact analysis commands](latent_jepa_geometry_commands_20261024.jsonl), all cancelled or skipped before execution.
+- Exact analysis commands (`latent_jepa_geometry_analysis_commands_20261024.jsonl`, not committed in this repository), all cancelled or skipped before execution.
 - [Full results and incomplete-run states](latent_jepa_geometry_results_20261024.json). “Incomplete” in this file includes user-cancelled runs; it does not mean jobs remain queued.
 - [Unexecuted AdamW control panel](latent_jepa_geometry_adam_results_20261024.json).
 - [Adaptive protocol and hypotheses](latent_jepa_geometry_protocol_20261024.md).

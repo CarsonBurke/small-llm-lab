@@ -1189,12 +1189,9 @@ the evidence gates, and measured versus still-unmeasured claims.
 Run every GPU workload through `mlq`. Before a new training campaign, run the
 frozen-policy learnability gate:
 
-```bash
-# Historical v6 trace lineage (`prepare_sft6_bare`, `sft6_bare_a1swap10k_e3`) is retired
-# and archived at tag `pre-cleanup-20261218`. Start from the canonical SFT base below.
-```
-
-Run the following gate on the canonical SFT base (`kda8_sft_omi2_drills_e1`):
+Historical v6 trace lineage (`prepare_sft6_bare`, `sft6_bare_a1swap10k_e3`) is
+retired and archived at tag `pre-cleanup-20261218`. Start from the canonical
+SFT base (`kda8_sft_omi2_drills_e1`):
 
 ```bash
 .venv/bin/python scripts/snapshot_submit.py \

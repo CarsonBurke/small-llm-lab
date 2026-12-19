@@ -2,7 +2,8 @@
 
 ## Status
 
-The active experiment is **Byte-Duo**: a scratch-trained, byte-native,
+The lineage status in `families/catalog.py` is **historical** (last active
+experiment was **Byte-Duo**, August 2026): a scratch-trained, byte-native,
 uniform-state diffusion model with no absorbing MASK state and no preliminary
 autoregressive stage. Byte-Duo is a coherent research hybrid, not an
 architecture claimed by any one reference: BLT supplies its hierarchy,
