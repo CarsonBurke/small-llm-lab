@@ -223,6 +223,11 @@ G1_HYBRID_V3_FULL_FA4 = replace(
     attn_backend="fa4",
 )
 
+G1_HYBRID_V3_FULL_FA4_T30 = replace(
+    G1_HYBRID_V3_FULL_FA4,
+    stages=(replace(STAGE0_N4, target=3.0),),  # combines v3 full + FA4 + winning t30 resolution!
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -236,6 +241,7 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v3_mtp": G1_HYBRID_V3_MTP,
     "g1_hybrid_v3_full": G1_HYBRID_V3_FULL,
     "g1_hybrid_v3_full_fa4": G1_HYBRID_V3_FULL_FA4,
+    "g1_hybrid_v3_full_fa4_t30": G1_HYBRID_V3_FULL_FA4_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),
