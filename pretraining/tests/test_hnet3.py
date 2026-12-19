@@ -115,6 +115,22 @@ def test_deadband_compression_loss_is_zero_inside_band_and_restoring_outside():
     loss_lo.backward()
     assert (p_lo.grad < 0).all()  # pushes p up
 
+    # Lagrangian Rate-Distortion: constant positive price per unit probability, no target N.
+    p_rd = torch.tensor([[0.1, 0.5, 0.9]], requires_grad=True)
+    loss_rd = deadband_compression_loss(p_rd, torch.ones(1, 3, dtype=torch.bool), 4.0, 0.015, mode="lagrangian", rate_lambda=0.15)
+    loss_rd.backward()
+    torch.testing.assert_close(p_rd.grad, torch.full_like(p_rd, 0.05))
+
+    # Inequality cap: zero grad at/below rho, restoring only when above rho.
+    p_cap_ok = torch.tensor([[0.9] * 15 + [0.1] * 85], requires_grad=True)
+    loss_cap_ok = deadband_compression_loss(p_cap_ok, valid, 4.0, 0.015, mode="cap")
+    loss_cap_ok.backward()
+    assert loss_cap_ok.item() == 0.0 and p_cap_ok.grad.abs().max() == 0.0
+    p_cap_hi = torch.tensor([[0.9] * 35 + [0.1] * 65], requires_grad=True)
+    loss_cap_hi = deadband_compression_loss(p_cap_hi, valid, 4.0, 0.015, mode="cap")
+    loss_cap_hi.backward()
+    assert (p_cap_hi.grad > 0).all()
+
 
 def test_packed_ema_matches_reference_and_resets_across_segments():
     torch.manual_seed(0)

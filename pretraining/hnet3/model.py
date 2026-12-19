@@ -58,6 +58,7 @@ EMBED_VOCAB = 264
 CONFIDENCES = ("none", "ste", "direct")
 LR_MODES = ("uniform", "batch_only")
 ATTN_BACKENDS = ("flex", "fa4")
+RATIO_MODES = ("deadband", "lagrangian", "cap")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
 RECOMPILE_LIMIT = 4096
@@ -123,9 +124,14 @@ class HNet3Config:
     # Router settings
     logit_cap: float = 6.0
     confidence: str = "none"  # "none" (default: unbiased rotary pool + EMA), "ste", "direct"
-    # Deadband batch-wide compression budget (HiT upgrade)
+    # Compression budget objective:
+    # - "deadband": HiT batch-wide equality target with zero-grad deadband around 1/target
+    # - "lagrangian": pure Rate-Distortion (D + rate_lambda * E[p]), NO target N!
+    # - "cap": inequality-constrained budget (pays only when mean hard rate > 1/target)
+    ratio_mode: str = "deadband"
     ratio_weight: float = 0.5
     ratio_deadband: float = 0.015
+    rate_lambda: float = 0.0
     max_chunk_fraction: float = 0.5
     # Annealed exploration (H-Net++): logistic noise on hard selection early in training
     gumbel_tau: float = 0.0
@@ -177,6 +183,10 @@ class HNet3Config:
             raise ValueError(f"confidence must be one of {CONFIDENCES}, got {self.confidence!r}")
         if self.lr_mode not in LR_MODES:
             raise ValueError(f"lr_mode must be one of {LR_MODES}, got {self.lr_mode!r}")
+        if self.ratio_mode not in RATIO_MODES:
+            raise ValueError(f"ratio_mode must be one of {RATIO_MODES}, got {self.ratio_mode!r}")
+        if self.rate_lambda < 0:
+            raise ValueError(f"rate_lambda must be non-negative, got {self.rate_lambda}")
         if self.attn_backend not in ATTN_BACKENDS:
             raise ValueError(f"attn_backend must be one of {ATTN_BACKENDS}, got {self.attn_backend!r}")
         if self.mtp_bytes < 0 or self.mtp_weight < 0:
@@ -684,7 +694,7 @@ class EngramByteEmbed(nn.Module):
         scale = 1.0 / math.sqrt(len(self.orders))
         e_ng = _lookup_bag_sum(ids_flat, self.ngram_embed.weight).view(B, T, self.table_dim)
         if self.ngram_proj is not None:
-            e_ng = self.ngram_proj(e_ng)
+            e_ng = self.ngram_proj(norm(e_ng.float()).type_as(e_ng))
         e_byte_f = e_byte.float()
         e_ng_f = e_ng.float() * scale
         # Engram context gate: damps hash collisions that disagree with the byte state
@@ -743,7 +753,7 @@ class ChunkWordMemory(nn.Module):
             mem = _lookup_bag_sum(chunk_ids.reshape(B * M, self.num_hashes), self.embed.weight).view(B, M, self.table_dim)
             mem = mem * (1.0 / math.sqrt(self.num_hashes))
         if self.proj is not None:
-            mem = self.proj(mem)
+            mem = self.proj(norm(mem.float()).type_as(mem))
         mem = mem.float()
         agreement = (norm(lifted.float()) * norm(mem)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
         return lifted + (self.gain * (mem * torch.sigmoid(agreement))).type_as(lifted)
@@ -787,12 +797,12 @@ class ChunkPrefixReadout(nn.Module):
     def forward(self, inner: Tensor, prefix_ids: Tensor, prev_ids: Tensor | None = None) -> Tensor:
         m = self.prefix_out(prefix_ids)
         if self.prefix_proj is not None:
-            m = self.prefix_proj(m)
+            m = self.prefix_proj(norm(m.float()).type_as(m))
         m_f = m.float()
         if self.prev_out is not None and prev_ids is not None:
             pm = self.prev_out(prev_ids)
             if self.prev_proj is not None:
-                pm = self.prev_proj(pm)
+                pm = self.prev_proj(norm(pm.float()).type_as(pm))
             pm_f = torch.where((prev_ids > 0).unsqueeze(-1), pm.float(), 0.0)
             m_f = m_f + pm_f
         inner_f = inner.float()
@@ -868,7 +878,7 @@ class TriePrefixReadout(nn.Module):
                 ids_flat = hashed_ngram_ids(inputs, self.orders, self.buckets).permute(1, 2, 0).reshape(B * T, len(self.orders))
         m = _lookup_bag_sum(ids_flat, self.prefix_embed.weight).view(B, T, self.table_dim)
         if self.prefix_proj is not None:
-            m = self.prefix_proj(m)
+            m = self.prefix_proj(norm(m.float()).type_as(m))
         m = m.float() * (1.0 / math.sqrt(len(self.orders)))
         inner_f = inner.float()
         agreement = (norm(inner_f) * norm(m)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
@@ -1014,16 +1024,28 @@ def deadband_compression_loss(
     valid: Tensor,
     target: float,
     deadband: float,
+    mode: str = "deadband",
+    rate_lambda: float = 0.0,
 ) -> Tensor:
-    """HiT-inspired batch-wide compression budget with a deadband around
-    ``rho = 1 / target``. Inside ``[rho - deadband, rho + deadband]``, the loss
-    and its gradient are identically zero so 100% of router gradient comes from
-    language modeling."""
+    """Compression budget objective:
+    - ``deadband``: HiT-inspired batch-wide equality budget with a zero-grad
+      deadband around ``rho = 1 / target``.
+    - ``lagrangian``: pure Rate-Distortion (``rate_lambda * E[p]``), NO target N:
+      cuts fire iff the extra trunk step saves more than ``rate_lambda`` nats.
+    - ``cap``: inequality-constrained budget: zero gradient whenever the batch
+      hard rate is at or below ``1 / target``, restoring upward only when over.
+    """
     n = valid.sum().clamp(min=1).float()
+    f_s = torch.where(valid, p, p.new_zeros(())).sum().float() / n
+    if mode == "lagrangian":
+        return rate_lambda * f_s
     rho = 1.0 / target
     f_h = ((p.detach() > 0.5) & valid).sum().float() / n
-    f_s = torch.where(valid, p, p.new_zeros(())).sum().float() / n
     diff = f_h - rho
+    if mode == "cap":
+        excess = diff.clamp(min=0.0)
+        slope = (target * target / (target - 1.0)) * excess
+        return slope * f_s
     excess = (diff.abs() - deadband).clamp(min=0.0)
     slope = (target * target / (target - 1.0)) * torch.sign(diff) * excess
     return slope * f_s
@@ -1397,10 +1419,13 @@ class HNet3(nn.Module):
                 logits = logits + self._entropy_prior_cur * stage.entropy_head.prior_zscore(h)
         p = torch.sigmoid(logits)
 
-        # Compression budget loss (deadband, batch-wide)
+        # Compression budget loss (deadband / lagrangian / inequality cap)
         target_s = self.effective_target(s)
-        comp = deadband_compression_loss(p, valid, target_s, self.config.ratio_deadband)
-        aux = aux + self.config.ratio_weight * comp
+        comp = deadband_compression_loss(
+            p, valid, target_s, self.config.ratio_deadband,
+            mode=self.config.ratio_mode, rate_lambda=self.config.rate_lambda,
+        )
+        aux = aux + (comp if self.config.ratio_mode == "lagrangian" else self.config.ratio_weight * comp)
 
         # Diagnostic override (random boundary counterfactual)
         if boundaries is not None and s == 0:

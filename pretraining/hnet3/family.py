@@ -94,7 +94,11 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             from pretraining.engine.layers import block_prefix_hash, hash_bucket
             from pretraining.hnet3.model import deadband_compression_loss, pack_chunks, packed_ema_chunks, build_doc_block_mask
 
-            comp = model.config.ratio_weight * deadband_compression_loss(p_comp, valid, stage.config.target, model.config.ratio_deadband) * valid.float().sum()
+            comp_raw = deadband_compression_loss(
+                p_comp, valid, stage.config.target, model.config.ratio_deadband,
+                mode=model.config.ratio_mode, rate_lambda=model.config.rate_lambda,
+            )
+            comp = (comp_raw if model.config.ratio_mode == "lagrangian" else model.config.ratio_weight * comp_raw) * valid.float().sum()
             ends = (p.detach() > 0.5) & ((p.detach() > 0.5).long().cumsum(1) <= model.stage_slots(0, T))
             pooled = stage.pool(h, p_pool, doc_starts)
             layout = pack_chunks(ends, doc_starts, B * model.stage_slots(0, T))

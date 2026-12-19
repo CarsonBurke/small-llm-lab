@@ -228,6 +228,27 @@ G1_HYBRID_V3_FULL_FA4_T30 = replace(
     stages=(replace(STAGE0_N4, target=3.0),),  # combines v3 full + FA4 + winning t30 resolution!
 )
 
+# Clean v1-table target-compression experiments (isolating target=3.0, inequality cap,
+# and pure Lagrangian Rate-Distortion WITHOUT any target N, no order-2 shrinkage!)
+G1_HYBRID_T30 = replace(
+    G1_HYBRID,
+    stages=(replace(STAGE0_N4, target=3.0),),
+    max_chunk_fraction=0.65,
+)
+
+G1_HYBRID_RD = replace(
+    G1_HYBRID,
+    stages=(replace(STAGE0_N4, target=3.0),),  # only used for initial router bias calibration!
+    max_chunk_fraction=0.65,
+    ratio_mode="lagrangian",
+    rate_lambda=0.15,  # pure compute price in nats/chunk (~0.22 bits/chunk), NO target N!
+)
+
+G1_HYBRID_V3N_MTP_T30 = replace(
+    G1_HYBRID_V3_MTP,
+    stages=(replace(STAGE0_N4, target=3.0),),
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -242,6 +263,9 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v3_full": G1_HYBRID_V3_FULL,
     "g1_hybrid_v3_full_fa4": G1_HYBRID_V3_FULL_FA4,
     "g1_hybrid_v3_full_fa4_t30": G1_HYBRID_V3_FULL_FA4_T30,
+    "g1_hybrid_t30": G1_HYBRID_T30,
+    "g1_hybrid_rd": G1_HYBRID_RD,
+    "g1_hybrid_v3n_mtp_t30": G1_HYBRID_V3N_MTP_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),
