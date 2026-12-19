@@ -310,3 +310,71 @@ def test_g1_hybrid_v2_microbatch_24_headroom():
         assert peak < 30.0
         del model
         torch.cuda.empty_cache()
+
+
+def test_fa4_varlen_matches_flex_and_benchmarks_v3():
+    from pretraining.hnet3.model import _fa4_varlen_attn, build_doc_block_mask
+
+    torch.manual_seed(0)
+    # Build packed varlen sequence with 4 documents of varying lengths (total 1024)
+    lens = [137, 300, 200, 387]
+    M, H, D = sum(lens), 4, 128
+    cu_list = [0]
+    doc_ids = []
+    for i, ln in enumerate(lens):
+        cu_list.append(cu_list[-1] + ln)
+        doc_ids.extend([i] * ln)
+    cu_i32 = torch.tensor(cu_list, device="cuda", dtype=torch.int32)
+    cu_cpu = cu_i32.to(dtype=torch.int64).cpu()
+    doc_id = torch.tensor(doc_ids, device="cuda", dtype=torch.long)
+    mask_2d = (torch.arange(M, device="cuda")[:, None] >= torch.arange(M, device="cuda")[None, :]) & (
+        doc_id[:, None] == doc_id[None, :]
+    )
+
+    q = torch.randn(1, M, H, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, M, H, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, M, H, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y_ref = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask_2d, scale=0.12
+    ).transpose(1, 2)
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+    dq_ref, dk_ref, dv_ref = q.grad.clone(), k.grad.clone(), v.grad.clone()
+
+    q.grad = k.grad = v.grad = None
+    y_fa4 = _fa4_varlen_attn(q, k, v, cu_i32, cu_cpu, scale=0.12, window=None)
+    y_fa4.backward(dy)
+
+    torch.testing.assert_close(y_fa4, y_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(q.grad, dq_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(k.grad, dk_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(v.grad, dv_ref, atol=3e-2, rtol=3e-2)
+
+    # Full-size v3 flex vs v3 fa4 microbenchmark (mb=12, L=8192)
+    for name in ("g1_hybrid_v3_factored", "g1_hybrid_v3_full", "g1_hybrid_v3_full_fa4"):
+        cfg = VARIANTS[name]
+        model = _live_gpu_model(cfg)
+        model.compile_parts()
+        model.prepare("cuda")
+        x = torch.randint(0, 256, (12, 8192), device="cuda")
+        y = torch.roll(x, -1, 1)
+        torch.cuda.reset_peak_memory_stats()
+        for _ in range(3):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                nll, aux = model(x, y)
+            (nll.sum() + aux.sum()).backward()
+            model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        reps = 8
+        for _ in range(reps):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                nll, aux = model(x, y)
+            (nll.sum() + aux.sum()).backward()
+            model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        ms = 1000.0 * (time.perf_counter() - t0) / reps
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        print(f"V3_BENCH {name}: {ms:.1f} ms/mb, est {ms*18:.0f} ms/step, peak={peak:.2f} GiB")
+        del model
+        torch.cuda.empty_cache()

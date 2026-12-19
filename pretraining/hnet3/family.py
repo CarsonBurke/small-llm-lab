@@ -101,6 +101,7 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             selected = pooled.flatten(0, 1)[layout.end_pos].unsqueeze(0) * layout.valid_slot[None, :, None].type_as(pooled)
             lifted = stage.lift(selected)
             prefix_ids = None
+            prev_ids = None
             if model.chunk_memory is not None or model.chunk_trie is not None:
                 with torch.no_grad():
                     seg_ends = ends | (inputs == 256)
@@ -110,22 +111,38 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                     lifted = model.chunk_memory(lifted, c_ids)
                 if model.chunk_trie is not None:
                     prefix_ids = torch.where(seg_ends, strings.new_zeros(()), hash_bucket(strings, model.chunk_trie.bits))
+                    if model.chunk_trie.prev_out is not None:
+                        prev_ids = torch.where(
+                            seg_ends & (inputs != 256),
+                            hash_bucket(strings, model.chunk_trie.prev_bits),
+                            strings.new_zeros(()),
+                        )
             if len(model.stages) == 1:
-                mg = build_doc_block_mask(layout.chunk_doc_id) if model.main.has_global else None
-                z_inner = model.main(lifted, None, mg, layout.cu_seqlens, layout.cu_seqlens_cpu, layout.pos_in_doc)
+                use_fa4 = model.main.use_fa4 and lifted.is_cuda
+                mg = build_doc_block_mask(layout.chunk_doc_id) if (model.main.has_global and not use_fa4) else None
+                z_inner = model.main(
+                    lifted, None, mg, layout.cu_seqlens, layout.cu_seqlens_cpu, layout.pos_in_doc,
+                    layout.cu_seqlens_i32,
+                )
             else:
                 z_inner, _, _ = model._run_stage(
                     1, lifted, layout.valid_slot.unsqueeze(0), layout.is_seg_start.unsqueeze(0),
                     inputs, T, B, False, None, layout.cu_seqlens, layout.cu_seqlens_cpu, layout.pos_in_doc, layout.chunk_doc_id,
+                    layout.cu_seqlens_i32,
                 )
-            weight = torch.where(layout.valid_slot, p_ema.flatten()[layout.end_pos], p_ema.new_ones(layout.capacity)).unsqueeze(0)
+            ema_p = torch.sigmoid(stage.ema_gate(h).float().squeeze(-1)) if stage.ema_gate is not None else p_ema
+            weight = torch.where(layout.valid_slot, ema_p.flatten()[layout.end_pos], p_ema.new_ones(layout.capacity)).unsqueeze(0)
             z_ema = packed_ema_chunks(z_inner, weight, layout.is_seg_start, stage.start)
             table = torch.cat([stage.start.type_as(z_ema).view(1, 1, -1), z_ema], dim=1).squeeze(0)
             routed = stage.route_norm(table[layout.route_flat].view(B, T, -1))
             out = stage.decoder(h + stage.skip_proj(h), routed, model.window_mask_for(stage.decoder, T, x.device))
-            nll = model.readout(out, targets, routed, inputs, prefix_ids).sum()
+            nll = model.readout(out, targets, routed, inputs, prefix_ids, None, prev_ids).sum()
 
-        dp_pool, dp_ema = torch.autograd.grad(nll, (p_pool, p_ema), retain_graph=True)
+        if stage.ema_gate is not None:
+            dp_pool, = torch.autograd.grad(nll, (p_pool,), retain_graph=True)
+            dp_ema = torch.zeros_like(dp_pool)
+        else:
+            dp_pool, dp_ema = torch.autograd.grad(nll, (p_pool, p_ema), retain_graph=True)
         dp_comp, = torch.autograd.grad(comp, (p_comp,), retain_graph=True)
 
         g_pool = flat_grad((p * dp_pool.detach()).sum())
@@ -186,7 +203,7 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             nll, _ = compiled(inputs, targets, **kwargs)
         valid = targets >= 0
-        nll = nll.double() * valid
+        nll = torch.where(valid, nll.double(), 0.0)
         total += nll.sum()
         for s, trace in enumerate(model.last_trace):
             elements[s] += trace.valid.sum()

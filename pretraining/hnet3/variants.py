@@ -181,6 +181,48 @@ G1_HYBRID_V2_T30 = replace(
     stages=(replace(STAGE0_N4, target=3.0),),  # 63.50M total, 53.95M FLOPs/B
 )
 
+# v3 Mechanistic / MinMax Variants (EXACT 12.5M d=512 k3T1k3T1 trunk, <=64.05M params, <55M FLOPs/B!):
+# 1. Factored low-rank lexical tables: 4x more unique n-grams/words in the exact same param
+#    budget + 4x less HBM gather BW (ChunkWordMemory hits 65,536 words > GPT-2's 50k vocab!).
+# 2. Training-only Next-Chunk Multi-Byte MTP directly on z_k (0 inference FLOPs): gives the
+#    trunk a direct whole-word planning gradient mirroring GPT-2's 50k softmax.
+# 3. Prev-chunk transition readout + decoupled EMA gate (fixes word-start blindness & pool/EMA conflict).
+# 4. SM120 FA4 varlen attention (eliminates BlockMask/argsort + 64x64 flex tiles on global T layers).
+TRIE_V3_ORDERS = (1, 2, 3, 4, 5)
+TRIE_V3_BUCKETS = (257, 8_192, 24_576, 32_768, 36_864)  # 102,657 rows x 128 = 13.14M (0 dead rows, order 2 > v1!)
+
+G1_HYBRID_V3_FACTORED = replace(
+    G1_HYBRID_V2,
+    engram_dim=64,
+    engram_buckets=49_152,  # 5 x 49,152 x 64 = 15.73M (4x unique n-grams!)
+    trie_orders=TRIE_V3_ORDERS,
+    trie_order_buckets=TRIE_V3_BUCKETS,
+    trie_dim=128,  # 13.14M (3.5x unique n-grams!)
+    chunk_mem_bits=15,
+    chunk_mem_hashes=2,
+    chunk_mem_dim=128,  # 2 x 32,768 x 128 = 8.39M (65,536 slots > GPT-2 50k vocab!)
+    chunk_trie_bits=16,
+    chunk_trie_dim=128,  # 65,536 x 128 = 8.39M (4x prefixes!)
+)
+
+G1_HYBRID_V3_MTP = replace(
+    G1_HYBRID_V3_FACTORED,
+    mtp_bytes=4,  # +0.53M train-only params, 0 inference FLOPs!
+    mtp_weight=0.25,
+)
+
+G1_HYBRID_V3_FULL = replace(
+    G1_HYBRID_V3_MTP,
+    prev_chunk_bits=14,
+    prev_chunk_dim=64,  # +1.05M prev-word -> next-word-start transition table!
+    decouple_ema_gate=True,  # +257 params: decouples chunk-cut from EMA overwrite weight
+)
+
+G1_HYBRID_V3_FULL_FA4 = replace(
+    G1_HYBRID_V3_FULL,
+    attn_backend="fa4",
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -190,6 +232,10 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v2": G1_HYBRID_V2,
     "g1_hybrid_v2_d12": G1_HYBRID_V2_D12,
     "g1_hybrid_v2_t30": G1_HYBRID_V2_T30,
+    "g1_hybrid_v3_factored": G1_HYBRID_V3_FACTORED,
+    "g1_hybrid_v3_mtp": G1_HYBRID_V3_MTP,
+    "g1_hybrid_v3_full": G1_HYBRID_V3_FULL,
+    "g1_hybrid_v3_full_fa4": G1_HYBRID_V3_FULL_FA4,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

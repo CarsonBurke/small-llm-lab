@@ -192,6 +192,22 @@ def test_full_model_causality_and_eot_isolation_on_cpu():
         {},
         {"chunk_mem_bits": 8, "chunk_trie_bits": 8},
         {"chunk_mem_bits": 6, "chunk_mem_hashes": 2, "chunk_trie_bits": 6, "trie_orders": (1, 2, 3), "trie_order_buckets": (257, 32, 64)},
+        {
+            "engram_dim": 32,
+            "trie_dim": 32,
+            "trie_orders": (1, 2, 3),
+            "trie_order_buckets": (257, 32, 64),
+            "chunk_mem_bits": 6,
+            "chunk_mem_hashes": 2,
+            "chunk_mem_dim": 32,
+            "chunk_trie_bits": 6,
+            "chunk_trie_dim": 32,
+            "prev_chunk_bits": 6,
+            "prev_chunk_dim": 32,
+            "decouple_ema_gate": True,
+            "mtp_bytes": 4,
+            "mtp_weight": 0.25,
+        },
     ):
         model = _live_model(_small_attn_config(**extra))
         if model.chunk_memory is not None:
@@ -209,6 +225,39 @@ def test_full_model_causality_and_eot_isolation_on_cpu():
             x2[:, t:] = torch.randint(0, 256, x2[:, t:].shape)
             other, _ = model(x2, y)
             torch.testing.assert_close(other[:, :t], base[:, :t], atol=1e-5, rtol=1e-5)
+
+
+def test_v3_mtp_aux_loss_and_decoupled_ema_gate_train_and_skip_at_eval():
+    torch.manual_seed(0)
+    cfg = _small_attn_config(
+        engram_dim=32,
+        trie_dim=32,
+        chunk_mem_bits=6,
+        chunk_mem_hashes=2,
+        chunk_mem_dim=32,
+        chunk_trie_bits=6,
+        chunk_trie_dim=32,
+        prev_chunk_bits=6,
+        prev_chunk_dim=32,
+        decouple_ema_gate=True,
+        mtp_bytes=4,
+        mtp_weight=0.5,
+        ratio_weight=0.0,
+    )
+    model = _live_model(cfg)
+    x = torch.randint(0, 256, (2, 48))
+    y = torch.roll(x, -1, 1)
+    model.train()
+    nll_tr, aux_tr = model(x, y)
+    assert aux_tr.mean().item() > 0.0
+    (nll_tr.mean() + aux_tr.mean()).backward()
+    assert model.mtp_heads.weight.grad is not None and model.mtp_heads.weight.grad.abs().sum() > 0
+    assert model.stages[0].ema_gate.weight.grad is not None
+    assert model.chunk_trie.prev_out.weight.grad is not None and model.chunk_trie.prev_out.weight.grad.abs().sum() > 0
+    # Eval must skip MTP heads completely (0 auxiliary loss when ratio_weight=0).
+    model.eval()
+    _, aux_ev = model(x, y)
+    assert aux_ev.abs().max().item() == 0.0
 
 
 def test_step_batch_matches_full_forward_exactly():
@@ -275,6 +324,7 @@ def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
         trie_order_buckets=tuple(b if n == 1 else min(b, 64) for n, b in zip(src.trie_orders, src.trie_order_buckets)),
         chunk_mem_bits=min(src.chunk_mem_bits, 6),
         chunk_trie_bits=min(src.chunk_trie_bits, 6),
+        prev_chunk_bits=min(src.prev_chunk_bits, 6),
     )
     model = build_model(cfg)
     initialize(model, 0)

@@ -57,6 +57,7 @@ EMBED_VOCAB = 264
 
 CONFIDENCES = ("none", "ste", "direct")
 LR_MODES = ("uniform", "batch_only")
+ATTN_BACKENDS = ("flex", "fa4")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
 RECOMPILE_LIMIT = 4096
@@ -152,6 +153,22 @@ class HNet3Config:
     chunk_mem_bits: int = 0
     chunk_mem_hashes: int = 1
     chunk_trie_bits: int = 0
+    # Factored low-rank lexical table widths (0 = full model/inner dim, zero projection).
+    # Storing lexical rows at d/4 gives 4x more unique n-grams/words and 4x less gather BW.
+    engram_dim: int = 0
+    trie_dim: int = 0
+    chunk_mem_dim: int = 0
+    chunk_trie_dim: int = 0
+    # Prev-chunk transition readout (fixes word-start blindness when ChunkPrefixReadout resets).
+    prev_chunk_bits: int = 0
+    prev_chunk_dim: int = 0
+    # Decoupled Dechunk EMA overwrite gate (removes pool vs EMA router gradient conflict).
+    decouple_ema_gate: bool = False
+    # Training-only Next-Chunk Multi-Byte MTP directly on main trunk z_k (0 inference FLOPs).
+    mtp_bytes: int = 0
+    mtp_weight: float = 0.25
+    # Attention backend for packed variable-length sequences ("flex" or SM120 FA4 "fa4").
+    attn_backend: str = "flex"
     # Optimizer LR mode
     lr_mode: str = "uniform"
 
@@ -160,6 +177,18 @@ class HNet3Config:
             raise ValueError(f"confidence must be one of {CONFIDENCES}, got {self.confidence!r}")
         if self.lr_mode not in LR_MODES:
             raise ValueError(f"lr_mode must be one of {LR_MODES}, got {self.lr_mode!r}")
+        if self.attn_backend not in ATTN_BACKENDS:
+            raise ValueError(f"attn_backend must be one of {ATTN_BACKENDS}, got {self.attn_backend!r}")
+        if self.mtp_bytes < 0 or self.mtp_weight < 0:
+            raise ValueError("mtp_bytes and mtp_weight must be non-negative")
+        if self.engram_dim < 0 or self.trie_dim < 0 or self.chunk_mem_dim < 0 or self.chunk_trie_dim < 0:
+            raise ValueError("factored lexical dims must be non-negative")
+        if self.prev_chunk_bits < 0 or self.prev_chunk_dim < 0:
+            raise ValueError("prev_chunk_bits and prev_chunk_dim must be non-negative")
+        if self.prev_chunk_bits > 0 and self.chunk_trie_bits == 0:
+            raise ValueError("prev_chunk_bits > 0 requires chunk_trie_bits > 0")
+        if self.mtp_bytes > 0 and len(self.stages) > 1:
+            raise ValueError("mtp_bytes > 0 is currently supported only for 1-stage models")
         if not self.stages:
             raise ValueError("hnet3 needs at least one chunking stage")
         if self.logit_cap <= 0:
@@ -267,10 +296,52 @@ class PackedKimiDeltaAttention(KimiDeltaAttention):
         return self.o_proj(self.o_norm(y, gate).reshape(B, T, self.projection_size))
 
 
-class PackedCausalSelfAttention(CausalSelfAttention):
-    """Global causal attention supporting document-masked packed FlexAttention."""
+@torch.compiler.disable
+def _fa4_varlen_attn(
+    q_bthd: Tensor,
+    k_bthd: Tensor,
+    v_bthd: Tensor,
+    cu_seqlens_i32: Tensor,
+    cu_seqlens_cpu: Tensor,
+    scale: float = 0.12,
+    window: int | None = None,
+) -> Tensor:
+    from flash_attn.cute.interface import flash_attn_varlen_func
 
-    def forward(self, x: Tensor, block_mask: BlockMask | Tensor | None = None) -> Tensor:
+    assert q_bthd.size(0) == 1, f"FA4 varlen expects B==1 packed sequence, got B={q_bthd.size(0)}"
+    max_seqlen = int((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item())
+    window_size = (window - 1, 0) if window is not None else (None, None)
+    y = flash_attn_varlen_func(
+        q_bthd.squeeze(0),
+        k_bthd.squeeze(0),
+        v_bthd.squeeze(0),
+        cu_seqlens_q=cu_seqlens_i32,
+        cu_seqlens_k=cu_seqlens_i32,
+        max_seqlen_q=max_seqlen,
+        max_seqlen_k=max_seqlen,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+    )
+    if isinstance(y, tuple):
+        y = y[0]
+    return y.unsqueeze(0)
+
+
+class PackedCausalSelfAttention(CausalSelfAttention):
+    """Global causal attention supporting document-masked packed FlexAttention or FA4 varlen."""
+
+    def __init__(self, dim: int, head_dim: int, nope: bool, use_fa4: bool = False):
+        super().__init__(dim, head_dim, nope)
+        self.use_fa4 = use_fa4
+
+    def forward(
+        self,
+        x: Tensor,
+        block_mask: BlockMask | Tensor | None = None,
+        cu_seqlens_i32: Tensor | None = None,
+        cu_seqlens_cpu: Tensor | None = None,
+    ) -> Tensor:
         B, T, _ = x.shape
         shape = (B, T, self.num_heads, self.head_dim)
         v = self.v(x).view(shape)
@@ -278,6 +349,16 @@ class PackedCausalSelfAttention(CausalSelfAttention):
         k = norm(self.k(x).view(shape)).type_as(v)
         if self.rotary is not None:
             q, k = self.rotary(q), self.rotary(k)
+        if (
+            self.use_fa4
+            and x.is_cuda
+            and B == 1
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and cu_seqlens_i32 is not None
+            and cu_seqlens_cpu is not None
+        ):
+            y = _fa4_varlen_attn(q, k, v, cu_seqlens_i32, cu_seqlens_cpu, scale=0.12, window=None)
+            return self.proj(y.reshape(B, T, -1))
         if block_mask is not None and isinstance(block_mask, BlockMask):
             y = flex_attention(
                 q.transpose(1, 2),
@@ -433,7 +514,7 @@ def build_window_mask(seq_len: int, window: int, device) -> BlockMask | Tensor:
 
 
 class Block(nn.Module):
-    def __init__(self, config: StackConfig, mixer: str, mlp: bool):
+    def __init__(self, config: StackConfig, mixer: str, mlp: bool, use_fa4: bool = False):
         super().__init__()
         self.mixer_type = mixer
         self.windowed = mixer == "a"
@@ -443,7 +524,7 @@ class Block(nn.Module):
         elif mixer == "a":
             self.attn = PackedLocalAttention(config.dim, config.head_dim)
         else:
-            self.attn = PackedCausalSelfAttention(config.dim, config.head_dim, config.nope)
+            self.attn = PackedCausalSelfAttention(config.dim, config.head_dim, config.nope, use_fa4=use_fa4)
         self.mlp = ReluSquaredMLP(config.dim, config.mlp_hidden or 4 * config.dim) if mlp else None
         self.norm2 = RMSNorm(config.dim) if mlp else None
 
@@ -455,6 +536,7 @@ class Block(nn.Module):
         cu_seqlens: Tensor | None = None,
         cu_seqlens_cpu: Tensor | None = None,
         pos_ids: Tensor | None = None,
+        cu_seqlens_i32: Tensor | None = None,
     ) -> Tensor:
         h = self.norm1(x)
         if self.mixer_type == "k":
@@ -462,19 +544,20 @@ class Block(nn.Module):
         elif self.mixer_type == "a":
             x = x + self.attn(h, local_mask, pos_ids=pos_ids)
         else:
-            x = x + self.attn(h, global_mask)
+            x = x + self.attn(h, global_mask, cu_seqlens_i32=cu_seqlens_i32, cu_seqlens_cpu=cu_seqlens_cpu)
         if self.mlp is not None:
             x = x + self.mlp(self.norm2(x))
         return x
 
 
 class Stack(nn.Module):
-    def __init__(self, config: StackConfig, layout: str):
+    def __init__(self, config: StackConfig, layout: str, use_fa4: bool = False):
         super().__init__()
-        self.blocks = nn.ModuleList(Block(config, m, mlp) for m, mlp in parse_layout(layout))
+        self.blocks = nn.ModuleList(Block(config, m, mlp, use_fa4=use_fa4) for m, mlp in parse_layout(layout))
         self.final_norm = RMSNorm(config.dim)
         self.windowed = any(b.windowed for b in self.blocks)
         self.has_global = any(b.mixer_type == "t" for b in self.blocks)
+        self.use_fa4 = use_fa4
         self.window = config.window
 
     def forward(
@@ -485,9 +568,10 @@ class Stack(nn.Module):
         cu_seqlens: Tensor | None = None,
         cu_seqlens_cpu: Tensor | None = None,
         pos_ids: Tensor | None = None,
+        cu_seqlens_i32: Tensor | None = None,
     ) -> Tensor:
         for block in self.blocks:
-            x = block(x, local_mask, global_mask, cu_seqlens, cu_seqlens_cpu, pos_ids)
+            x = block(x, local_mask, global_mask, cu_seqlens, cu_seqlens_cpu, pos_ids, cu_seqlens_i32)
         return self.final_norm(x)
 
 
@@ -567,14 +651,18 @@ class EngramByteEmbed(nn.Module):
     morphological identity regardless of where dynamic boundaries fall.
     """
 
-    def __init__(self, dim: int, orders: tuple[int, ...], buckets: int):
+    def __init__(self, dim: int, orders: tuple[int, ...], buckets: int, table_dim: int = 0):
         super().__init__()
         self.dim = dim
         self.orders = orders
         self.buckets = buckets
+        self.table_dim = table_dim if (0 < table_dim < dim) else dim
         self.byte_embed = nn.Embedding(EMBED_VOCAB, dim).bfloat16()
         self.ngram_embed = (
-            nn.Embedding(len(orders) * buckets, dim).bfloat16() if orders else None
+            nn.Embedding(len(orders) * buckets, self.table_dim).bfloat16() if orders else None
+        )
+        self.ngram_proj = (
+            Linear(self.table_dim, dim, bias=False) if (orders and self.table_dim != dim) else None
         )
         self.ngram_gain = nn.Parameter(torch.zeros(dim)) if orders else None
         self.in_norm = RMSNorm(dim)
@@ -594,7 +682,9 @@ class EngramByteEmbed(nn.Module):
                 ids = hashed_ngram_ids(inputs, self.orders, self.buckets).permute(1, 2, 0)
             ids_flat = ids.reshape(B * T, len(self.orders))
         scale = 1.0 / math.sqrt(len(self.orders))
-        e_ng = _lookup_bag_sum(ids_flat, self.ngram_embed.weight).view(B, T, self.dim)
+        e_ng = _lookup_bag_sum(ids_flat, self.ngram_embed.weight).view(B, T, self.table_dim)
+        if self.ngram_proj is not None:
+            e_ng = self.ngram_proj(e_ng)
         e_byte_f = e_byte.float()
         e_ng_f = e_ng.float() * scale
         # Engram context gate: damps hash collisions that disagree with the byte state
@@ -609,17 +699,21 @@ class ChunkWordMemory(nn.Module):
 
     When ``num_hashes > 1``, uses independent salted tables averaged via
     ``1/sqrt(num_hashes)`` to slash hash collisions without extra FLOPs.
+    When ``0 < table_dim < inner_dim``, uses a factored low-rank table + linear
+    projection so the same parameter budget holds 4x-8x more unique words.
     """
 
-    def __init__(self, bits: int, inner_dim: int, num_hashes: int = 1):
+    def __init__(self, bits: int, inner_dim: int, num_hashes: int = 1, table_dim: int = 0):
         super().__init__()
         if not 1 <= num_hashes <= len(_CHUNK_HASH_SALTS):
             raise ValueError(f"num_hashes must be in [1, {len(_CHUNK_HASH_SALTS)}], got {num_hashes}")
         self.bits = bits
         self.inner_dim = inner_dim
         self.num_hashes = num_hashes
+        self.table_dim = table_dim if (0 < table_dim < inner_dim) else inner_dim
         table_rows = (1 << bits) + 1 if num_hashes == 1 else num_hashes * (1 << bits) + 1
-        self.embed = nn.Embedding(table_rows, inner_dim).bfloat16()
+        self.embed = nn.Embedding(table_rows, self.table_dim).bfloat16()
+        self.proj = Linear(self.table_dim, inner_dim, bias=False) if self.table_dim != inner_dim else None
         self.gain = nn.Parameter(torch.zeros(inner_dim))
 
     def ids_from_strings(self, strings: Tensor, valid_slot: Tensor) -> Tensor:
@@ -643,11 +737,14 @@ class ChunkWordMemory(nn.Module):
 
     def forward(self, lifted: Tensor, chunk_ids: Tensor) -> Tensor:
         if self.num_hashes == 1:
-            mem = self.embed(chunk_ids).float()
+            mem = self.embed(chunk_ids)
         else:
-            B, M, D = lifted.shape
-            mem = _lookup_bag_sum(chunk_ids.reshape(B * M, self.num_hashes), self.embed.weight).view(B, M, D).float()
+            B, M, _ = lifted.shape
+            mem = _lookup_bag_sum(chunk_ids.reshape(B * M, self.num_hashes), self.embed.weight).view(B, M, self.table_dim)
             mem = mem * (1.0 / math.sqrt(self.num_hashes))
+        if self.proj is not None:
+            mem = self.proj(mem)
+        mem = mem.float()
         agreement = (norm(lifted.float()) * norm(mem)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
         return lifted + (self.gain * (mem * torch.sigmoid(agreement))).type_as(lifted)
 
@@ -657,22 +754,51 @@ class ChunkPrefixReadout(nn.Module):
 
     Row 0 is the empty prefix right after a chunk closes (dedicated shared
     next-chunk-start readout); rows ``1..2**bits`` hash the current chunk's
-    prefix bytes so far.
+    prefix bytes so far. When ``prev_bits > 0``, also adds a disjoint
+    prev-chunk transition embedding firing right at chunk starts to eliminate
+    word-start blindness.
     """
 
-    def __init__(self, bits: int, inner_dim: int):
+    def __init__(
+        self,
+        bits: int,
+        inner_dim: int,
+        table_dim: int = 0,
+        prev_bits: int = 0,
+        prev_dim: int = 0,
+    ):
         super().__init__()
         self.bits = bits
         self.inner_dim = inner_dim
-        self.prefix_out = nn.Embedding((1 << bits) + 1, inner_dim).bfloat16()
+        self.table_dim = table_dim if (0 < table_dim < inner_dim) else inner_dim
+        self.prefix_out = nn.Embedding((1 << bits) + 1, self.table_dim).bfloat16()
+        self.prefix_proj = Linear(self.table_dim, inner_dim, bias=False) if self.table_dim != inner_dim else None
+        self.prev_bits = prev_bits
+        self.prev_dim = (prev_dim if (0 < prev_dim < inner_dim) else inner_dim) if prev_bits > 0 else 0
+        self.prev_out = nn.Embedding((1 << prev_bits) + 1, self.prev_dim).bfloat16() if prev_bits > 0 else None
+        self.prev_proj = (
+            Linear(self.prev_dim, inner_dim, bias=False)
+            if (prev_bits > 0 and self.prev_dim != inner_dim)
+            else None
+        )
         self.prefix_gain = nn.Parameter(torch.full((inner_dim,), 0.1))
         self.head = Linear(inner_dim, BYTE_VOCAB, bias=False)
 
-    def forward(self, inner: Tensor, prefix_ids: Tensor) -> Tensor:
-        m = self.prefix_out(prefix_ids).float()
-        agreement = (norm(inner.float()) * norm(m)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
-        mod = 1.0 + self.prefix_gain * (m * torch.sigmoid(agreement))
-        return self.head((inner.float() * mod).type_as(inner))
+    def forward(self, inner: Tensor, prefix_ids: Tensor, prev_ids: Tensor | None = None) -> Tensor:
+        m = self.prefix_out(prefix_ids)
+        if self.prefix_proj is not None:
+            m = self.prefix_proj(m)
+        m_f = m.float()
+        if self.prev_out is not None and prev_ids is not None:
+            pm = self.prev_out(prev_ids)
+            if self.prev_proj is not None:
+                pm = self.prev_proj(pm)
+            pm_f = torch.where((prev_ids > 0).unsqueeze(-1), pm.float(), 0.0)
+            m_f = m_f + pm_f
+        inner_f = inner.float()
+        agreement = (norm(inner_f) * norm(m_f)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
+        mod = 1.0 + self.prefix_gain * (m_f * torch.sigmoid(agreement))
+        return self.head((inner_f * mod).type_as(inner))
 
 
 class TriePrefixReadout(nn.Module):
@@ -684,6 +810,8 @@ class TriePrefixReadout(nn.Module):
 
     When ``order_buckets`` is provided, uses per-order table sizes and maps
     order 1 directly to ``inputs`` (zero hashing and zero dead rows).
+    When ``0 < table_dim < inner_dim``, uses a factored low-rank table + linear
+    projection so the same parameter budget holds 4x-8x more unique n-grams.
     """
 
     def __init__(
@@ -692,12 +820,14 @@ class TriePrefixReadout(nn.Module):
         orders: tuple[int, ...],
         buckets: int,
         order_buckets: tuple[int, ...] = (),
+        table_dim: int = 0,
     ):
         super().__init__()
         self.inner_dim = inner_dim
         self.orders = orders
         self.buckets = buckets
         self.order_buckets = order_buckets
+        self.table_dim = table_dim if (0 < table_dim < inner_dim) else inner_dim
         if order_buckets:
             offsets = []
             cur = 0
@@ -709,7 +839,10 @@ class TriePrefixReadout(nn.Module):
         else:
             self.order_offsets = tuple(i * buckets for i in range(len(orders)))
             total_rows = len(orders) * buckets
-        self.prefix_embed = nn.Embedding(total_rows, inner_dim).bfloat16()
+        self.prefix_embed = nn.Embedding(total_rows, self.table_dim).bfloat16()
+        self.prefix_proj = (
+            Linear(self.table_dim, inner_dim, bias=False) if self.table_dim != inner_dim else None
+        )
         self.prefix_gain = nn.Parameter(torch.full((inner_dim,), 0.1))
         self.head = Linear(inner_dim, BYTE_VOCAB, bias=False)
 
@@ -733,8 +866,10 @@ class TriePrefixReadout(nn.Module):
                 ).reshape(B * T, len(self.orders))
             else:
                 ids_flat = hashed_ngram_ids(inputs, self.orders, self.buckets).permute(1, 2, 0).reshape(B * T, len(self.orders))
-        m = _lookup_bag_sum(ids_flat, self.prefix_embed.weight).view(B, T, self.inner_dim).float()
-        m = m * (1.0 / math.sqrt(len(self.orders)))
+        m = _lookup_bag_sum(ids_flat, self.prefix_embed.weight).view(B, T, self.table_dim)
+        if self.prefix_proj is not None:
+            m = self.prefix_proj(m)
+        m = m.float() * (1.0 / math.sqrt(len(self.orders)))
         inner_f = inner.float()
         agreement = (norm(inner_f) * norm(m)).sum(-1, keepdim=True) / math.sqrt(self.inner_dim)
         mod = 1.0 + self.prefix_gain * (m * torch.sigmoid(agreement))
@@ -903,8 +1038,10 @@ class Stage(nn.Module):
     def __init__(self, cfg: StageConfig, inner_dim: int, model_cfg: HNet3Config, is_byte_stage: bool):
         super().__init__()
         self.config = cfg
-        self.encoder = Stack(cfg.encoder_stack, cfg.encoder)
+        use_fa4 = model_cfg.attn_backend == "fa4"
+        self.encoder = Stack(cfg.encoder_stack, cfg.encoder, use_fa4=use_fa4)
         self.router = UnaryDeltaRouter(cfg.dim, cfg.target, model_cfg.logit_cap)
+        self.ema_gate = Linear(cfg.dim, 1) if model_cfg.decouple_ema_gate else None
         self.entropy_head = EntropyPriorHead(cfg.dim) if (is_byte_stage and model_cfg.entropy_prior > 0) else None
         self.pool = RotarySoftChunkPool(cfg.dim)
         self.lift = Lift(cfg.dim, inner_dim)
@@ -920,8 +1057,9 @@ class PackedLayout:
     valid_slot: Tensor  # (M_cap,) bool
     chunk_doc_id: Tensor  # (M_cap,) long
     is_seg_start: Tensor  # (M_cap,) bool
-    cu_seqlens: Tensor  # (num_segs + 1,) int32
-    cu_seqlens_cpu: Tensor  # (num_segs + 1,) int32 on CPU
+    cu_seqlens: Tensor  # (num_segs + 1,) int64
+    cu_seqlens_cpu: Tensor  # (num_segs + 1,) int64 on CPU
+    cu_seqlens_i32: Tensor  # (num_segs + 1,) int32 for FA4 varlen
     pos_in_doc: Tensor  # (1, M_cap) long
     route_flat: Tensor  # (B*L,) long indexing [start, chunk_0, ..., chunk_{M_cap-1}]
     capacity: int
@@ -976,6 +1114,7 @@ def pack_chunks(
     starts = is_seg_start.nonzero(as_tuple=False).squeeze(-1)
     cu_seqlens = torch.cat([starts, starts.new_tensor([capacity])]).to(torch.int64)
     cu_seqlens_cpu = cu_seqlens.cpu()
+    cu_seqlens_i32 = cu_seqlens.to(torch.int32)
 
     # Local within-document chunk position for packed Rotary (Stage 1 local attn)
     seg_idx = is_seg_start.long().cumsum(0) - 1
@@ -996,6 +1135,7 @@ def pack_chunks(
         is_seg_start=is_seg_start,
         cu_seqlens=cu_seqlens,
         cu_seqlens_cpu=cu_seqlens_cpu,
+        cu_seqlens_i32=cu_seqlens_i32,
         pos_in_doc=pos_in_doc,
         route_flat=route_flat,
         capacity=capacity,
@@ -1008,25 +1148,47 @@ class HNet3(nn.Module):
         super().__init__()
         self.config = config
         d0 = config.stages[0].dim
-        self.embed = EngramByteEmbed(d0, config.engram_orders, config.engram_buckets)
+        self.embed = EngramByteEmbed(d0, config.engram_orders, config.engram_buckets, config.engram_dim)
         dims = [s.dim for s in config.stages] + [config.main.dim]
         self.stages = nn.ModuleList(
             Stage(s, dims[i + 1], config, is_byte_stage=(i == 0))
             for i, s in enumerate(config.stages)
         )
-        self.main = Stack(config.main.stack, config.main.layout)
+        self.main = Stack(config.main.stack, config.main.layout, use_fa4=(config.attn_backend == "fa4"))
         self.head = Linear(d0, BYTE_VOCAB)
         self.trie_readout = (
-            TriePrefixReadout(dims[1], config.trie_orders, config.trie_buckets, config.trie_order_buckets)
+            TriePrefixReadout(
+                dims[1],
+                config.trie_orders,
+                config.trie_buckets,
+                config.trie_order_buckets,
+                config.trie_dim,
+            )
             if config.trie_orders
             else None
         )
         self.chunk_memory = (
-            ChunkWordMemory(config.chunk_mem_bits, dims[1], config.chunk_mem_hashes)
+            ChunkWordMemory(config.chunk_mem_bits, dims[1], config.chunk_mem_hashes, config.chunk_mem_dim)
             if config.chunk_mem_bits
             else None
         )
-        self.chunk_trie = ChunkPrefixReadout(config.chunk_trie_bits, dims[1]) if config.chunk_trie_bits else None
+        self.chunk_trie = (
+            ChunkPrefixReadout(
+                config.chunk_trie_bits,
+                dims[1],
+                config.chunk_trie_dim,
+                config.prev_chunk_bits,
+                config.prev_chunk_dim,
+            )
+            if config.chunk_trie_bits
+            else None
+        )
+        # Training-only Next-Chunk Multi-Byte MTP heads directly on main trunk z_k (0 inference FLOPs)
+        self.mtp_heads = (
+            Linear(config.main.dim, config.mtp_bytes * BYTE_VOCAB, bias=False)
+            if config.mtp_bytes > 0
+            else None
+        )
         self._max_ngram_order = max(config.engram_orders + config.trie_orders, default=0)
         self.powers: dict[int, Tensor] = {}
 
@@ -1138,14 +1300,57 @@ class HNet3(nn.Module):
         inputs: Tensor | None,
         prefix_ids: Tensor | None = None,
         raw_hashes: Tensor | None = None,
+        prev_ids: Tensor | None = None,
     ) -> Tensor:
         logits = self.head(out)
         if self.trie_readout is not None and routed_inner is not None and inputs is not None:
             logits = logits + self.trie_readout(routed_inner, inputs, raw_hashes)
         if self.chunk_trie is not None and routed_inner is not None and prefix_ids is not None:
-            logits = logits + self.chunk_trie(routed_inner, prefix_ids)
+            logits = logits + self.chunk_trie(routed_inner, prefix_ids, prev_ids)
         logits = softcap(logits.float())
         return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none", ignore_index=-100).view_as(targets)
+
+    def _next_chunk_mtp_loss(
+        self,
+        z_inner: Tensor,
+        layout: PackedLayout,
+        inputs: Tensor,
+        valid: Tensor,
+    ) -> Tensor:
+        """Training-only direct next-chunk multi-byte lookahead loss on main trunk ``z_k``.
+
+        For every valid chunk pair ``(k, k+1)`` inside the same document, head ``j``
+        predicts byte ``j`` of chunk ``k+1`` from ``z_inner[0, k]``. Strictly causal
+        and skipped completely at inference (0 inference FLOPs).
+        """
+        K = self.config.mtp_bytes
+        M = layout.capacity
+        if M < 2 or self.mtp_heads is None:
+            return z_inner.new_zeros((), dtype=torch.float32)
+        with torch.no_grad():
+            flat_inputs = inputs.flatten()
+            BL = flat_inputs.numel()
+            ep_k = layout.end_pos[:-1]
+            ep_next = layout.end_pos[1:]
+            same_doc = (
+                layout.valid_slot[:-1]
+                & layout.valid_slot[1:]
+                & (layout.chunk_doc_id[:-1] == layout.chunk_doc_id[1:])
+                & (ep_next > ep_k)
+            )
+            next_len = ep_next - ep_k
+            # Targets shape: (M-1, K), -100 where masked
+            offs = torch.arange(1, K + 1, device=inputs.device)[None, :]  # 1..K
+            pos = ep_k[:, None] + offs
+            valid_pos = same_doc[:, None] & (offs <= next_len[:, None]) & (pos < BL)
+            valid_src = valid.flatten()[(pos - 1).clamp(min=0, max=BL - 1)]
+            tgt = flat_inputs[pos.clamp(max=BL - 1)]
+            valid_tgt = valid_pos & valid_src & (tgt != BYTE_EOT) & (tgt >= 0) & (tgt < BYTE_VOCAB)
+            tgt = torch.where(valid_tgt, tgt, tgt.new_full((), -100))
+        n_valid = valid_tgt.sum().clamp(min=1).float()
+        logits = softcap(self.mtp_heads(z_inner[0, :-1]).float()).view(M - 1, K, BYTE_VOCAB)
+        nll = F.cross_entropy(logits.reshape(-1, BYTE_VOCAB), tgt.reshape(-1), reduction="sum", ignore_index=-100)
+        return nll / n_valid
 
     def _run_stage(
         self,
@@ -1162,6 +1367,7 @@ class HNet3(nn.Module):
         cu_seqlens_cpu: Tensor | None = None,
         pos_in_doc: Tensor | None = None,
         doc_id_packed: Tensor | None = None,
+        cu_seqlens_i32: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None]:
         stage = self.stages[s]
         B, L, _ = x.shape
@@ -1172,8 +1378,14 @@ class HNet3(nn.Module):
             enc_global = None
         else:
             enc_local = build_doc_block_mask(doc_id_packed, window=stage.encoder.window) if stage.encoder.windowed else None
-            enc_global = build_doc_block_mask(doc_id_packed) if stage.encoder.has_global else None
-        h = self.part(("encoder", s), L, stage.encoder)(x, enc_local, enc_global, cu_seqlens, cu_seqlens_cpu, pos_in_doc)
+            enc_global = (
+                build_doc_block_mask(doc_id_packed)
+                if (stage.encoder.has_global and not (stage.encoder.use_fa4 and x.is_cuda))
+                else None
+            )
+        h = self.part(("encoder", s), L, stage.encoder)(
+            x, enc_local, enc_global, cu_seqlens, cu_seqlens_cpu, pos_in_doc, cu_seqlens_i32
+        )
 
         # 2. Non-lazy UnaryDeltaRouter (+ optional annealed entropy prior on Stage 0)
         logits = self.part(("router", s), L, stage.router)(h, doc_starts)
@@ -1224,8 +1436,9 @@ class HNet3(nn.Module):
         selected = selected * layout.valid_slot[None, :, None].type_as(selected)
         lifted = self.part(("lift", s), layout.capacity, stage.lift)(selected)
 
-        # Optional chunk-anchored lexical word memory (into trunk) & prefix ids (for readout)
+        # Optional chunk-anchored lexical word memory (into trunk) & prefix/prev ids (for readout)
         prefix_ids: Tensor | None = None
+        prev_ids: Tensor | None = None
         if s == 0 and (self.chunk_memory is not None or self.chunk_trie is not None):
             with torch.no_grad():
                 seg_ends = ends | (inputs == BYTE_EOT)
@@ -1235,6 +1448,12 @@ class HNet3(nn.Module):
                 lifted = self.part(("chunk_memory",), layout.capacity, self.chunk_memory)(lifted, chunk_ids)
             if self.chunk_trie is not None:
                 prefix_ids = torch.where(seg_ends, strings.new_zeros(()), hash_bucket(strings, self.chunk_trie.bits))
+                if self.chunk_trie.prev_out is not None:
+                    prev_ids = torch.where(
+                        seg_ends & (inputs != BYTE_EOT),
+                        hash_bucket(strings, self.chunk_trie.prev_bits),
+                        strings.new_zeros(()),
+                    )
 
         # 6. Inner stage or Main trunk on packed (1, M_cap, D_inner)
         if s + 1 < len(self.stages):
@@ -1252,20 +1471,39 @@ class HNet3(nn.Module):
                 cu_seqlens_cpu=layout.cu_seqlens_cpu,
                 pos_in_doc=layout.pos_in_doc,
                 doc_id_packed=layout.chunk_doc_id,
+                cu_seqlens_i32=layout.cu_seqlens_i32,
             )
             aux = aux + inner_aux
         else:
-            main_local = build_doc_block_mask(layout.chunk_doc_id, window=self.main.window) if self.main.windowed else None
-            main_global = build_doc_block_mask(layout.chunk_doc_id) if self.main.has_global else None
-            z_inner = self.part(("main",), layout.capacity, self.main)(
-                lifted, main_local, main_global, layout.cu_seqlens, layout.cu_seqlens_cpu, layout.pos_in_doc
+            use_fa4 = self.main.use_fa4 and lifted.is_cuda
+            main_local = (
+                build_doc_block_mask(layout.chunk_doc_id, window=self.main.window)
+                if (self.main.windowed and not use_fa4)
+                else None
             )
+            main_global = (
+                build_doc_block_mask(layout.chunk_doc_id)
+                if (self.main.has_global and not use_fa4)
+                else None
+            )
+            z_inner = self.part(("main",), layout.capacity, self.main)(
+                lifted,
+                main_local,
+                main_global,
+                layout.cu_seqlens,
+                layout.cu_seqlens_cpu,
+                layout.pos_in_doc,
+                layout.cu_seqlens_i32,
+            )
+            if self.training and self.mtp_heads is not None and self.config.mtp_weight > 0 and s == 0 and not ablate_global:
+                aux = aux + self.config.mtp_weight * self._next_chunk_mtp_loss(z_inner, layout, inputs, valid)
 
         if ablate_global and s == 0:
             z_inner = torch.zeros_like(z_inner)
 
         # 7. Segment-reset Dechunk EMA + Unpack back to (B, L, D_inner)
-        p_flat = p.flatten()
+        ema_p = torch.sigmoid(stage.ema_gate(h).float().squeeze(-1)) if stage.ema_gate is not None else p
+        p_flat = ema_p.flatten()
         weight = torch.where(layout.valid_slot, p_flat[layout.end_pos], p_flat.new_ones(layout.capacity)).unsqueeze(0)
         z_ema = packed_ema_chunks(z_inner, weight, layout.is_seg_start, stage.start)
         table = torch.cat([stage.start.type_as(z_ema).view(1, 1, -1), z_ema], dim=1).squeeze(0)
@@ -1305,7 +1543,7 @@ class HNet3(nn.Module):
                 doc_starts=doc_starts,
             ),
         )
-        return out, aux, ((routed, prefix_ids) if s == 0 else None)
+        return out, aux, ((routed, prefix_ids, prev_ids) if s == 0 else None)
 
     def forward(
         self,
@@ -1331,8 +1569,8 @@ class HNet3(nn.Module):
         out, aux, readout_ctx = self._run_stage(
             0, x, valid, doc_starts, inputs, T, B, ablate_global, boundaries
         )
-        routed_inner, prefix_ids = readout_ctx
-        nll = self.part(("readout",), T, self.readout)(out, targets, routed_inner, inputs, prefix_ids, raw_hashes)
+        routed_inner, prefix_ids, prev_ids = readout_ctx
+        nll = self.part(("readout",), T, self.readout)(out, targets, routed_inner, inputs, prefix_ids, raw_hashes, prev_ids)
         self.last_stats = self.stats(aux) if self.collect_stats else {}
         return nll, aux * valid.float()
 
@@ -1373,12 +1611,12 @@ class HNet3(nn.Module):
                 doc_starts[:, 1:] = (inputs[:, :-1] == BYTE_EOT) & (inputs[:, 1:] != BYTE_EOT)
             x = self.embed(inputs)
             out, _, readout_ctx = self._run_stage(0, x, torch.ones_like(inputs, dtype=torch.bool), doc_starts, inputs, T, B, False, None)
-            routed_inner, prefix_ids = readout_ctx
+            routed_inner, prefix_ids, prev_ids = readout_ctx
             logits = self.head(out)
             if self.trie_readout is not None and routed_inner is not None:
                 logits = logits + self.trie_readout(routed_inner, inputs)
             if self.chunk_trie is not None and routed_inner is not None and prefix_ids is not None:
-                logits = logits + self.chunk_trie(routed_inner, prefix_ids)
+                logits = logits + self.chunk_trie(routed_inner, prefix_ids, prev_ids)
             return softcap(logits.float())
         # Explicit byte-by-byte streaming state for attention-only contract verification
         stage = self.stages[0]
@@ -1433,7 +1671,7 @@ class HNet3(nn.Module):
                 chunk_hist[b_idx].append(lifted_b)
                 seq_b = torch.cat(chunk_hist[b_idx], dim=1)  # (1, k, dm)
                 z_b = self.main(seq_b)[0, -1].float()
-                pb = pt[b_idx]
+                pb = torch.sigmoid(stage.ema_gate(ht[b_idx : b_idx + 1]).float()).squeeze() if stage.ema_gate is not None else pt[b_idx]
                 z_bar[b_idx] = pb * z_b + (1.0 - pb) * z_bar[b_idx]
             routed_steps.append(stage.route_norm(z_bar.type_as(ht)))
             h_prev = ht.float()
@@ -1493,18 +1731,28 @@ class HNet3(nn.Module):
         for s, stage in enumerate(self.stages):
             own = sum(
                 p.numel()
-                for m in (stage.router, stage.pool, stage.skip_proj, stage.entropy_head)
+                for m in (stage.router, stage.ema_gate, stage.pool, stage.skip_proj, stage.entropy_head)
                 if m is not None
                 for p in m.parameters()
                 if p.ndim == 2
             )
             costs[f"stage{s}"] = stack_cost(stage.encoder) + stack_cost(stage.decoder) + 6 * own
         costs["stage0"] += 6 * self.head.weight.numel()
+        if self.embed.ngram_proj is not None:
+            costs["stage0"] += 6 * self.embed.ngram_proj.weight.numel()
         if self.trie_readout is not None:
             costs["stage0"] += 6 * self.trie_readout.head.weight.numel()
+            if self.trie_readout.prefix_proj is not None:
+                costs["stage0"] += 6 * self.trie_readout.prefix_proj.weight.numel()
         if self.chunk_trie is not None:
             costs["stage0"] += 6 * self.chunk_trie.head.weight.numel()
+            if self.chunk_trie.prefix_proj is not None:
+                costs["stage0"] += 6 * self.chunk_trie.prefix_proj.weight.numel()
+            if self.chunk_trie.prev_proj is not None:
+                costs["stage0"] += 6 * self.chunk_trie.prev_proj.weight.numel()
         costs["main"] = stack_cost(self.main)
+        if self.chunk_memory is not None and self.chunk_memory.proj is not None:
+            costs["main"] += 6 * self.chunk_memory.proj.weight.numel()
         keys = [f"stage{s}" for s in range(1, len(self.stages))] + ["main"]
         for key, stage in zip(keys, self.stages):
             costs[key] += 6 * stage.lift.proj.weight.numel()
@@ -1537,20 +1785,38 @@ def initialize(model: HNet3, seed: int) -> None:
     if model.embed.ngram_embed is not None:
         model.embed.ngram_embed.weight.normal_()
         model.embed.ngram_gain.zero_()
+    if model.embed.ngram_proj is not None:
+        normal_init(model.embed.ngram_proj.weight)
     zero_init(model.head)
+    if model.mtp_heads is not None:
+        zero_init(model.mtp_heads)
     if model.trie_readout is not None:
         model.trie_readout.prefix_embed.weight.normal_()
+        if model.trie_readout.prefix_proj is not None:
+            normal_init(model.trie_readout.prefix_proj.weight)
         model.trie_readout.prefix_gain.fill_(0.1)
         zero_init(model.trie_readout.head)
     if model.chunk_memory is not None:
         model.chunk_memory.embed.weight.normal_()
+        if model.chunk_memory.proj is not None:
+            normal_init(model.chunk_memory.proj.weight)
         model.chunk_memory.gain.zero_()
     if model.chunk_trie is not None:
         model.chunk_trie.prefix_out.weight.normal_()
+        if model.chunk_trie.prefix_proj is not None:
+            normal_init(model.chunk_trie.prefix_proj.weight)
+        if model.chunk_trie.prev_out is not None:
+            model.chunk_trie.prev_out.weight.normal_()
+            model.chunk_trie.prev_out.weight[0].zero_()
+        if model.chunk_trie.prev_proj is not None:
+            normal_init(model.chunk_trie.prev_proj.weight)
         model.chunk_trie.prefix_gain.fill_(0.1)
         zero_init(model.chunk_trie.head)
     for stage in model.stages:
         stage.router.reset()
+        if stage.ema_gate is not None:
+            zero_init(stage.ema_gate)
+            stage.ema_gate.bias.fill_(2.0)  # sigmoid(2.0)=0.88 smooth start near p_given_end
         if stage.entropy_head is not None:
             normal_init(stage.entropy_head.hidden.weight)
             stage.entropy_head.hidden.bias.zero_()
@@ -1583,17 +1849,23 @@ def lookup_tables(model: HNet3) -> list[nn.Parameter]:
         tables.append(model.chunk_memory.embed.weight)
     if model.chunk_trie is not None:
         tables.append(model.chunk_trie.prefix_out.weight)
+        if model.chunk_trie.prev_out is not None:
+            tables.append(model.chunk_trie.prev_out.weight)
     return tables
 
 
 def direct_outputs(model: HNet3) -> list[nn.Parameter]:
     outputs = [model.head.weight]
+    if model.mtp_heads is not None:
+        outputs.append(model.mtp_heads.weight)
     if model.trie_readout is not None:
         outputs.append(model.trie_readout.head.weight)
     if model.chunk_trie is not None:
         outputs.append(model.chunk_trie.head.weight)
     for stage in model.stages:
         outputs += [p for p in stage.router.parameters() if p.ndim == 2]
+        if stage.ema_gate is not None:
+            outputs.append(stage.ema_gate.weight)
         outputs.append(stage.pool.salience.weight)
         if stage.entropy_head is not None:
             outputs += [p for p in stage.entropy_head.parameters() if p.ndim == 2]
