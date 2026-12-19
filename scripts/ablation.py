@@ -8,7 +8,8 @@ Usage:
     python3 -m scripts.ablation --steps 1000                 # Run baseline to 1000 steps
     python3 -m scripts.ablation --sweep lr                   # Sweep learning rates
     python3 -m scripts.ablation --compare                    # Compare past runs
-    python3 -m scripts.ablation --script ablations/sota_train_gpt.py --name sota_2k
+    python3 -m scripts.ablation --script train_gpt.py --name baseline_2k
+    # Historical Parameter Golf scripts under ablations/ were archived at tag pre-cleanup-20261218.
 
 Runs of at least 2,000 steps use the trusted 1,200-step warmdown by default;
 short checkpoint runs stay at a flat learning rate. Override either behavior
