@@ -6,10 +6,12 @@ experiments that produced them, so they are not migrated to `pretraining/engine`
 Copy one to change it, or start a new family on the engine.
 
 - `kda` (active): GPT-2 padded vocabulary with Kimi Delta Attention mixers. The
-  canonical base is
-  `logs/nanogpt_gpt2_kda8_kkkdkkkd_triton_mbs32_optimized_2k_final_model.pt`, with
-  architecture string `nanogpt_mini_gpt2vocab_kda_kkkdkkkd_mixers_v3`, and every
-  post-training run descends from it. `CLAUDE.md` records the current lineage.
+  historical base checkpoint path is
+  `logs/nanogpt_gpt2_kda8_kkkdkkkd_triton_mbs32_optimized_2k_final_model.pt`
+  (deleted locally in the 2026-11-29 disk cleanup; see
+  `archive/cleanup_logs/disk_cleanup_20261129.log`), with architecture string
+  `nanogpt_mini_gpt2vocab_kda_kkkdkkkd_mixers_v3`. `CLAUDE.md` records the
+  current post-training base (`kda8_sft_omi2_drills_e1/sft_final_model.pt`).
 - `nano` (historical): dense and tied-dot backbones. Post-training reads these
   through `postraining.vapo.model.nano`.
 

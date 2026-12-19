@@ -125,10 +125,18 @@ FAMILIES: dict[str, Family] = {
             key="fresh_lejepa",
             status="historical",
             summary="Fresh LeJEPA token architectures and their energy-readout heads",
-            doc="pretraining/README.md",
+            doc="pretraining/fresh_lejepa/FAMILY.md",
             atom="custom",
             trainers=("pretraining/fresh_lejepa/fresh_lejepa_train.py",),
             architecture_rules=(("fresh_lejepa", ""), ("energy_readout_lejepa", "")),
+        ),
+        Family(
+            key="byte_diffusion",
+            status="historical",
+            summary="Byte-native discrete diffusion and Byte-Duo experiments",
+            doc="pretraining/byte_diffusion/FAMILY.md",
+            atom="byte",
+            trainers=("pretraining/byte_diffusion/training.py",),
         ),
     )
 }

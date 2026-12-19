@@ -1190,20 +1190,8 @@ Run every GPU workload through `mlq`. Before a new training campaign, run the
 frozen-policy learnability gate:
 
 ```bash
-.venv/bin/python -m postraining.prepare_sft6_bare
-
-mlq submit \
-  --name sft6_bare_a1swap10k_e3 \
-  --cwd "$PWD" \
-  --max-parallel-runs 1 \
-  -- \
-  .venv/bin/python -m postraining.sft_trace_train \
-    --name sft6_bare_a1swap10k_e3 \
-    --checkpoint logs/k3_quality_20k_ctx8k_final_model.pt \
-    --traces postraining/data/sft_traces_v6_answer_bare_a1swap10k.parquet \
-    --epochs 3 \
-    --think-tokens \
-    --answer-fence
+# Historical v6 trace lineage (`prepare_sft6_bare`) is retired and archived at tag `pre-cleanup-20261218`.
+# Do not launch new runs from retired v6 traces.
 ```
 
 The migration removes only SFT5's legacy prompt suffix. It preserves every

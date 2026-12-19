@@ -21,7 +21,9 @@ mandatory 2,000-step ablation rules do not govern post-training work.
 - Pretrained base: `logs/nanogpt_gpt2_kda8_kkkdkkkd_triton_mbs32_optimized_2k_final_model.pt`
   (val_bpb 1.1824, lowest of the KDA pretraining runs; 64.0M params, 8 layers
   x 512 dim, GPT-2 padded vocab 50304, KDA mixers on layers 0-2/4-6,
-  `train_seq_len` 1024). Post-training ran inside that 1024-token window
+  `train_seq_len` 1024). Note: the local `.pt` file was deleted in the
+  2026-11-29 disk cleanup (`archive/cleanup_logs/disk_cleanup_20261129.log`);
+  the derived SFT base below remains on disk. Post-training ran inside that 1024-token window
   until 2026-09-21, when the 5,120-token context extension below was
   authorized; layers 3 and 7 carry half-truncate RoPE computed dynamically
   from `torch.arange(T)`, so longer windows run without a code change but are
@@ -166,7 +168,8 @@ The source of truth is `postraining/math_prompt.py`.
 - Bind runs to byte-level SHA-256 hashes, prompt schemas, source IDs, split
   rules, tokenizer metadata, and parent checkpoint lineage. Resume must reject
   changed inputs or incompatible execution contracts.
-- Each run belongs in a unique `postraining/runs/<name>/` directory and should
+- Each run belongs in a unique `postraining/runs/<name>/` directory (or
+  `postraining/minicpm5_runs/<name>/` for MiniCPM5, served on port 6110) and should
   contain its manifest, source snapshot, canonical `metrics.jsonl`, sampled
   generations, TensorBoard events, and exact-resume checkpoints.
 - Compare matched frozen panels and report uncertainty. Inspect actual sampled
@@ -265,8 +268,11 @@ teacher uplift alone. Make conclusions only as strong as the measurements.
 
 ## Engineering Conventions
 
-- Keep post-training code in `postraining/`; do not modify `train_gpt.py` for
-  post-training experiments.
+- Keep post-training code in `postraining/`; do not modify `train_gpt.py` or
+  `train_gpt_mlx.py` for post-training experiments.
+- Other experimental post-training subpackages (`postraining/latent_jepa/`,
+  `postraining/answer_encoder/`) are outside `families/catalog.py`; keep their
+  status documented in `NOTES.md` and protocols under `docs/latent_jepa/`.
 - Prefer explicit schemas and invariant checks over backward-compatibility
   shims. Remove obsolete paths when their artifacts are intentionally retired.
 - Preserve unrelated uncommitted changes in the checkout. Others may be working

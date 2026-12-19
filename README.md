@@ -43,14 +43,16 @@ and retained base-model capability under matched evaluation settings.
 | [`postraining/`](postraining/README.md) | SFT, RL, verifiers, rollout engines, and evaluation; directory spelling retained for existing paths |
 | [`scripts/`](scripts/README.md) | Dataset builders, launchers, diagnostics, benchmarks, and reports |
 | [`tokenization/`](tokenization/README.md) | Tokenizer experiments |
-| [`energy_readout/`](energy_readout/), [`xlayer/`](xlayer/) | Experimental readout and cross-layer components |
-| [`shared/`](shared/) | Shared utilities |
-| [`tests/`](tests/), [`pretraining/tests/`](pretraining/tests/), [`postraining/tests/`](postraining/tests/) | Test suites |
-| [`docs/`](docs/) | Research assessments and design documentation |
-| [`NOTES.md`](NOTES.md) | Experiment history, measurements, and operational notes |
-| [`ablations/`](ablations/) | Historical ablations and Parameter Golf experiments |
+| [`energy_readout/`](energy_readout/) | Legacy energy-readout heads dynamically loaded by `postraining/model_io.py` |
+| [`sims/`](sims/) | Standalone simulations (e.g. `attention_credit/`) |
+| [`shared/`](shared/) | Shared legacy optimizer (`normuon.py`) |
+| [`tests/`](tests/), [`pretraining/tests/`](pretraining/tests/), [`postraining/tests/`](postraining/tests/) | Test suites (`pytest -m "not gpu"` for CPU-only) |
+| [`docs/`](docs/) | Research assessments, protocols (`docs/latent_jepa/`), and archived notes (`docs/archive/`) |
+| [`NOTES.md`](NOTES.md) | Active experiment history (Oct 2026+); Apr–Sep 2026 archived in [`docs/archive/notes_2026_04_to_09.md`](docs/archive/notes_2026_04_to_09.md) |
 
 `train_gpt.py` and `train_gpt_mlx.py` are preserved upstream entry points.
+Archived Parameter Golf trees (`ablations/`, `xlayer/`, `test_infer/`, and dated
+October shell wrappers) are preserved at git tag `pre-cleanup-20261218`.
 New experiments belong in their domain directories.
 
 ## Environment
@@ -89,9 +91,9 @@ shared GPU and priority 1 for user-directed work. For example, a historical
 baseline comparison with an explicit budget is:
 
 ```bash
-mlq submit --name baseline_1k --cwd "$PWD" \
-  --max-parallel-runs 1 --priority 1 -- \
-  "$PWD/.venv/bin/python" scripts/ablation.py \
+.venv/bin/python scripts/snapshot_submit.py \
+  --name baseline_1k --priority 1 -- \
+  .venv/bin/python -m scripts.ablation \
     --steps 1000 --val-every 20 --name baseline_1k
 ```
 
@@ -108,10 +110,12 @@ evaluation protocol, and output directory before submitting a job.
 | --- | --- | --- |
 | Pretraining | `ablation_results/<run_name>/metrics.jsonl` and `result.json` | `tb_logs/<run_name>/` |
 | Post-training | `postraining/runs/<run_name>/`, including metrics, summaries, and checkpoints | `postraining/runs/<run_name>/tensorboard/` |
+| MiniCPM5 post-training | `postraining/minicpm5_runs/<run_name>/`, including metrics, summaries, and checkpoints | `postraining/minicpm5_runs/<run_name>/tensorboard/` |
 
 The local dashboards retain their historical service names:
-`parameter-golf` on port 6101 for pretraining and
-`parameter-golf-postraining` on port 6106 for post-training. Keep their event
+`parameter-golf` on port 6101 for pretraining,
+`parameter-golf-postraining` on port 6106 for post-training, and
+`parameter-golf-minicpm5` on port 6110 (on demand) for MiniCPM5. Keep their event
 trees separate. Checkpoints and manifests bind runs to their data, model,
 and prompt contracts; review those contracts before resuming or comparing
 runs. See the domain guides for exact requirements and artifact locations.
