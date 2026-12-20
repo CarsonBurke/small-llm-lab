@@ -423,7 +423,7 @@ G1_HYBRID_DUALPKM = replace(
 
 G1_HYBRID_DUALPKM_V5_VOI_010 = replace(
     G1_HYBRID_DUALPKM,
-    trie_order_buckets=(257, 7_168, 6_912, 6_912, 6_912),  # trim 768 rows so +0.13M VoIHead stays <=63.6M
+    trie_order_buckets=(257, 7_168, 6_912, 6_912, 6_912),  # trim 768 rows so +0.13M VoIHead stays <=63.69M
     decouple_pool_gate=True,
     decouple_ema_gate=True,
     voi_mode="regress",
@@ -434,6 +434,17 @@ G1_HYBRID_DUALPKM_V5_VOI_010 = replace(
     voi_probe_rows=1,
     voi_probe_every=2,
     voi_warmup_frac=0.15,
+)
+
+# Grand synthesis (v7 Dual 4-head PKM + v6_noshift unbiased MSE/real_dt/H=256 VoIRegressor):
+G1_HYBRID_DUALPKM_V6_NOSHIFT_010 = replace(
+    G1_HYBRID_DUALPKM_V5_VOI_010,
+    voi_loss="mse",
+    voi_real_dt=True,
+    voi_shift_prob=0.0,
+    voi_clip=30.0,
+    voi_horizon=256,
+    voi_spacing=320,
 )
 
 VARIANTS: dict[str, HNet3Config] = {
@@ -476,6 +487,7 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_mhpkm": G1_HYBRID_MHPKM,
     "g1_hybrid_dualpkm": G1_HYBRID_DUALPKM,
     "g1_hybrid_dualpkm_v5_voi_010": G1_HYBRID_DUALPKM_V5_VOI_010,
+    "g1_hybrid_dualpkm_v6_noshift_010": G1_HYBRID_DUALPKM_V6_NOSHIFT_010,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),
