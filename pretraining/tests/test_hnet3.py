@@ -372,6 +372,80 @@ def test_pkm_and_counterfactual_voi_routing():
     assert shares["router_grad_comp_share"] >= 0.0 and torch.isfinite(torch.tensor(shares["router_grad_comp_share"]))
 
 
+def test_v5_3way_decoupling_and_voi_regressor():
+    from pretraining.hnet3.voi import compute_causal_dt, sample_disjoint_probes
+    from pretraining.hnet3.family import router_gradient_shares
+
+    # 1. compute_causal_dt: exact distance since last mark or doc_start.
+    marks = torch.tensor([[False, False, True, False, False, False]])
+    ds = torch.tensor([[True, False, False, False, True, False]])
+    dt = compute_causal_dt(marks, ds)
+    torch.testing.assert_close(dt, torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0, 1.0]]))
+
+    # 2. sample_disjoint_probes: strictly disjoint windows >= H + 1 apart, finite & valid.
+    torch.manual_seed(7)
+    ends = torch.rand(3, 512) < 0.25
+    valid = torch.ones(3, 512, dtype=torch.bool)
+    b_i, t_i, is_f = sample_disjoint_probes(ends, valid, horizon=32, spacing=128, pre_window=16)
+    assert b_i.numel() > 0 and bool(valid[b_i, t_i].all())
+    torch.testing.assert_close(ends[b_i, t_i], is_f)
+    for b in range(3):
+        ts = t_i[b_i == b].sort().values
+        if ts.numel() >= 2:
+            assert int((ts[1:] - ts[:-1]).min().item()) >= 49  # >= H + pre_w + 1
+
+    # 3. Full 3-way decoupled model + shadow warmup + post-warmup VoI trigger (comp=0!).
+    cfg = _small_attn_config(
+        pkm_n_sub=16,
+        pkm_key_dim=16,
+        pkm_val_dim=32,
+        pkm_top_k=4,
+        decouple_pool_gate=True,
+        decouple_ema_gate=True,
+        voi_mode="regress",
+        voi_weight=1.0,
+        voi_lambda=0.50,
+        voi_horizon=8,
+        voi_spacing=24,
+        voi_probe_rows=1,
+        voi_probe_every=1,
+        voi_warmup_frac=0.15,
+    )
+    model = _live_model(cfg)
+    x = torch.randint(0, 256, (2, 64))
+    x[0, 32] = 256  # EOT doc boundary
+    y = torch.roll(x, -1, 1)
+
+    # Warmup (progress=0.05 < 0.15): shadow-trains voi_head, deadband active, pool_gate & ema_gate live.
+    model.train()
+    model.set_progress(0.05)
+    nll, aux = model(x, y)
+    assert torch.isfinite(nll).all() and torch.isfinite(aux).all()
+    (nll.mean() + aux.mean()).backward()
+    assert model.stages[0].pool_gate.weight.grad is not None
+    assert model.stages[0].ema_gate.weight.grad is not None
+    assert model.stages[0].voi_head.out.weight.grad is not None
+    assert "voi_mae" in model.last_stats and torch.isfinite(model.last_stats["voi_mae"])
+    # Post-warmup (progress=0.50 >= 0.15): trigger comes purely from voi_head > voi_lambda, comp=0!
+    model.zero_grad(set_to_none=True)
+    model.set_progress(0.50)
+    with torch.no_grad():
+        model.stages[0].voi_head.out.bias.fill_(0.8)  # > 0.50 -> fires
+    nll2, aux2 = model(x, y)
+    assert torch.isfinite(nll2).all() and torch.isfinite(aux2).all()
+    shares = router_gradient_shares(model, x, y)
+    assert shares["router_grad_pool_share"] == 0.0 and shares["router_grad_ema_share"] == 0.0
+    assert shares["router_grad_comp_share"] == 0.0
+    # Eval must skip probes completely (0 aux loss) and remain strictly causal!
+    model.eval()
+    base, aux_ev = model(x, y)
+    assert aux_ev.abs().max().item() == 0.0
+    x2 = x.clone()
+    x2[:, 40:] = torch.randint(0, 256, x2[:, 40:].shape)
+    other, _ = model(x2, y)
+    torch.testing.assert_close(other[:, :40], base[:, :40], atol=1e-5, rtol=1e-5)
+
+
 def test_step_batch_matches_full_forward_exactly():
     torch.manual_seed(1)
     model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))

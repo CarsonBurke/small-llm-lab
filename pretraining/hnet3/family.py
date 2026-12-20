@@ -109,8 +109,24 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                 or (model.config.ratio_mode == "rd_after_warmup" and model._train_progress >= model.config.rd_warmup_frac)
             )
             comp = (comp_raw if pure_rd else model.config.ratio_weight * comp_raw) * valid.float().sum()
-            ends = (p.detach() > 0.5) & ((p.detach() > 0.5).long().cumsum(1) <= model.stage_slots(0, T))
-            pooled = stage.pool(h, p_pool, doc_starts)
+            voi_use_head = (
+                model.config.voi_mode == "regress"
+                and stage.voi_head is not None
+                and (model._train_progress >= model.config.voi_warmup_frac or bool(model.voi_active_flag.item()))
+            )
+            if voi_use_head:
+                from pretraining.hnet3.voi import compute_causal_dt
+                pool_d = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)).detach() if stage.pool_gate is not None else p.detach()
+                prev_m = torch.zeros_like(doc_starts)
+                if T > 1:
+                    prev_m[:, 1:] = pool_d[:, :-1] > 0.5
+                dt_s = compute_causal_dt(prev_m, doc_starts) if stage.pool_gate is not None else None
+                nat = stage.voi_head(h, doc_starts, dt_s).detach() > model.config.voi_lambda
+                ends = nat & (nat.long().cumsum(1) <= model.stage_slots(0, T))
+            else:
+                ends = (p.detach() > 0.5) & ((p.detach() > 0.5).long().cumsum(1) <= model.stage_slots(0, T))
+            pool_in = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)) if stage.pool_gate is not None else p_pool
+            pooled = stage.pool(h, pool_in, doc_starts)
             layout = pack_chunks(ends, doc_starts, B * model.stage_slots(0, T))
             selected = pooled.flatten(0, 1)[layout.end_pos].unsqueeze(0) * layout.valid_slot[None, :, None].type_as(pooled)
             lifted = stage.lift(selected)
@@ -154,12 +170,15 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             out = stage.decoder(h + stage.skip_proj(h), routed, model.window_mask_for(stage.decoder, T, x.device))
             nll = model.readout(out, targets, routed, inputs, prefix_ids, None, prev_ids).sum()
 
-        if stage.ema_gate is not None:
-            dp_pool, = torch.autograd.grad(nll, (p_pool,), retain_graph=True)
-            dp_ema = torch.zeros_like(dp_pool)
+        if stage.pool_gate is not None:
+            dp_pool = torch.zeros_like(p_pool)
         else:
-            dp_pool, dp_ema = torch.autograd.grad(nll, (p_pool, p_ema), retain_graph=True)
-        if model.config.voi_weight > 0 and model.nextlat_head is not None and layout.capacity >= 3:
+            dp_pool, = torch.autograd.grad(nll, (p_pool,), retain_graph=True)
+        if stage.ema_gate is not None:
+            dp_ema = torch.zeros_like(p_ema)
+        else:
+            dp_ema, = torch.autograd.grad(nll, (p_ema,), retain_graph=True)
+        if model.config.voi_weight > 0 and model.config.voi_mode in ("none", "nextlat") and model.nextlat_head is not None and layout.capacity >= 3:
             with torch.no_grad():
                 flat_in = inputs.flatten()
                 flat_v = valid.flatten()
@@ -181,7 +200,10 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                 tau = tau_raw.clamp(0.0, model.config.voi_tau_cap)
                 waste = active * F.relu(tau - voi) * (has_next & torch.isfinite(voi)).float()
             comp = comp + model.config.voi_weight * (waste * p_comp.flatten()[layout.end_pos[1:]].float()).sum()
-        dp_comp, = torch.autograd.grad(comp, (p_comp,), retain_graph=True)
+        if model.config.voi_mode == "regress" and model._train_progress >= model.config.voi_warmup_frac:
+            dp_comp = torch.zeros_like(p_comp)
+        else:
+            dp_comp, = torch.autograd.grad(comp, (p_comp,), retain_graph=True)
 
         g_pool = flat_grad((p * dp_pool.detach()).sum())
         g_ema = flat_grad((p * dp_ema.detach()).sum())

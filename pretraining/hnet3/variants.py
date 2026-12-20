@@ -330,10 +330,49 @@ G1_HYBRID_V4_VOI = replace(
     ratio_mode="lagrangian",
     rate_lambda=0.0,  # ZERO equality target, ZERO deadband, ZERO scalar tax lambda!
     ratio_weight=0.0,
+    voi_mode="nextlat",
     voi_weight=0.60,  # Per-byte units (nats/byte): self-gated wakeup when voi_tau > 0.05!
     voi_quantile=0.50,
     voi_tau_cap=0.25,  # Prevents moving-quantile ratchet; zero tax on any chunk delivering >=0.25 nats
 )
+
+# v5 Architecture (grounded directly in 44010/44011/44021/44035 ground-truth audits!):
+# - Combines our two verified winners: 65,536-slot PKM (code=0.839, math=0.805, -1.53 GiB)
+#   + target-free Homotopy RD (rd_after_warmup, 0 NaNs, cos > 0).
+# - 3-way decoupling: separates rotary pool forget gate (r_t), EMA write gate (alpha_t),
+#   and pure binary compute trigger (e_t) to eliminate pool/EMA conflict & p_end drooping.
+# - Rank #1 VoIRegressor: predicts exact H=64 full-pipeline counterfactual VoI (19-93x bf16 SNR
+#   in 44035!) with AdamW-benign Huber loss in shadow mode during warmup, then switches to
+#   pure Bayes-optimal threshold trigger e_t = (V_phi(s_t) > voi_lambda) with comp=0 forever!
+G1_HYBRID_PKM_RD_L03 = replace(
+    G1_HYBRID_PKM,
+    ratio_mode="rd_after_warmup",
+    rate_lambda=0.03,
+    rd_warmup_frac=0.15,
+    rd_ramp_frac=0.10,
+)
+
+G1_HYBRID_PKM_3WAY_RD_L03 = replace(
+    G1_HYBRID_PKM_RD_L03,
+    decouple_pool_gate=True,
+    decouple_ema_gate=True,
+)
+
+_V5_VOI_BASE = replace(
+    G1_HYBRID_PKM,
+    trie_order_buckets=(257, 7_168, 6_912, 6_912, 6_912),  # trim 768 rows so +0.13M VoIHead stays <=63.6M
+    decouple_pool_gate=True,
+    decouple_ema_gate=True,
+    voi_mode="regress",
+    voi_weight=1.0,
+    voi_horizon=64,
+    voi_spacing=256,
+    voi_probe_rows=1,
+    voi_probe_every=2,
+    voi_warmup_frac=0.15,
+)
+G1_HYBRID_PKM_V5_VOI_05 = replace(_V5_VOI_BASE, voi_lambda=0.50)
+G1_HYBRID_PKM_V5_VOI_10 = replace(_V5_VOI_BASE, voi_lambda=1.00)
 
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
@@ -361,6 +400,10 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_pkm": G1_HYBRID_PKM,
     "g1_hybrid_pkm_nl06": G1_HYBRID_PKM_NL06,
     "g1_hybrid_v4_voi": G1_HYBRID_V4_VOI,
+    "g1_hybrid_pkm_rd_l03": G1_HYBRID_PKM_RD_L03,
+    "g1_hybrid_pkm_3way_rd_l03": G1_HYBRID_PKM_3WAY_RD_L03,
+    "g1_hybrid_pkm_v5_voi_05": G1_HYBRID_PKM_V5_VOI_05,
+    "g1_hybrid_pkm_v5_voi_10": G1_HYBRID_PKM_V5_VOI_10,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

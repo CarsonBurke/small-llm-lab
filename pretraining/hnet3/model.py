@@ -51,6 +51,7 @@ from pretraining.engine.layers import (
 )
 from pretraining.hnet3.memory import ProductKeyMemory
 from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs, segment_reset_ema
+from pretraining.hnet3.voi import VoIRegressor, compute_causal_dt, sample_disjoint_probes
 from pretraining.nextlat import NextLatDynamicsModel
 
 # 256 UTF-8 bytes + EOT (256) + 7 reserved control/alignment slots (257..263)
@@ -61,6 +62,7 @@ CONFIDENCES = ("none", "ste", "direct")
 LR_MODES = ("uniform", "batch_only")
 ATTN_BACKENDS = ("flex", "fa4")
 RATIO_MODES = ("deadband", "lagrangian", "cap", "rd_ramp", "rd_after_warmup")
+VOI_MODES = ("none", "nextlat", "regress")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
 RECOMPILE_LIMIT = 4096
@@ -178,6 +180,8 @@ class HNet3Config:
     prev_chunk_dim: int = 0
     # Decoupled Dechunk EMA overwrite gate (removes pool vs EMA router gradient conflict).
     decouple_ema_gate: bool = False
+    # Decoupled continuous rotary pool forget gate (r_t) from the binary compute trigger (e_t).
+    decouple_pool_gate: bool = False
     # Training-only Next-Chunk Multi-Byte MTP directly on main trunk z_k (0 inference FLOPs).
     mtp_bytes: int = 0
     mtp_weight: float = 0.25
@@ -188,12 +192,21 @@ class HNet3Config:
     nextlat_proj_factor: float = 0.25
     nextlat_kl_weight: float = 1.0
     nextlat_cos_weight: float = 0.5
-    # Counterfactual Value-of-Information (VoI) routing (reuses nextlat_head, 0 extra params):
-    # penalizes p_{k+1} * relu(tau - voi_{k+1}) where voi = NLL_skip - NLL_update.
-    # Zero penalty on high-value chunks (voi > tau); zero step-0 collapse (voi=tau=0).
+    # Counterfactual Value-of-Information (VoI) routing:
+    # - "nextlat": legacy 1-byte proxy via nextlat_head (voi_weight, voi_quantile, voi_tau_cap)
+    # - "regress": Rank #1 calibrated VoIRegressor predicting exact H-byte full-pipeline
+    #   counterfactual VoI (nats/chunk), shadow-trained during voi_warmup_frac then used as
+    #   pure threshold trigger e_t = (V_phi(s_t) > voi_lambda) with comp=0 forever!
+    voi_mode: str = "none"
     voi_weight: float = 0.0
     voi_quantile: float = 0.5
     voi_tau_cap: float = 0.25
+    voi_lambda: float = 0.5
+    voi_horizon: int = 64
+    voi_spacing: int = 256
+    voi_probe_rows: int = 1
+    voi_probe_every: int = 2
+    voi_warmup_frac: float = 0.15
     # Content-addressed Product-Key Memory (PKM) on main trunk z_k (replaces hash-only recall):
     pkm_n_sub: int = 0
     pkm_key_dim: int = 64
@@ -231,10 +244,18 @@ class HNet3Config:
             raise ValueError("nextlat weights must be non-negative")
         if self.nextlat_weight > 0 and len(self.stages) > 1:
             raise ValueError("nextlat_weight > 0 is currently supported only for 1-stage models")
+        if self.voi_mode not in VOI_MODES:
+            raise ValueError(f"voi_mode must be one of {VOI_MODES}, got {self.voi_mode!r}")
         if self.voi_weight < 0 or not 0.0 < self.voi_quantile < 1.0 or self.voi_tau_cap < 0.0:
             raise ValueError(f"invalid VoI config: voi_weight={self.voi_weight}, voi_quantile={self.voi_quantile}, voi_tau_cap={self.voi_tau_cap}")
-        if self.voi_weight > 0 and self.nextlat_weight <= 0:
+        if self.voi_weight > 0 and self.voi_mode in ("none", "nextlat") and self.nextlat_weight <= 0:
             raise ValueError("voi_weight > 0 requires nextlat_weight > 0 (reuses anchored nextlat_head)")
+        if self.voi_mode == "regress" and len(self.stages) > 1:
+            raise ValueError("voi_mode='regress' is currently supported only for 1-stage models")
+        if self.voi_horizon < 1 or self.voi_spacing < 2 or self.voi_probe_rows < 1 or self.voi_probe_every < 1:
+            raise ValueError("voi_horizon/spacing/probe_rows/probe_every must be positive")
+        if not 0.0 <= self.voi_warmup_frac <= 1.0:
+            raise ValueError("voi_warmup_frac must be in [0, 1]")
         if self.pkm_n_sub < 0:
             raise ValueError(f"pkm_n_sub must be >= 0, got {self.pkm_n_sub}")
         if not self.stages:
@@ -1126,7 +1147,9 @@ class Stage(nn.Module):
         use_fa4 = model_cfg.attn_backend == "fa4"
         self.encoder = Stack(cfg.encoder_stack, cfg.encoder, use_fa4=use_fa4)
         self.router = UnaryDeltaRouter(cfg.dim, cfg.target, model_cfg.logit_cap)
+        self.pool_gate = Linear(cfg.dim, 1) if model_cfg.decouple_pool_gate else None
         self.ema_gate = Linear(cfg.dim, 1) if model_cfg.decouple_ema_gate else None
+        self.voi_head = VoIRegressor(cfg.dim) if (is_byte_stage and model_cfg.voi_mode == "regress") else None
         self.entropy_head = EntropyPriorHead(cfg.dim) if (is_byte_stage and model_cfg.entropy_prior > 0) else None
         self.pool = RotarySoftChunkPool(cfg.dim)
         self.lift = Lift(cfg.dim, inner_dim)
@@ -1287,7 +1310,10 @@ class HNet3(nn.Module):
             if config.pkm_n_sub > 0
             else None
         )
-        self.register_buffer("voi_tau", torch.zeros(()), persistent=config.voi_weight > 0)
+        self.register_buffer("voi_tau", torch.zeros(()), persistent=(config.voi_weight > 0 and config.voi_mode in ("none", "nextlat")))
+        # Persisted phase flag so standalone eval/benchmark of a trained voi_mode="regress"
+        # checkpoint always uses voi_head > voi_lambda instead of the frozen warmup router.
+        self.register_buffer("voi_active_flag", torch.zeros((), dtype=torch.bool), persistent=(config.voi_mode == "regress"))
         self._max_ngram_order = max(config.engram_orders + config.trie_orders, default=0)
         self.powers: dict[int, Tensor] = {}
 
@@ -1301,6 +1327,9 @@ class HNet3(nn.Module):
         self._train_progress: float = 0.0
         self._gumbel_tau_cur: float = config.gumbel_tau
         self._entropy_prior_cur: float = config.entropy_prior
+        self._voi_call_idx: int = 0
+        self._voi_row_cursor: int = 0
+        self._last_voi_stats: dict[str, Tensor] = {}
 
         self.masks: dict[tuple[int, int], BlockMask | Tensor] = {}
         self.compiled: dict[object, object] = {}
@@ -1554,6 +1583,141 @@ class HNet3(nn.Module):
 
         return total
 
+    def _voi_regress_loss(
+        self,
+        inputs: Tensor,
+        targets: Tensor,
+        valid: Tensor,
+        raw_hashes: Tensor | None,
+        nll_base: Tensor,
+        voi_ctx: tuple,
+    ) -> Tensor:
+        """Train `stage.voi_head` on exact H-byte full-pipeline counterfactual probes."""
+        h, doc_starts, ends, pool_p, ema_p, v_pred = voi_ctx
+        stage = self.stages[0]
+        B, L, _ = h.shape
+        r = min(self.config.voi_probe_rows, B)
+        start_r = self._voi_row_cursor % B
+        self._voi_row_cursor = (start_r + r) % B
+        row_idx = [(start_r + i) % B for i in range(r)]
+        rs = torch.tensor(row_idx, device=h.device, dtype=torch.long)
+
+        in_p = inputs.index_select(0, rs)
+        tg_p = targets.index_select(0, rs)
+        val_p = valid.index_select(0, rs)
+        ds_p = doc_starts.index_select(0, rs)
+        ends_p = ends.index_select(0, rs)
+        h_p = h.index_select(0, rs).detach()
+        pool_p_p = pool_p.index_select(0, rs).detach()
+        ema_p_p = ema_p.index_select(0, rs).detach()
+        nll_cur_p = nll_base.index_select(0, rs).detach().float()
+        rh_p = raw_hashes.index_select(1, rs) if raw_hashes is not None else None
+
+        b_i, t_i, is_fired = sample_disjoint_probes(
+            ends_p, val_p, self.config.voi_horizon, self.config.voi_spacing, pre_window=16
+        )
+        if b_i.numel() == 0:
+            return v_pred.sum() * 0.0
+
+        # Flip all sampled disjoint positions simultaneously inside a no_grad full-pipeline pass.
+        with torch.no_grad():
+            flip_mask = torch.zeros_like(ends_p)
+            flip_mask[b_i, t_i] = True
+            ends_cf = ends_p ^ flip_mask
+            limit_cf = self.stage_slots(0, L)
+            ends_cf = ends_cf & (ends_cf.long().cumsum(1) <= limit_cf)
+            pool_cf = pool_p_p if stage.pool_gate is not None else torch.where(flip_mask, ends_cf.float(), pool_p_p)
+            ema_cf = ema_p_p if stage.ema_gate is not None else torch.where(flip_mask, ends_cf.float(), ema_p_p)
+
+            pooled_cf = stage.pool(h_p, pool_cf, ds_p)
+            layout_cf = pack_chunks(ends_cf, ds_p, r * limit_cf)
+            selected_cf = pooled_cf.flatten(0, 1)[layout_cf.end_pos].unsqueeze(0)
+            selected_cf = selected_cf * layout_cf.valid_slot[None, :, None].type_as(selected_cf)
+            lifted_cf = stage.lift(selected_cf)
+
+            prefix_ids_cf = None
+            prev_ids_cf = None
+            if self.chunk_memory is not None or self.chunk_trie is not None:
+                seg_ends_cf = ends_cf | (in_p == BYTE_EOT)
+                strings_cf = block_prefix_hash(in_p, seg_ends_cf, self.powers_for(L, in_p.device))
+                if self.chunk_memory is not None:
+                    chunk_ids_cf = self.chunk_memory.ids_from_strings(strings_cf.flatten()[layout_cf.end_pos], layout_cf.valid_slot)
+                    lifted_cf = self.chunk_memory(lifted_cf, chunk_ids_cf)
+                if self.chunk_trie is not None:
+                    prefix_ids_cf = torch.where(seg_ends_cf, strings_cf.new_zeros(()), hash_bucket(strings_cf, self.chunk_trie.bits))
+                    if self.chunk_trie.prev_out is not None:
+                        prev_ids_cf = torch.where(
+                            seg_ends_cf & (in_p != BYTE_EOT),
+                            hash_bucket(strings_cf, self.chunk_trie.prev_bits),
+                            strings_cf.new_zeros(()),
+                        )
+
+            use_fa4_cf = self.main.use_fa4 and lifted_cf.is_cuda
+            main_local = build_doc_block_mask(layout_cf.chunk_doc_id, window=self.main.window) if (self.main.windowed and not use_fa4_cf) else None
+            main_global = build_doc_block_mask(layout_cf.chunk_doc_id) if (self.main.has_global and not use_fa4_cf) else None
+            z_cf = self.main(
+                lifted_cf, main_local, main_global,
+                layout_cf.cu_seqlens, layout_cf.cu_seqlens_cpu, layout_cf.pos_in_doc, layout_cf.cu_seqlens_i32,
+            )
+            if self.pkm is not None:
+                z_cf = self.pkm(z_cf, layout_cf.valid_slot)
+            weight_cf = torch.where(layout_cf.valid_slot, ema_cf.flatten()[layout_cf.end_pos], ema_cf.new_ones(layout_cf.capacity)).unsqueeze(0)
+            z_ema_cf = packed_ema_chunks(z_cf, weight_cf, layout_cf.is_seg_start, stage.start)
+            table_cf = torch.cat([stage.start.type_as(z_ema_cf).view(1, 1, -1), z_ema_cf], dim=1).squeeze(0)
+            routed_cf = stage.route_norm(table_cf[layout_cf.route_flat].view(r, L, -1))
+            dec_in_cf = h_p + stage.skip_proj(h_p)
+            dec_local = self.window_mask_for(stage.decoder, L, h_p.device)
+            out_cf = stage.decoder(dec_in_cf, routed_cf, dec_local, None, None, None, None)
+            nll_cf = self.readout(out_cf, tg_p, routed_cf, in_p, prefix_ids_cf, rh_p, prev_ids_cf).float()
+
+            diff = torch.where(val_p, nll_cf - nll_cur_p, 0.0)
+            doc_id_p = ds_p.long().cumsum(-1)
+            H = min(self.config.voi_horizon, max(1, L - 1))
+            offs = torch.arange(H, device=h.device, dtype=torch.long)  # [0, H)
+            fut = (t_i[:, None] + offs[None, :]).clamp(max=L - 1)
+            in_bounds = (t_i[:, None] + offs[None, :]) < L
+            same_doc = (doc_id_p[b_i[:, None], fut] == doc_id_p[b_i, t_i][:, None]) & in_bounds & val_p[b_i[:, None], fut]
+            raw_sum = torch.where(same_doc, diff[b_i[:, None], fut], 0.0).sum(dim=-1)
+
+            # Pre-flip 16-byte baseline drift subtraction (cancels any tiny cross-flip main ripple).
+            pre_offs = torch.arange(1, 17, device=h.device, dtype=torch.long)
+            pre = (t_i[:, None] - pre_offs[None, :]).clamp(min=0)
+            pre_ok = (t_i[:, None] >= pre_offs[None, :]) & (doc_id_p[b_i[:, None], pre] == doc_id_p[b_i, t_i][:, None]) & val_p[b_i[:, None], pre]
+            pre_cnt = pre_ok.float().sum(dim=-1).clamp(min=1.0)
+            drift_rate = torch.where(pre_ok, diff[b_i[:, None], pre], 0.0).sum(dim=-1) / pre_cnt
+            drift_rate = torch.where(pre_ok.any(dim=-1), drift_rate, drift_rate.new_zeros(()))
+            span_len = same_doc.float().sum(dim=-1)
+
+            s_sign = torch.where(is_fired, diff.new_ones(()), -diff.new_ones(()))
+            voi_tgt = (s_sign * (raw_sum - drift_rate * span_len)).clamp(-10.0, 10.0)
+            finite_ok = torch.isfinite(voi_tgt)
+
+        v_sel = v_pred.index_select(0, rs)[b_i, t_i]
+        ok = finite_ok & torch.isfinite(v_sel)
+        if not bool(ok.any()):
+            return v_pred.sum() * 0.0
+        loss = F.smooth_l1_loss(v_sel[ok], voi_tgt[ok], beta=1.0)
+
+        with torch.no_grad():
+            vp = v_sel[ok].float()
+            vt = voi_tgt[ok].float()
+            fm = is_fired[ok]
+            vm = vp - vp.mean()
+            tm = vt - vt.mean()
+            den = vm.norm() * tm.norm()
+            corr = (vm @ tm) / den if den > 1e-8 else vp.new_zeros(())
+            self._last_voi_stats = {
+                "voi_mae": (vp - vt).abs().mean(),
+                "voi_corr": corr,
+                "voi_pre_flip_drift": drift_rate[finite_ok].abs().mean(),
+                "voi_true_fire": vt[fm].mean() if bool(fm.any()) else vt.new_zeros(()),
+                "voi_true_unfire": vt[~fm].mean() if bool((~fm).any()) else vt.new_zeros(()),
+                "voi_pred_fire": vp[fm].mean() if bool(fm.any()) else vp.new_zeros(()),
+                "voi_pred_unfire": vp[~fm].mean() if bool((~fm).any()) else vp.new_zeros(()),
+            }
+        # Normalize per valid byte (matches forward() aux * valid.float() scaling).
+        return self.config.voi_weight * loss / valid.float().sum().clamp(min=1.0) * 1024.0
+
     def _run_stage(
         self,
         s: int,
@@ -1570,7 +1734,7 @@ class HNet3(nn.Module):
         pos_in_doc: Tensor | None = None,
         doc_id_packed: Tensor | None = None,
         cu_seqlens_i32: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor | None]:
+    ) -> tuple[Tensor, Tensor, tuple | None]:
         stage = self.stages[s]
         B, L, _ = x.shape
 
@@ -1599,28 +1763,57 @@ class HNet3(nn.Module):
                 logits = logits + self._entropy_prior_cur * stage.entropy_head.prior_zscore(h)
         p = torch.sigmoid(logits)
 
-        # Compression budget loss (deadband / lagrangian / homotopy RD / cap)
-        target_s = self.effective_target(s)
-        comp = deadband_compression_loss(
-            p, valid, target_s, self.config.ratio_deadband,
-            mode=self.config.ratio_mode, rate_lambda=self.config.rate_lambda,
-            progress=self._train_progress,
-            rd_warmup_frac=self.config.rd_warmup_frac,
-            rd_ramp_frac=self.config.rd_ramp_frac,
+        # Compression budget loss (deadband / lagrangian / homotopy RD / cap).
+        # In voi_mode="regress", deadband holds trunk alive during voi_warmup_frac while
+        # V_phi trains in shadow mode; after warmup, trigger switches to V_phi > voi_lambda
+        # with comp=0 forever (zero target N, zero soft-shrinkage cheating!).
+        if self.training and s == 0 and self.config.voi_mode == "regress" and self._train_progress >= self.config.voi_warmup_frac:
+            self.voi_active_flag.fill_(True)
+        voi_use_head = (
+            s == 0
+            and not ablate_global
+            and self.config.voi_mode == "regress"
+            and stage.voi_head is not None
+            and (self._train_progress >= self.config.voi_warmup_frac or bool(self.voi_active_flag.item()))
         )
-        pure_rd = (
-            self.config.ratio_mode in ("lagrangian", "rd_ramp")
-            or (self.config.ratio_mode == "rd_after_warmup" and self._train_progress >= self.config.rd_warmup_frac)
-        )
-        aux = aux + (comp if pure_rd else self.config.ratio_weight * comp)
+        if not voi_use_head:
+            target_s = self.effective_target(s)
+            comp = deadband_compression_loss(
+                p, valid, target_s, self.config.ratio_deadband,
+                mode=self.config.ratio_mode, rate_lambda=self.config.rate_lambda,
+                progress=self._train_progress,
+                rd_warmup_frac=self.config.rd_warmup_frac,
+                rd_ramp_frac=self.config.rd_ramp_frac,
+            )
+            pure_rd = (
+                self.config.ratio_mode in ("lagrangian", "rd_ramp")
+                or (self.config.ratio_mode == "rd_after_warmup" and self._train_progress >= self.config.rd_warmup_frac)
+            )
+            aux = aux + (comp if pure_rd else self.config.ratio_weight * comp)
+
+        # Unpenalized continuous rotary pool forget gate (if decoupled from trigger)
+        pool_p = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)) if stage.pool_gate is not None else p
+
+        # Optional calibrated VoI regressor (uses dt from pool_gate so 100% parallel at train & eval!)
+        v_pred: Tensor | None = None
+        if s == 0 and stage.voi_head is not None:
+            if stage.pool_gate is not None:
+                prev_marks = torch.zeros_like(doc_starts)
+                if L > 1:
+                    prev_marks[:, 1:] = pool_p[:, :-1].detach() > 0.5
+                dt_seg = compute_causal_dt(prev_marks, doc_starts)
+            else:
+                dt_seg = None
+            v_pred = stage.voi_head(h, doc_starts, dt_seg)
 
         # Diagnostic override (random boundary counterfactual)
         if boundaries is not None and s == 0:
             p = boundaries(p)
             logits = torch.logit(p.clamp(1e-4, 1.0 - 1e-4))
-
-        # 3. Discrete boundary selection (+ optional annealed Gumbel exploration in training)
-        if self.training and self._gumbel_tau_cur > 0 and boundaries is None:
+            natural = p > 0.5
+        elif voi_use_head and v_pred is not None:
+            natural = v_pred.detach() > self.config.voi_lambda
+        elif self.training and self._gumbel_tau_cur > 0 and boundaries is None:
             u = torch.rand_like(logits).clamp(1e-5, 1.0 - 1e-5)
             logistic = torch.log(u) - torch.log1p(-u)
             natural = (logits + self._gumbel_tau_cur * logistic) > 0.0
@@ -1638,8 +1831,8 @@ class HNet3(nn.Module):
             max_total = orig_batch * self.stage_slots(s, row_length)
             ends = natural & (natural.long().cumsum(1) <= max_total)
 
-        # 4. Causal HiT Soft-Chunk Rotary Pooling (differentiable in EVERY p_t!)
-        pooled = stage.pool(h, p, doc_starts)
+        # 4. Causal HiT Soft-Chunk Rotary Pooling (differentiable in EVERY pool_p_t!)
+        pooled = stage.pool(h, pool_p, doc_starts)
 
         # 5. Pack selected chunks into flat (1, M_cap, D) with exact cu_seqlens
         layout = pack_chunks(ends, doc_starts, max_total)
@@ -1746,10 +1939,11 @@ class HNet3(nn.Module):
             dec_in, routed, dec_local, dec_global, cu_seqlens, cu_seqlens_cpu, pos_in_doc
         )
 
+        p_trace = torch.sigmoid((v_pred.detach() - self.config.voi_lambda) * 2.0) if (voi_use_head and v_pred is not None) else p.detach()
         self.last_trace.insert(
             0,
             StageTrace(
-                p=p.detach(),
+                p=p_trace,
                 ends=ends,
                 natural=natural,
                 valid=valid,
@@ -1759,7 +1953,8 @@ class HNet3(nn.Module):
                 doc_starts=doc_starts,
             ),
         )
-        return out, aux, ((routed, prefix_ids, prev_ids) if s == 0 else None)
+        voi_ctx = (h, doc_starts, ends, pool_p, ema_p, v_pred) if (s == 0 and v_pred is not None and self.training and not ablate_global) else None
+        return out, aux, ((routed, prefix_ids, prev_ids, voi_ctx) if s == 0 else None)
 
     def forward(
         self,
@@ -1785,8 +1980,12 @@ class HNet3(nn.Module):
         out, aux, readout_ctx = self._run_stage(
             0, x, valid, doc_starts, inputs, T, B, ablate_global, boundaries
         )
-        routed_inner, prefix_ids, prev_ids = readout_ctx
+        routed_inner, prefix_ids, prev_ids, voi_ctx = readout_ctx
         nll = self.part(("readout",), T, self.readout)(out, targets, routed_inner, inputs, prefix_ids, raw_hashes, prev_ids)
+        if voi_ctx is not None:
+            self._voi_call_idx += 1
+            if (self._voi_call_idx % self.config.voi_probe_every) == 0:
+                aux = aux + self._voi_regress_loss(inputs, targets, valid, raw_hashes, nll, voi_ctx)
         self.last_stats = self.stats(aux) if self.collect_stats else {}
         return nll, aux * valid.float()
 
@@ -1827,7 +2026,7 @@ class HNet3(nn.Module):
                 doc_starts[:, 1:] = (inputs[:, :-1] == BYTE_EOT) & (inputs[:, 1:] != BYTE_EOT)
             x = self.embed(inputs)
             out, _, readout_ctx = self._run_stage(0, x, torch.ones_like(inputs, dtype=torch.bool), doc_starts, inputs, T, B, False, None)
-            routed_inner, prefix_ids, prev_ids = readout_ctx
+            routed_inner, prefix_ids, prev_ids, _ = readout_ctx
             logits = self.head(out)
             if self.trie_readout is not None and routed_inner is not None:
                 logits = logits + self.trie_readout(routed_inner, inputs)
@@ -1934,8 +2133,10 @@ class HNet3(nn.Module):
         avg_main_len = self.last_trace[-1].capacity / max(B, 1)
         main = self.flop_costs["main"] + self.slot_flop_costs["main"] * avg_main_len
         stats["flops_per_byte"] = self.last_trace[0].p.new_tensor(float(flops + executed * main))
-        if self.config.voi_weight > 0:
+        if self.config.voi_weight > 0 and self.config.voi_mode in ("none", "nextlat"):
             stats["voi_tau"] = self.voi_tau.detach().float()
+        if self.config.voi_mode == "regress" and self._last_voi_stats:
+            stats |= self._last_voi_stats
         if self.pkm is not None:
             stats["pkm_gain_rms"] = self.pkm.gain.detach().float().square().mean().sqrt()
         return stats
@@ -1954,7 +2155,7 @@ class HNet3(nn.Module):
         for s, stage in enumerate(self.stages):
             own = sum(
                 p.numel()
-                for m in (stage.router, stage.ema_gate, stage.pool, stage.skip_proj, stage.entropy_head)
+                for m in (stage.router, stage.pool_gate, stage.ema_gate, stage.voi_head, stage.pool, stage.skip_proj, stage.entropy_head)
                 if m is not None
                 for p in m.parameters()
                 if p.ndim == 2
@@ -2027,6 +2228,7 @@ def initialize(model: HNet3, seed: int) -> None:
     if model.pkm is not None:
         model.pkm.reset_parameters(normal_init)
     model.voi_tau.zero_()
+    model.voi_active_flag.zero_()
     if model.trie_readout is not None:
         model.trie_readout.prefix_embed.weight.normal_()
         if model.trie_readout.prefix_proj is not None:
@@ -2051,9 +2253,14 @@ def initialize(model: HNet3, seed: int) -> None:
         zero_init(model.chunk_trie.head)
     for stage in model.stages:
         stage.router.reset()
+        if stage.pool_gate is not None:
+            zero_init(stage.pool_gate)
+            stage.pool_gate.bias.fill_(-math.log(max(stage.config.target - 1.0, 1e-3)))
         if stage.ema_gate is not None:
             zero_init(stage.ema_gate)
             stage.ema_gate.bias.fill_(2.0)  # sigmoid(2.0)=0.88 smooth start near p_given_end
+        if stage.voi_head is not None:
+            stage.voi_head.reset(init_bias=max(model.config.voi_lambda + 0.1, 0.5))
         if stage.entropy_head is not None:
             normal_init(stage.entropy_head.hidden.weight)
             stage.entropy_head.hidden.bias.zero_()
@@ -2105,8 +2312,12 @@ def direct_outputs(model: HNet3) -> list[nn.Parameter]:
         outputs.append(model.chunk_trie.head.weight)
     for stage in model.stages:
         outputs += [p for p in stage.router.parameters() if p.ndim == 2]
+        if stage.pool_gate is not None:
+            outputs.append(stage.pool_gate.weight)
         if stage.ema_gate is not None:
             outputs.append(stage.ema_gate.weight)
+        if stage.voi_head is not None:
+            outputs += [p for p in stage.voi_head.parameters() if p.ndim == 2]
         outputs.append(stage.pool.salience.weight)
         if stage.entropy_head is not None:
             outputs += [p for p in stage.entropy_head.parameters() if p.ndim == 2]
