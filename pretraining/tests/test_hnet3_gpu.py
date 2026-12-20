@@ -407,7 +407,7 @@ def test_eval_scale_segment_reset_ema_and_compiled_lookup_finite():
     torch.manual_seed(0)
     M, D = 32768, 512
     z = torch.randn(1, M, D, device="cuda", dtype=torch.bfloat16)
-    w = torch.sigmoid(torch.randn(1, M, 1, device="cuda", dtype=torch.bfloat16))
+    w = torch.sigmoid(torch.randn(1, M, device="cuda", dtype=torch.bfloat16))
     starts = torch.rand(1, M, device="cuda") < 0.02
     starts[0, 0] = True
     sv = torch.zeros(D, device="cuda", dtype=torch.bfloat16)
