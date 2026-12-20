@@ -490,6 +490,26 @@ G1_HYBRID_V8_REALLOC_TRIPKM_INFONCE = replace(
     chunk_infonce_temp=0.1,
 )
 
+# v8 synthesis targeting BOTH wins discovered in 44118 (task_benchmark) + 40-run basin scan:
+# - Every run in history with on_space > 0.30 (The |cat, = |3 -> basic_addition 84.0%) kept
+#   chunk_trie (row 0 = dedicated chunk-start readout) and/or target=3.0 (3-for-3 on_space=0.44-0.46).
+# - Replaces chunk_memory with v8 mid_pkm (4x128^2, fp32 values lr=0.20 wd=0.0, per-head Muon keys wd=0.0)
+#   so k3T1 attends over 65k learned entity slots while keeping chunk_trie's on_space basin!
+G1_HYBRID_V8_MHPKM_MID_OPT_T30 = replace(
+    G1_HYBRID_MHPKM,
+    stages=(replace(STAGE0_N4, target=3.0),),
+    pkm_placement="mid",
+    pkm_values_fp32=True,
+    pkm_opt_mode="v8",
+)
+
+# Pure control: adds target=3.0 to v8_dualpkm_mid_opt (no chunk_trie) to isolate whether
+# target=3.0 alone vs chunk_trie row-0 triggers the on_space (The |cat) basin.
+G1_HYBRID_V8_DUALPKM_MID_OPT_T30 = replace(
+    G1_HYBRID_V8_DUALPKM_MID_OPT,
+    stages=(replace(STAGE0_N4, target=3.0),),
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -535,6 +555,8 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v8_dualpkm_mid_opt_v6_noshift_010": G1_HYBRID_V8_DUALPKM_MID_OPT_V6_NOSHIFT_010,
     "g1_hybrid_v8_realloc_tripkm": G1_HYBRID_V8_REALLOC_TRIPKM,
     "g1_hybrid_v8_realloc_tripkm_infonce": G1_HYBRID_V8_REALLOC_TRIPKM_INFONCE,
+    "g1_hybrid_v8_mhpkm_mid_opt_t30": G1_HYBRID_V8_MHPKM_MID_OPT_T30,
+    "g1_hybrid_v8_dualpkm_mid_opt_t30": G1_HYBRID_V8_DUALPKM_MID_OPT_T30,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),
