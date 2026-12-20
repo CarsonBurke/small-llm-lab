@@ -1530,8 +1530,9 @@ class HNet3(nn.Module):
         # 4. Counterfactual Value-of-Information (VoI) routing:
         #    voi = NLL(next_byte_0 | z_k) - NLL(next_byte_0 | z_{k+1})
         #    Normalized per VALID BYTE (exact nats/byte units; eliminates N_bar runaway!).
-        #    Tau is capped at voi_tau_cap (prevents moving-quantile ratchet; zero tax on
-        #    any chunk delivering >= voi_tau_cap nats; zero collapse at step 0 since tau=0).
+        #    Self-gated wakeup: active=0 while median voi_tau <= 0.05 nats (zero noise
+        #    downward sign under AdamW before trunk learns!), ramping smoothly 0 -> 1 over
+        #    [0.05, 0.10] nats. Tau is capped at voi_tau_cap (no moving-quantile ratchet).
         if self.config.voi_weight > 0 and p_flat is not None and bool(has_next.any()):
             with torch.no_grad():
                 logits_skip = softcap(self.nextlat_head(z_k.detach()).float())
@@ -1543,8 +1544,10 @@ class HNet3(nn.Module):
                     q_val = torch.quantile(voi[valid_voi].float(), self.config.voi_quantile)
                     if bool(torch.isfinite(q_val)):
                         self.voi_tau.lerp_(q_val.to(self.voi_tau.dtype), 0.005)
-                tau = self.voi_tau.float().clamp(0.0, self.config.voi_tau_cap)
-                waste = F.relu(tau - voi) * valid_voi.float()
+                tau_raw = self.voi_tau.float()
+                active = ((tau_raw - 0.05) / 0.05).clamp(0.0, 1.0)
+                tau = tau_raw.clamp(0.0, self.config.voi_tau_cap)
+                waste = active * F.relu(tau - voi) * valid_voi.float()
             p_upd = p_flat[layout.end_pos[1:]]
             voi_loss = (waste * p_upd.float()).sum() / valid.float().sum().clamp(min=1.0)
             total = total + self.config.voi_weight * voi_loss

@@ -176,8 +176,10 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                 nll_skip = F.cross_entropy(softcap(model.nextlat_head(z_k).float()), tgt_b, reduction="none", ignore_index=-100)
                 nll_upd = F.cross_entropy(softcap(model.nextlat_head(z_kp1).float()), tgt_b, reduction="none", ignore_index=-100)
                 voi = nll_skip - nll_upd
-                tau = model.voi_tau.float().clamp(0.0, model.config.voi_tau_cap)
-                waste = F.relu(tau - voi) * (has_next & torch.isfinite(voi)).float()
+                tau_raw = model.voi_tau.float()
+                active = ((tau_raw - 0.05) / 0.05).clamp(0.0, 1.0)
+                tau = tau_raw.clamp(0.0, model.config.voi_tau_cap)
+                waste = active * F.relu(tau - voi) * (has_next & torch.isfinite(voi)).float()
             comp = comp + model.config.voi_weight * (waste * p_comp.flatten()[layout.end_pos[1:]].float()).sum()
         dp_comp, = torch.autograd.grad(comp, (p_comp,), retain_graph=True)
 

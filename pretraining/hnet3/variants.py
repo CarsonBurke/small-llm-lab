@@ -330,7 +330,7 @@ G1_HYBRID_V4_VOI = replace(
     ratio_mode="lagrangian",
     rate_lambda=0.0,  # ZERO equality target, ZERO deadband, ZERO scalar tax lambda!
     ratio_weight=0.0,
-    voi_weight=1.0,  # Per-byte units (nats/byte): 1.0 * relu(tau - voi) * p_upd / n_valid_bytes!
+    voi_weight=0.60,  # Per-byte units (nats/byte): self-gated wakeup when voi_tau > 0.05!
     voi_quantile=0.50,
     voi_tau_cap=0.25,  # Prevents moving-quantile ratchet; zero tax on any chunk delivering >=0.25 nats
 )
