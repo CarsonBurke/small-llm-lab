@@ -446,6 +446,68 @@ def test_v5_3way_decoupling_and_voi_regressor():
     torch.testing.assert_close(other[:, :40], base[:, :40], atol=1e-5, rtol=1e-5)
 
 
+def test_v6_shift_probes_mse_and_real_dt():
+    from pretraining.hnet3.voi import sample_disjoint_shift_probes
+
+    torch.manual_seed(3)
+    ends = torch.rand(2, 256) < 0.25
+    valid = torch.ones(2, 256, dtype=torch.bool)
+    ds = torch.zeros(2, 256, dtype=torch.bool)
+    ds[:, 0] = True
+    ds[0, 128] = True
+    b_i, ts, td = sample_disjoint_shift_probes(ends, valid, ds, horizon=16, spacing=64, pre_window=8)
+    assert b_i.numel() > 0
+    assert bool(ends[b_i, ts].all()) and bool((~ends[b_i, td]).all())
+    assert bool(((ts - td).abs() == 1).all())
+    doc_id = ds.long().cumsum(-1)
+    assert bool((doc_id[b_i, ts] == doc_id[b_i, td]).all())
+
+    # Full v6 forward/backward on BOTH 1-flip MSE and paired shift probes.
+    cfg = _small_attn_config(
+        pkm_n_sub=16,
+        pkm_key_dim=16,
+        pkm_val_dim=32,
+        pkm_top_k=4,
+        decouple_pool_gate=True,
+        decouple_ema_gate=True,
+        voi_mode="regress",
+        voi_loss="mse",
+        voi_real_dt=True,
+        voi_shift_prob=0.5,
+        voi_clip=30.0,
+        voi_lambda=0.10,
+        voi_horizon=8,
+        voi_spacing=32,
+        voi_probe_rows=1,
+        voi_probe_every=1,
+        voi_warmup_frac=0.15,
+    )
+    model = _live_model(cfg)
+    with torch.no_grad():
+        model.stages[0].voi_head.out.bias.fill_(0.10)  # ~50% fired / unfired for shift pairs
+    x = torch.randint(0, 256, (2, 96))
+    x[0, 48] = 256
+    y = torch.roll(x, -1, 1)
+    model.train()
+    model.set_progress(0.50)
+    # Call 1 (shift) and Call 2 (1-flip MSE) both execute cleanly and populate telemetry!
+    for _ in range(2):
+        model.zero_grad(set_to_none=True)
+        nll, aux = model(x, y)
+        assert torch.isfinite(nll).all() and torch.isfinite(aux).all()
+        (nll.mean() + aux.mean()).backward()
+        assert model.stages[0].voi_head.out.weight.grad is not None
+    assert "voi_shift_corr" in model.last_stats and "voi_corr" in model.last_stats
+    # Eval stays strictly causal with 2-pass real dt!
+    model.eval()
+    base, aux_ev = model(x, y)
+    assert aux_ev.abs().max().item() == 0.0
+    x2 = x.clone()
+    x2[:, 60:] = torch.randint(0, 256, x2[:, 60:].shape)
+    other, _ = model(x2, y)
+    torch.testing.assert_close(other[:, :60], base[:, :60], atol=1e-5, rtol=1e-5)
+
+
 def test_step_batch_matches_full_forward_exactly():
     torch.manual_seed(1)
     model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))

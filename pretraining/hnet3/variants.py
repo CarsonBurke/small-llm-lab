@@ -378,6 +378,25 @@ G1_HYBRID_PKM_V5_VOI_020 = replace(_V5_VOI_BASE, voi_lambda=0.20)
 G1_HYBRID_PKM_V5_VOI_05 = replace(_V5_VOI_BASE, voi_lambda=0.50)
 G1_HYBRID_PKM_V5_VOI_10 = replace(_V5_VOI_BASE, voi_lambda=1.00)
 
+# v6 VoIRegressor (fixes all 4 verified v5 limitations from the 44058 audit):
+# 1. voi_loss="mse" (strictly proper scoring rule for E[VoI | s_t]; fixes Huber -0.47-nat bias!)
+# 2. voi_real_dt=True (2-pass causal fixed-point dt from actual trunk fires, NOT pool_gate!)
+# 3. voi_shift_prob=0.5 (paired 10<->01 shift probes break The c|at -> The |cat Nash trap!)
+# 4. voi_horizon=256, voi_spacing=320 (4x longer credit for carries & entity memory; 9-88x SNR!)
+_V6_VOI_BASE = replace(
+    _V5_VOI_BASE,
+    voi_loss="mse",
+    voi_real_dt=True,
+    voi_shift_prob=0.5,
+    voi_clip=30.0,
+    voi_horizon=256,
+    voi_spacing=320,
+    voi_probe_every=2,
+)
+G1_HYBRID_PKM_V6_VOI_010 = replace(_V6_VOI_BASE, voi_lambda=0.10)
+G1_HYBRID_PKM_V6_VOI_020 = replace(_V6_VOI_BASE, voi_lambda=0.20)
+G1_HYBRID_PKM_V6_VOI_010_NOSHIFT = replace(_V6_VOI_BASE, voi_lambda=0.10, voi_shift_prob=0.0)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -412,6 +431,9 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_pkm_v5_voi_020": G1_HYBRID_PKM_V5_VOI_020,
     "g1_hybrid_pkm_v5_voi_05": G1_HYBRID_PKM_V5_VOI_05,
     "g1_hybrid_pkm_v5_voi_10": G1_HYBRID_PKM_V5_VOI_10,
+    "g1_hybrid_pkm_v6_voi_010": G1_HYBRID_PKM_V6_VOI_010,
+    "g1_hybrid_pkm_v6_voi_020": G1_HYBRID_PKM_V6_VOI_020,
+    "g1_hybrid_pkm_v6_voi_010_noshift": G1_HYBRID_PKM_V6_VOI_010_NOSHIFT,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

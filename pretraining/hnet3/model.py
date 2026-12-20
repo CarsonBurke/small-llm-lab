@@ -51,7 +51,7 @@ from pretraining.engine.layers import (
 )
 from pretraining.hnet3.memory import ProductKeyMemory
 from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs, segment_reset_ema
-from pretraining.hnet3.voi import VoIRegressor, compute_causal_dt, sample_disjoint_probes
+from pretraining.hnet3.voi import VoIRegressor, compute_causal_dt, sample_disjoint_probes, sample_disjoint_shift_probes
 from pretraining.nextlat import NextLatDynamicsModel
 
 # 256 UTF-8 bytes + EOT (256) + 7 reserved control/alignment slots (257..263)
@@ -207,6 +207,14 @@ class HNet3Config:
     voi_probe_rows: int = 1
     voi_probe_every: int = 2
     voi_warmup_frac: float = 0.15
+    # v6 fixes for VoIRegressor (grounded in 44058 boundary-reversal & Nash-trap audit):
+    # - voi_loss="mse": strictly proper scoring rule for E[VoI | s_t] (vs Huber pseudo-median)
+    # - voi_real_dt=True: 2-pass causal fixed-point dt from actual trunk fires (not pool_gate!)
+    # - voi_shift_prob: fraction of probe calls running paired 10<->01 boundary-shift probes
+    voi_loss: str = "huber"
+    voi_real_dt: bool = False
+    voi_shift_prob: float = 0.0
+    voi_clip: float = 10.0
     # Content-addressed Product-Key Memory (PKM) on main trunk z_k (replaces hash-only recall):
     pkm_n_sub: int = 0
     pkm_key_dim: int = 64
@@ -256,6 +264,10 @@ class HNet3Config:
             raise ValueError("voi_horizon/spacing/probe_rows/probe_every must be positive")
         if not 0.0 <= self.voi_warmup_frac <= 1.0:
             raise ValueError("voi_warmup_frac must be in [0, 1]")
+        if self.voi_loss not in ("huber", "mse"):
+            raise ValueError(f"voi_loss must be 'huber' or 'mse', got {self.voi_loss!r}")
+        if not 0.0 <= self.voi_shift_prob <= 1.0 or self.voi_clip <= 0.0:
+            raise ValueError(f"invalid voi_shift_prob={self.voi_shift_prob} or voi_clip={self.voi_clip}")
         if self.pkm_n_sub < 0:
             raise ValueError(f"pkm_n_sub must be >= 0, got {self.pkm_n_sub}")
         if not self.stages:
@@ -1613,16 +1625,32 @@ class HNet3(nn.Module):
         nll_cur_p = nll_base.index_select(0, rs).detach().float()
         rh_p = raw_hashes.index_select(1, rs) if raw_hashes is not None else None
 
-        b_i, t_i, is_fired = sample_disjoint_probes(
-            ends_p, val_p, self.config.voi_horizon, self.config.voi_spacing, pre_window=16
-        )
-        if b_i.numel() == 0:
-            return v_pred.sum() * 0.0
+        probe_seq = self._voi_call_idx // self.config.voi_probe_every
+        do_shift = self.config.voi_shift_prob > 0.0 and (probe_seq % 2 == 1 if self.config.voi_shift_prob == 0.5 else float(torch.rand(()).item()) < self.config.voi_shift_prob)
+        if do_shift:
+            b_i, t_src, t_dst = sample_disjoint_shift_probes(
+                ends_p, val_p, ds_p, self.config.voi_horizon, self.config.voi_spacing, pre_window=16
+            )
+            if b_i.numel() == 0:
+                return v_pred.sum() * 0.0
+            t_start = torch.minimum(t_src, t_dst)
+            is_fired = torch.ones(b_i.numel(), dtype=torch.bool, device=h.device)
+        else:
+            b_i, t_i, is_fired = sample_disjoint_probes(
+                ends_p, val_p, self.config.voi_horizon, self.config.voi_spacing, pre_window=16
+            )
+            if b_i.numel() == 0:
+                return v_pred.sum() * 0.0
+            t_start = t_i
 
-        # Flip all sampled disjoint positions simultaneously inside a no_grad full-pipeline pass.
+        # Run exact no_grad full-pipeline counterfactual (single flip OR paired 10<->01 shift).
         with torch.no_grad():
             flip_mask = torch.zeros_like(ends_p)
-            flip_mask[b_i, t_i] = True
+            if do_shift:
+                flip_mask[b_i, t_src] = True
+                flip_mask[b_i, t_dst] = True
+            else:
+                flip_mask[b_i, t_i] = True
             ends_cf = ends_p ^ flip_mask
             limit_cf = self.stage_slots(0, L)
             ends_cf = ends_cf & (ends_cf.long().cumsum(1) <= limit_cf)
@@ -1674,47 +1702,69 @@ class HNet3(nn.Module):
             doc_id_p = ds_p.long().cumsum(-1)
             H = min(self.config.voi_horizon, max(1, L - 1))
             offs = torch.arange(H, device=h.device, dtype=torch.long)  # [0, H)
-            fut = (t_i[:, None] + offs[None, :]).clamp(max=L - 1)
-            in_bounds = (t_i[:, None] + offs[None, :]) < L
-            same_doc = (doc_id_p[b_i[:, None], fut] == doc_id_p[b_i, t_i][:, None]) & in_bounds & val_p[b_i[:, None], fut]
+            fut = (t_start[:, None] + offs[None, :]).clamp(max=L - 1)
+            in_bounds = (t_start[:, None] + offs[None, :]) < L
+            same_doc = (doc_id_p[b_i[:, None], fut] == doc_id_p[b_i, t_start][:, None]) & in_bounds & val_p[b_i[:, None], fut]
             raw_sum = torch.where(same_doc, diff[b_i[:, None], fut], 0.0).sum(dim=-1)
 
             # Pre-flip 16-byte baseline drift subtraction (cancels any tiny cross-flip main ripple).
             pre_offs = torch.arange(1, 17, device=h.device, dtype=torch.long)
-            pre = (t_i[:, None] - pre_offs[None, :]).clamp(min=0)
-            pre_ok = (t_i[:, None] >= pre_offs[None, :]) & (doc_id_p[b_i[:, None], pre] == doc_id_p[b_i, t_i][:, None]) & val_p[b_i[:, None], pre]
+            pre = (t_start[:, None] - pre_offs[None, :]).clamp(min=0)
+            pre_ok = (t_start[:, None] >= pre_offs[None, :]) & (doc_id_p[b_i[:, None], pre] == doc_id_p[b_i, t_start][:, None]) & val_p[b_i[:, None], pre]
             pre_cnt = pre_ok.float().sum(dim=-1).clamp(min=1.0)
             drift_rate = torch.where(pre_ok, diff[b_i[:, None], pre], 0.0).sum(dim=-1) / pre_cnt
             drift_rate = torch.where(pre_ok.any(dim=-1), drift_rate, drift_rate.new_zeros(()))
             span_len = same_doc.float().sum(dim=-1)
 
-            s_sign = torch.where(is_fired, diff.new_ones(()), -diff.new_ones(()))
-            voi_tgt = (s_sign * (raw_sum - drift_rate * span_len)).clamp(-10.0, 10.0)
+            if do_shift:
+                # diff = nll_new - nll_old, so -(raw_sum - drift) = D(old at t_src) - D(new at t_dst)
+                # = V(t_dst) - V(t_src) identically (breaks The c|at -> The |cat Nash trap!).
+                voi_tgt = (-(raw_sum - drift_rate * span_len)).clamp(-self.config.voi_clip, self.config.voi_clip)
+            else:
+                s_sign = torch.where(is_fired, diff.new_ones(()), -diff.new_ones(()))
+                voi_tgt = (s_sign * (raw_sum - drift_rate * span_len)).clamp(-self.config.voi_clip, self.config.voi_clip)
             finite_ok = torch.isfinite(voi_tgt)
 
-        v_sel = v_pred.index_select(0, rs)[b_i, t_i]
+        vp_rs = v_pred.index_select(0, rs)
+        if do_shift:
+            v_sel = vp_rs[b_i, t_dst] - vp_rs[b_i, t_src]
+        else:
+            v_sel = vp_rs[b_i, t_i]
         ok = finite_ok & torch.isfinite(v_sel)
         if not bool(ok.any()):
             return v_pred.sum() * 0.0
-        loss = F.smooth_l1_loss(v_sel[ok], voi_tgt[ok], beta=1.0)
+        if self.config.voi_loss == "mse":
+            loss = F.mse_loss(v_sel[ok], voi_tgt[ok])
+        else:
+            loss = F.smooth_l1_loss(v_sel[ok], voi_tgt[ok], beta=1.0)
 
         with torch.no_grad():
             vp = v_sel[ok].float()
             vt = voi_tgt[ok].float()
-            fm = is_fired[ok]
             vm = vp - vp.mean()
             tm = vt - vt.mean()
             den = vm.norm() * tm.norm()
             corr = (vm @ tm) / den if den > 1e-8 else vp.new_zeros(())
-            self._last_voi_stats = {
-                "voi_mae": (vp - vt).abs().mean(),
-                "voi_corr": corr,
-                "voi_pre_flip_drift": drift_rate[finite_ok].abs().mean(),
-                "voi_true_fire": vt[fm].mean() if bool(fm.any()) else vt.new_zeros(()),
-                "voi_true_unfire": vt[~fm].mean() if bool((~fm).any()) else vt.new_zeros(()),
-                "voi_pred_fire": vp[fm].mean() if bool(fm.any()) else vp.new_zeros(()),
-                "voi_pred_unfire": vp[~fm].mean() if bool((~fm).any()) else vp.new_zeros(()),
-            }
+            if do_shift:
+                self._last_voi_stats = {
+                    **self._last_voi_stats,
+                    "voi_shift_mae": (vp - vt).abs().mean(),
+                    "voi_shift_corr": corr,
+                    "voi_shift_drift": drift_rate[finite_ok].abs().mean(),
+                    "voi_shift_gain": vt.mean(),
+                }
+            else:
+                fm = is_fired[ok]
+                self._last_voi_stats = {
+                    **self._last_voi_stats,
+                    "voi_mae": (vp - vt).abs().mean(),
+                    "voi_corr": corr,
+                    "voi_pre_flip_drift": drift_rate[finite_ok].abs().mean(),
+                    "voi_true_fire": vt[fm].mean() if bool(fm.any()) else vt.new_zeros(()),
+                    "voi_true_unfire": vt[~fm].mean() if bool((~fm).any()) else vt.new_zeros(()),
+                    "voi_pred_fire": vp[fm].mean() if bool(fm.any()) else vp.new_zeros(()),
+                    "voi_pred_unfire": vp[~fm].mean() if bool((~fm).any()) else vp.new_zeros(()),
+                }
         # Normalize per valid byte (matches forward() aux * valid.float() scaling).
         return self.config.voi_weight * loss / valid.float().sum().clamp(min=1.0) * 1024.0
 
@@ -1794,17 +1844,28 @@ class HNet3(nn.Module):
         # Unpenalized continuous rotary pool forget gate (if decoupled from trigger)
         pool_p = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)) if stage.pool_gate is not None else p
 
-        # Optional calibrated VoI regressor (uses dt from pool_gate so 100% parallel at train & eval!)
+        # Optional calibrated VoI regressor:
+        # - voi_real_dt=True: exact 2-pass causal fixed-point using real trunk fires (0.08 ms)
+        # - voi_real_dt=False (legacy v5): uses dt from pool_gate
         v_pred: Tensor | None = None
         if s == 0 and stage.voi_head is not None:
-            if stage.pool_gate is not None:
+            if self.config.voi_real_dt:
+                with torch.no_grad():
+                    v0 = stage.voi_head(h, doc_starts, None)
+                    marks0 = (v0 > self.config.voi_lambda) if voi_use_head else (p.detach() > 0.5)
+                    prev_marks = torch.zeros_like(doc_starts)
+                    if L > 1:
+                        prev_marks[:, 1:] = marks0[:, :-1]
+                    dt_seg = compute_causal_dt(prev_marks, doc_starts)
+                v_pred = stage.voi_head(h, doc_starts, dt_seg)
+            elif stage.pool_gate is not None:
                 prev_marks = torch.zeros_like(doc_starts)
                 if L > 1:
                     prev_marks[:, 1:] = pool_p[:, :-1].detach() > 0.5
                 dt_seg = compute_causal_dt(prev_marks, doc_starts)
+                v_pred = stage.voi_head(h, doc_starts, dt_seg)
             else:
-                dt_seg = None
-            v_pred = stage.voi_head(h, doc_starts, dt_seg)
+                v_pred = stage.voi_head(h, doc_starts, None)
 
         # Diagnostic override (random boundary counterfactual)
         if boundaries is not None and s == 0:

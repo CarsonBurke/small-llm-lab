@@ -116,11 +116,19 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             )
             if voi_use_head:
                 from pretraining.hnet3.voi import compute_causal_dt
-                pool_d = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)).detach() if stage.pool_gate is not None else p.detach()
-                prev_m = torch.zeros_like(doc_starts)
-                if T > 1:
-                    prev_m[:, 1:] = pool_d[:, :-1] > 0.5
-                dt_s = compute_causal_dt(prev_m, doc_starts) if stage.pool_gate is not None else None
+                if model.config.voi_real_dt:
+                    with torch.no_grad():
+                        v0 = stage.voi_head(h, doc_starts, None)
+                        prev_m = torch.zeros_like(doc_starts)
+                        if T > 1:
+                            prev_m[:, 1:] = v0[:, :-1] > model.config.voi_lambda
+                        dt_s = compute_causal_dt(prev_m, doc_starts)
+                else:
+                    pool_d = torch.sigmoid(stage.pool_gate(h).float().squeeze(-1)).detach() if stage.pool_gate is not None else p.detach()
+                    prev_m = torch.zeros_like(doc_starts)
+                    if T > 1:
+                        prev_m[:, 1:] = pool_d[:, :-1] > 0.5
+                    dt_s = compute_causal_dt(prev_m, doc_starts) if stage.pool_gate is not None else None
                 nat = stage.voi_head(h, doc_starts, dt_s).detach() > model.config.voi_lambda
                 ends = nat & (nat.long().cumsum(1) <= model.stage_slots(0, T))
             else:
