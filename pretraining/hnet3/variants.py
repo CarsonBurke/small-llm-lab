@@ -397,6 +397,45 @@ G1_HYBRID_PKM_V6_VOI_010 = replace(_V6_VOI_BASE, voi_lambda=0.10)
 G1_HYBRID_PKM_V6_VOI_020 = replace(_V6_VOI_BASE, voi_lambda=0.20)
 G1_HYBRID_PKM_V6_VOI_010_NOSHIFT = replace(_V6_VOI_BASE, voi_lambda=0.10, voi_shift_prob=0.0)
 
+# v7 Out-of-the-Basin Memory Architecture (fixed 12.49M d=512 trunk, <=64.05M params):
+# Shifts lookup budget from random-hashed tables (61.7% of params!) into content-addressed
+# multi-head Product-Key Memory — both inside `main` AND directly before `self.head` (0
+# chunking dependence for entity/word-initial recall!).
+G1_HYBRID_MHPKM = replace(
+    G1_HYBRID_PKM,
+    pkm_heads=4,
+    pkm_n_sub=128,  # 4 x 128^2 = 65,536 slots, 4 independent compositional lookups
+    pkm_key_dim=32,
+    pkm_val_dim=512,  # 128-dim per head -> exact 8.39M values (matches single-head g1_hybrid_pkm!)
+    pkm_top_k=8,
+)
+
+G1_HYBRID_DUALPKM = replace(
+    G1_HYBRID_MHPKM,
+    chunk_trie_bits=0,  # replace chunk_trie's 8.52M random-hash table with byte-level dec_pkm!
+    prev_chunk_bits=0,
+    dec_pkm_heads=4,
+    dec_pkm_n_sub=128,  # 4 x 128^2 = 65,536 byte-level slots directly before self.head!
+    dec_pkm_key_dim=32,
+    dec_pkm_val_dim=512,  # 128-dim per head -> exact 8.39M values!
+    dec_pkm_top_k=8,
+)
+
+G1_HYBRID_DUALPKM_V5_VOI_010 = replace(
+    G1_HYBRID_DUALPKM,
+    trie_order_buckets=(257, 7_168, 6_912, 6_912, 6_912),  # trim 768 rows so +0.13M VoIHead stays <=63.6M
+    decouple_pool_gate=True,
+    decouple_ema_gate=True,
+    voi_mode="regress",
+    voi_weight=1.0,
+    voi_lambda=0.10,
+    voi_horizon=64,
+    voi_spacing=256,
+    voi_probe_rows=1,
+    voi_probe_every=2,
+    voi_warmup_frac=0.15,
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -434,6 +473,9 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_pkm_v6_voi_010": G1_HYBRID_PKM_V6_VOI_010,
     "g1_hybrid_pkm_v6_voi_020": G1_HYBRID_PKM_V6_VOI_020,
     "g1_hybrid_pkm_v6_voi_010_noshift": G1_HYBRID_PKM_V6_VOI_010_NOSHIFT,
+    "g1_hybrid_mhpkm": G1_HYBRID_MHPKM,
+    "g1_hybrid_dualpkm": G1_HYBRID_DUALPKM,
+    "g1_hybrid_dualpkm_v5_voi_010": G1_HYBRID_DUALPKM_V5_VOI_010,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

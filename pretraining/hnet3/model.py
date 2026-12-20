@@ -217,9 +217,16 @@ class HNet3Config:
     voi_clip: float = 10.0
     # Content-addressed Product-Key Memory (PKM) on main trunk z_k (replaces hash-only recall):
     pkm_n_sub: int = 0
+    pkm_heads: int = 1
     pkm_key_dim: int = 64
     pkm_val_dim: int = 128
     pkm_top_k: int = 8
+    # Optional byte-level Product-Key Memory directly before `self.head` (decoupled from chunking!):
+    dec_pkm_n_sub: int = 0
+    dec_pkm_heads: int = 1
+    dec_pkm_key_dim: int = 64
+    dec_pkm_val_dim: int = 128
+    dec_pkm_top_k: int = 8
     # Attention backend for packed variable-length sequences ("flex" or SM120 FA4 "fa4").
     attn_backend: str = "flex"
     # Optimizer LR mode
@@ -268,8 +275,8 @@ class HNet3Config:
             raise ValueError(f"voi_loss must be 'huber' or 'mse', got {self.voi_loss!r}")
         if not 0.0 <= self.voi_shift_prob <= 1.0 or self.voi_clip <= 0.0:
             raise ValueError(f"invalid voi_shift_prob={self.voi_shift_prob} or voi_clip={self.voi_clip}")
-        if self.pkm_n_sub < 0:
-            raise ValueError(f"pkm_n_sub must be >= 0, got {self.pkm_n_sub}")
+        if self.pkm_n_sub < 0 or self.pkm_heads < 1 or self.dec_pkm_n_sub < 0 or self.dec_pkm_heads < 1:
+            raise ValueError(f"invalid PKM config: pkm_n_sub={self.pkm_n_sub}, pkm_heads={self.pkm_heads}, dec_pkm_n_sub={self.dec_pkm_n_sub}, dec_pkm_heads={self.dec_pkm_heads}")
         if not self.stages:
             raise ValueError("hnet3 needs at least one chunking stage")
         if self.logit_cap <= 0:
@@ -1316,10 +1323,16 @@ class HNet3(nn.Module):
             else None
         )
         self.nextlat_head = Linear(config.main.dim, BYTE_VOCAB, bias=False) if config.nextlat_weight > 0 else None
-        # Content-addressed associative memory on main trunk z_k (e.g. 256^2 = 65,536 learned slots)
+        # Content-addressed associative memory on main trunk z_k (e.g. 256^2 or 4x128^2 = 65,536 slots)
         self.pkm = (
-            ProductKeyMemory(config.main.dim, config.pkm_n_sub, config.pkm_key_dim, config.pkm_val_dim, config.pkm_top_k)
+            ProductKeyMemory(config.main.dim, config.pkm_n_sub, config.pkm_key_dim, config.pkm_val_dim, config.pkm_top_k, config.pkm_heads)
             if config.pkm_n_sub > 0
+            else None
+        )
+        # Optional byte-level Product-Key Memory directly before `self.head` (0 chunking dependence!)
+        self.dec_pkm = (
+            ProductKeyMemory(dims[0], config.dec_pkm_n_sub, config.dec_pkm_key_dim, config.dec_pkm_val_dim, config.dec_pkm_top_k, config.dec_pkm_heads)
+            if config.dec_pkm_n_sub > 0
             else None
         )
         self.register_buffer("voi_tau", torch.zeros(()), persistent=(config.voi_weight > 0 and config.voi_mode in ("none", "nextlat")))
@@ -1444,6 +1457,8 @@ class HNet3(nn.Module):
         raw_hashes: Tensor | None = None,
         prev_ids: Tensor | None = None,
     ) -> Tensor:
+        if self.dec_pkm is not None:
+            out = self.dec_pkm(out)
         logits = self.head(out)
         if self.trie_readout is not None and routed_inner is not None and inputs is not None:
             logits = logits + self.trie_readout(routed_inner, inputs, raw_hashes)
@@ -2088,6 +2103,8 @@ class HNet3(nn.Module):
             x = self.embed(inputs)
             out, _, readout_ctx = self._run_stage(0, x, torch.ones_like(inputs, dtype=torch.bool), doc_starts, inputs, T, B, False, None)
             routed_inner, prefix_ids, prev_ids, _ = readout_ctx
+            if self.dec_pkm is not None:
+                out = self.dec_pkm(out)
             logits = self.head(out)
             if self.trie_readout is not None and routed_inner is not None:
                 logits = logits + self.trie_readout(routed_inner, inputs)
@@ -2158,6 +2175,8 @@ class HNet3(nn.Module):
         routed = torch.stack(routed_steps, dim=1)
         dec_mask = build_window_mask(T, stage.decoder.window, inputs.device)
         out = stage.decoder(h_all + stage.skip_proj(h_all), routed, dec_mask)
+        if self.dec_pkm is not None:
+            out = self.dec_pkm(out)
         logits = self.head(out)
         if self.trie_readout is not None:
             logits = logits + self.trie_readout(routed, inputs)
@@ -2200,6 +2219,8 @@ class HNet3(nn.Module):
             stats |= self._last_voi_stats
         if self.pkm is not None:
             stats["pkm_gain_rms"] = self.pkm.gain.detach().float().square().mean().sqrt()
+        if self.dec_pkm is not None:
+            stats["dec_pkm_gain_rms"] = self.dec_pkm.gain.detach().float().square().mean().sqrt()
         return stats
 
     @cached_property
@@ -2240,8 +2261,12 @@ class HNet3(nn.Module):
             costs["main"] += 6 * self.chunk_memory.proj.weight.numel()
         if self.pkm is not None:
             pkm_lin = self.pkm.q_proj.weight.numel() + self.pkm.val_proj.weight.numel()
-            pkm_keys = 12 * self.pkm.n_sub * self.pkm.key_dim
+            pkm_keys = 12 * self.pkm.n_heads * self.pkm.n_sub * self.pkm.key_dim
             costs["main"] += 6 * pkm_lin + pkm_keys
+        if self.dec_pkm is not None:
+            dpkm_lin = self.dec_pkm.q_proj.weight.numel() + self.dec_pkm.val_proj.weight.numel()
+            dpkm_keys = 12 * self.dec_pkm.n_heads * self.dec_pkm.n_sub * self.dec_pkm.key_dim
+            costs["stage0"] += 6 * dpkm_lin + dpkm_keys
         keys = [f"stage{s}" for s in range(1, len(self.stages))] + ["main"]
         for key, stage in zip(keys, self.stages):
             costs[key] += 6 * stage.lift.proj.weight.numel()
@@ -2288,6 +2313,8 @@ def initialize(model: HNet3, seed: int) -> None:
         zero_init(model.nextlat_head)
     if model.pkm is not None:
         model.pkm.reset_parameters(normal_init)
+    if model.dec_pkm is not None:
+        model.dec_pkm.reset_parameters(normal_init)
     model.voi_tau.zero_()
     model.voi_active_flag.zero_()
     if model.trie_readout is not None:
@@ -2358,6 +2385,8 @@ def lookup_tables(model: HNet3) -> list[nn.Parameter]:
             tables.append(model.chunk_trie.prev_out.weight)
     if model.pkm is not None:
         tables.append(model.pkm.values.weight)
+    if model.dec_pkm is not None:
+        tables.append(model.dec_pkm.values.weight)
     return tables
 
 

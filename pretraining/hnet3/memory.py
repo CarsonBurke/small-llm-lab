@@ -25,7 +25,7 @@ from pretraining.engine.layers import Linear, norm
 
 
 class ProductKeyMemory(nn.Module):
-    """Single-head or multi-head Product-Key Memory over ``n_sub ** 2`` learned slots."""
+    """Single-head or multi-head Product-Key Memory over ``n_heads * n_sub ** 2`` learned slots."""
 
     def __init__(
         self,
@@ -34,25 +34,35 @@ class ProductKeyMemory(nn.Module):
         key_dim: int = 64,
         val_dim: int = 128,
         top_k: int = 8,
+        n_heads: int = 1,
     ):
         super().__init__()
-        if n_sub < 2 or key_dim < 2 or val_dim < 2 or top_k < 1:
-            raise ValueError(f"invalid PKM dims: n_sub={n_sub}, key_dim={key_dim}, val_dim={val_dim}, top_k={top_k}")
+        if n_sub < 2 or key_dim < 2 or val_dim < 2 or top_k < 1 or n_heads < 1:
+            raise ValueError(
+                f"invalid PKM dims: n_sub={n_sub}, key_dim={key_dim}, val_dim={val_dim}, top_k={top_k}, n_heads={n_heads}"
+            )
         if top_k > n_sub * n_sub:
-            raise ValueError(f"top_k={top_k} exceeds total slots {n_sub * n_sub}")
+            raise ValueError(f"top_k={top_k} exceeds per-head slots {n_sub * n_sub}")
+        if val_dim % n_heads != 0:
+            raise ValueError(f"val_dim={val_dim} must be divisible by n_heads={n_heads}")
         self.dim = dim
         self.n_sub = n_sub
         self.key_dim = key_dim
         self.val_dim = val_dim
         self.top_k = top_k
-        self.n_slots = n_sub * n_sub
+        self.n_heads = n_heads
+        self.head_val_dim = val_dim // n_heads
+        self.slots_per_head = n_sub * n_sub
+        self.n_slots = n_heads * self.slots_per_head
 
-        # Two half-queries produce additive scores over the n_sub x n_sub Cartesian product.
-        self.q_proj = Linear(dim, 2 * key_dim, bias=False)
-        self.keys_0 = nn.Parameter(torch.empty(n_sub, key_dim))
-        self.keys_1 = nn.Parameter(torch.empty(n_sub, key_dim))
+        # Per-head half-queries produce additive scores over each head's n_sub x n_sub product.
+        self.q_proj = Linear(dim, n_heads * 2 * key_dim, bias=False)
+        # Keep keys 2D (n_heads * n_sub, key_dim) so Muon optimizes all heads (optim.py skips >2D!)
+        # and exact shape matches legacy n_heads=1 checkpoints for strict=True compat.
+        self.keys_0 = nn.Parameter(torch.empty(n_heads * n_sub, key_dim))
+        self.keys_1 = nn.Parameter(torch.empty(n_heads * n_sub, key_dim))
         # Factored value table (in lookup_tables -> AdamW) + norm-guarded projection (Muon).
-        self.values = nn.Embedding(self.n_slots, val_dim).bfloat16()
+        self.values = nn.Embedding(self.n_slots, self.head_val_dim).bfloat16()
         self.val_proj = Linear(val_dim, dim, bias=False)
         self.gain = nn.Parameter(torch.zeros(dim))
 
@@ -66,33 +76,35 @@ class ProductKeyMemory(nn.Module):
         self.gain.zero_()
 
     def forward(self, z: Tensor, valid_slot: Tensor | None = None) -> Tensor:
-        """Retrieve top-k associative values for every chunk state in ``z: (B, M, D)``."""
+        """Retrieve top-k associative values for every state in ``z: (B, M, D)``."""
         B, M, D = z.shape
+        H = self.n_heads
         k_sub = min(self.top_k, self.n_sub)
         zf = z.float()
-        q = self.q_proj(norm(zf).type_as(z)).float()
-        q0, q1 = q.chunk(2, dim=-1)
+        q = self.q_proj(norm(zf).type_as(z)).float().view(B, M, H, 2 * self.key_dim)
+        q0, q1 = q.chunk(2, dim=-1)  # (B, M, H, key_dim)
         # Exact cosine-stabilized half-key scores in [-8, 8] (no logit saturation).
         q0 = F.normalize(q0, dim=-1, eps=1e-6)
         q1 = F.normalize(q1, dim=-1, eps=1e-6)
-        k0 = F.normalize(self.keys_0.float(), dim=-1, eps=1e-6)
-        k1 = F.normalize(self.keys_1.float(), dim=-1, eps=1e-6)
-        s0 = (q0 @ k0.t()) * 8.0  # (B, M, n_sub)
-        s1 = (q1 @ k1.t()) * 8.0  # (B, M, n_sub)
+        k0 = F.normalize(self.keys_0.float().view(H, self.n_sub, self.key_dim), dim=-1, eps=1e-6)
+        k1 = F.normalize(self.keys_1.float().view(H, self.n_sub, self.key_dim), dim=-1, eps=1e-6)
+        s0 = torch.einsum("bmhk,hnk->bmhn", q0, k0) * 8.0  # (B, M, H, n_sub)
+        s1 = torch.einsum("bmhk,hnk->bmhn", q1, k1) * 8.0
 
-        v0, i0 = torch.topk(s0, k=k_sub, dim=-1)  # (B, M, k_sub)
-        v1, i1 = torch.topk(s1, k=k_sub, dim=-1)  # (B, M, k_sub)
+        v0, i0 = torch.topk(s0, k=k_sub, dim=-1)  # (B, M, H, k_sub)
+        v1, i1 = torch.topk(s1, k=k_sub, dim=-1)
 
-        # Combine top-(k_sub x k_sub) candidate pairs and keep global top_k.
-        cand_scores = (v0.unsqueeze(-1) + v1.unsqueeze(-2)).reshape(B, M, k_sub * k_sub)
-        cand_idx = (i0.unsqueeze(-1) * self.n_sub + i1.unsqueeze(-2)).reshape(B, M, k_sub * k_sub)
+        # Combine top-(k_sub x k_sub) candidate pairs per head and keep global top_k.
+        cand_scores = (v0.unsqueeze(-1) + v1.unsqueeze(-2)).reshape(B, M, H, k_sub * k_sub)
+        cand_idx = (i0.unsqueeze(-1) * self.n_sub + i1.unsqueeze(-2)).reshape(B, M, H, k_sub * k_sub)
         top_scores, top_pos = torch.topk(cand_scores, k=self.top_k, dim=-1)
-        top_idx = torch.gather(cand_idx, dim=-1, index=top_pos)  # (B, M, top_k)
-        weights = F.softmax(top_scores, dim=-1)  # (B, M, top_k), fp32
+        head_base = (torch.arange(H, device=z.device, dtype=torch.long) * self.slots_per_head).view(1, 1, H, 1)
+        top_idx = torch.gather(cand_idx, dim=-1, index=top_pos) + head_base  # (B, M, H, top_k)
+        weights = F.softmax(top_scores, dim=-1)  # (B, M, H, top_k), fp32
 
         # Exact fp32 weighted retrieval (avoids F.embedding_bag bf16 compile quirks).
-        vals = F.embedding(top_idx, self.values.weight).float()  # (B, M, top_k, val_dim)
-        retrieved = (vals * weights.unsqueeze(-1)).sum(dim=-2)  # (B, M, val_dim)
+        vals = F.embedding(top_idx, self.values.weight).float()  # (B, M, H, top_k, head_val_dim)
+        retrieved = (vals * weights.unsqueeze(-1)).sum(dim=-2).reshape(B, M, self.val_dim)
         retrieved = norm(retrieved)
         out = self.val_proj(retrieved.type_as(z)).float()
         delta = (self.gain.float() * out).type_as(z)

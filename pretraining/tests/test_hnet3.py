@@ -508,6 +508,47 @@ def test_v6_shift_probes_mse_and_real_dt():
     torch.testing.assert_close(other[:, :60], base[:, :60], atol=1e-5, rtol=1e-5)
 
 
+def test_multihead_and_decoder_pkm():
+    torch.manual_seed(0)
+    cfg = _small_attn_config(
+        pkm_n_sub=16,
+        pkm_heads=4,
+        pkm_key_dim=8,
+        pkm_val_dim=32,
+        pkm_top_k=4,
+        dec_pkm_n_sub=16,
+        dec_pkm_heads=4,
+        dec_pkm_key_dim=8,
+        dec_pkm_val_dim=32,
+        dec_pkm_top_k=4,
+        chunk_trie_bits=0,
+    )
+    model = _live_model(cfg)
+    # Keys MUST stay 2D so Muon optimizes all heads!
+    assert model.pkm.keys_0.ndim == 2 and model.pkm.keys_0.shape == (64, 8)
+    assert model.dec_pkm.keys_0.ndim == 2 and model.dec_pkm.keys_0.shape == (64, 8)
+    with torch.no_grad():
+        model.pkm.gain.fill_(0.2)
+        model.dec_pkm.gain.fill_(0.2)
+    x = torch.randint(0, 256, (2, 48))
+    y = torch.roll(x, -1, 1)
+    model.train()
+    nll, aux = model(x, y)
+    assert torch.isfinite(nll).all() and torch.isfinite(aux).all()
+    (nll.mean() + aux.mean()).backward()
+    for mem in (model.pkm, model.dec_pkm):
+        assert mem.values.weight.grad is not None and mem.values.weight.grad.abs().sum() > 0
+        assert mem.keys_0.grad is not None and mem.keys_0.grad.abs().sum() > 0
+        assert mem.keys_1.grad is not None and mem.keys_1.grad.abs().sum() > 0
+    # Strict causality check.
+    model.eval()
+    base, _ = model(x, y)
+    x2 = x.clone()
+    x2[:, 24:] = torch.randint(0, 256, x2[:, 24:].shape)
+    other, _ = model(x2, y)
+    torch.testing.assert_close(other[:, :24], base[:, :24], atol=1e-5, rtol=1e-5)
+
+
 def test_step_batch_matches_full_forward_exactly():
     torch.manual_seed(1)
     model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))
@@ -574,6 +615,7 @@ def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
         chunk_trie_bits=min(src.chunk_trie_bits, 6),
         prev_chunk_bits=min(src.prev_chunk_bits, 6),
         pkm_n_sub=min(src.pkm_n_sub, 16),
+        dec_pkm_n_sub=min(src.dec_pkm_n_sub, 16),
     )
     model = build_model(cfg)
     initialize(model, 0)
