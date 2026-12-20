@@ -269,6 +269,72 @@ G1_HYBRID_CHAMP_T30 = replace(
     trie_order_buckets=(257, 7_168, 7_168, 7_168, 7_168),  # 28,929 rows x 512 = 14.81M
 )
 
+# Principled target-free Homotopy Rate-Distortion (RD) sweep (NO target N at steady state!):
+# Warms up the trunk with deadband only for progress < 0.15 (while val_bpb drops 8.0 -> ~1.9),
+# then switches permanently off the equality target to pure D + lambda * E[p] with a gentle
+# ramp over rd_ramp_frac=0.10. Gives a true compute-distortion Pareto frontier across domains!
+_RD_BASE = replace(
+    G1_HYBRID,
+    max_chunk_fraction=0.65,
+    trie_orders=TRIE_V2_ORDERS,
+    trie_order_buckets=(257, 7_168, 7_168, 7_168, 7_168),  # 0 dead rows, order 2 = 7,168!
+    chunk_mem_bits=13,
+    chunk_mem_hashes=2,
+    ratio_mode="rd_after_warmup",
+    rd_warmup_frac=0.15,
+    rd_ramp_frac=0.10,
+)
+G1_HYBRID_RD_L01 = replace(_RD_BASE, rate_lambda=0.01)
+G1_HYBRID_RD_L03 = replace(_RD_BASE, rate_lambda=0.03)
+G1_HYBRID_RD_L08 = replace(_RD_BASE, rate_lambda=0.08)
+# Combine principled RD (lambda=0.08) + light Chunk-Level NextLat (0.06) to keep
+# pool/EMA gradients aligned (cos > 0) without dominating main!
+G1_HYBRID_RD_L08_NL06 = replace(
+    G1_HYBRID_RD_L08,
+    trie_order_buckets=(257, 7_168, 6_912, 6_912, 6_912),  # trim 768 rows to keep <= 64.0M with NextLat!
+    nextlat_weight=0.06,
+    nextlat_proj_factor=0.25,
+    nextlat_kl_weight=1.0,
+    nextlat_cos_weight=0.5,
+)
+
+# v4 Ambitious Architecture (fixed 12.49M d=512 trunk, <=64.05M params, ~49M FLOPs/B):
+# - Pillar 3 (PKM): replaces ChunkWordMemory's 8.39M random-hashed table with a 65,536-slot
+#   content-addressed Product-Key Memory queried directly from trunk z_k (targets entity recall).
+# - Pillar 2 (Tuned NextLat): light Chunk-Level NextLat (0.06 vs 0.25) for aligned pool/EMA (cos > 0).
+# - Pillar 1 (Pure Counterfactual VoI): ZERO target N, ZERO deadband, ZERO constant lambda!
+#   Router pays relu(tau - voi) * p only for low-value chunk updates (voi = NLL_skip - NLL_update).
+G1_HYBRID_PKM = replace(
+    G1_HYBRID,
+    trie_orders=TRIE_V2_ORDERS,
+    trie_order_buckets=(257, 7_168, 7_168, 7_168, 7_168),  # 0 dead rows, order 2 = 7,168!
+    chunk_mem_bits=0,
+    pkm_n_sub=256,  # 256^2 = 65,536 learned slots (> GPT-2 50k vocab!)
+    pkm_key_dim=64,
+    pkm_val_dim=128,  # 8.39M values (replaces ChunkWordMemory's 8.39M hash table!)
+    pkm_top_k=8,
+    max_chunk_fraction=0.65,
+)
+
+G1_HYBRID_PKM_NL06 = replace(
+    G1_HYBRID_PKM,
+    trie_order_buckets=(257, 7_168, 6_656, 6_656, 6_656),  # trim 1,536 rows so +0.72M NextLat stays <=64.0M
+    nextlat_weight=0.06,
+    nextlat_proj_factor=0.25,
+    nextlat_kl_weight=1.0,
+    nextlat_cos_weight=0.5,
+)
+
+G1_HYBRID_V4_VOI = replace(
+    G1_HYBRID_PKM_NL06,
+    ratio_mode="lagrangian",
+    rate_lambda=0.0,  # ZERO equality target, ZERO deadband, ZERO scalar tax lambda!
+    ratio_weight=0.0,
+    voi_weight=1.0,  # Per-byte units (nats/byte): 1.0 * relu(tau - voi) * p_upd / n_valid_bytes!
+    voi_quantile=0.50,
+    voi_tau_cap=0.25,  # Prevents moving-quantile ratchet; zero tax on any chunk delivering >=0.25 nats
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -288,6 +354,13 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v3n_mtp_t30": G1_HYBRID_V3N_MTP_T30,
     "g1_hybrid_nextlat_t30": G1_HYBRID_NEXTLAT_T30,
     "g1_hybrid_champ_t30": G1_HYBRID_CHAMP_T30,
+    "g1_hybrid_rd_l01": G1_HYBRID_RD_L01,
+    "g1_hybrid_rd_l03": G1_HYBRID_RD_L03,
+    "g1_hybrid_rd_l08": G1_HYBRID_RD_L08,
+    "g1_hybrid_rd_l08_nl06": G1_HYBRID_RD_L08_NL06,
+    "g1_hybrid_pkm": G1_HYBRID_PKM,
+    "g1_hybrid_pkm_nl06": G1_HYBRID_PKM_NL06,
+    "g1_hybrid_v4_voi": G1_HYBRID_V4_VOI,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

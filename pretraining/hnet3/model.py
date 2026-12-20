@@ -49,6 +49,7 @@ from pretraining.engine.layers import (
     softcap,
     zero_init,
 )
+from pretraining.hnet3.memory import ProductKeyMemory
 from pretraining.hnet3.scan import causal_rotary_pool, make_chunk_rotary_freqs, segment_reset_ema
 from pretraining.nextlat import NextLatDynamicsModel
 
@@ -59,7 +60,7 @@ EMBED_VOCAB = 264
 CONFIDENCES = ("none", "ste", "direct")
 LR_MODES = ("uniform", "batch_only")
 ATTN_BACKENDS = ("flex", "fa4")
-RATIO_MODES = ("deadband", "lagrangian", "cap")
+RATIO_MODES = ("deadband", "lagrangian", "cap", "rd_ramp", "rd_after_warmup")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
 RECOMPILE_LIMIT = 4096
@@ -133,6 +134,12 @@ class HNet3Config:
     ratio_weight: float = 0.5
     ratio_deadband: float = 0.015
     rate_lambda: float = 0.0
+    # Homotopy schedule for principled target-free RD modes:
+    # - "rd_ramp": lambda=0 for progress < rd_warmup_frac, linear ramp -> rate_lambda over rd_ramp_frac
+    # - "rd_after_warmup": deadband target only for progress < rd_warmup_frac while trunk wakes up,
+    #   then switches permanently to pure rate_lambda * E[p] (no target N!)
+    rd_warmup_frac: float = 0.05
+    rd_ramp_frac: float = 0.10
     max_chunk_fraction: float = 0.5
     # Annealed exploration (H-Net++): logistic noise on hard selection early in training
     gumbel_tau: float = 0.0
@@ -181,6 +188,17 @@ class HNet3Config:
     nextlat_proj_factor: float = 0.25
     nextlat_kl_weight: float = 1.0
     nextlat_cos_weight: float = 0.5
+    # Counterfactual Value-of-Information (VoI) routing (reuses nextlat_head, 0 extra params):
+    # penalizes p_{k+1} * relu(tau - voi_{k+1}) where voi = NLL_skip - NLL_update.
+    # Zero penalty on high-value chunks (voi > tau); zero step-0 collapse (voi=tau=0).
+    voi_weight: float = 0.0
+    voi_quantile: float = 0.5
+    voi_tau_cap: float = 0.25
+    # Content-addressed Product-Key Memory (PKM) on main trunk z_k (replaces hash-only recall):
+    pkm_n_sub: int = 0
+    pkm_key_dim: int = 64
+    pkm_val_dim: int = 128
+    pkm_top_k: int = 8
     # Attention backend for packed variable-length sequences ("flex" or SM120 FA4 "fa4").
     attn_backend: str = "flex"
     # Optimizer LR mode
@@ -195,6 +213,8 @@ class HNet3Config:
             raise ValueError(f"ratio_mode must be one of {RATIO_MODES}, got {self.ratio_mode!r}")
         if self.rate_lambda < 0:
             raise ValueError(f"rate_lambda must be non-negative, got {self.rate_lambda}")
+        if not 0.0 <= self.rd_warmup_frac <= 1.0 or self.rd_ramp_frac < 0.0:
+            raise ValueError("rd_warmup_frac must be in [0, 1] and rd_ramp_frac must be >= 0")
         if self.attn_backend not in ATTN_BACKENDS:
             raise ValueError(f"attn_backend must be one of {ATTN_BACKENDS}, got {self.attn_backend!r}")
         if self.mtp_bytes < 0 or self.mtp_weight < 0:
@@ -211,6 +231,12 @@ class HNet3Config:
             raise ValueError("nextlat weights must be non-negative")
         if self.nextlat_weight > 0 and len(self.stages) > 1:
             raise ValueError("nextlat_weight > 0 is currently supported only for 1-stage models")
+        if self.voi_weight < 0 or not 0.0 < self.voi_quantile < 1.0 or self.voi_tau_cap < 0.0:
+            raise ValueError(f"invalid VoI config: voi_weight={self.voi_weight}, voi_quantile={self.voi_quantile}, voi_tau_cap={self.voi_tau_cap}")
+        if self.voi_weight > 0 and self.nextlat_weight <= 0:
+            raise ValueError("voi_weight > 0 requires nextlat_weight > 0 (reuses anchored nextlat_head)")
+        if self.pkm_n_sub < 0:
+            raise ValueError(f"pkm_n_sub must be >= 0, got {self.pkm_n_sub}")
         if not self.stages:
             raise ValueError("hnet3 needs at least one chunking stage")
         if self.logit_cap <= 0:
@@ -661,9 +687,14 @@ def raw_ngram_hashes(x: Tensor, max_order: int) -> Tensor:
 
 
 def _lookup_bag_sum(ids_flat: Tensor, weight: Tensor) -> Tensor:
-    """Fused multi-order embedding lookup + sum via ``F.embedding_bag`` (avoids
-    materializing ``K`` full ``(B, T, D)`` intermediate tensors)."""
-    return F.embedding_bag(ids_flat, weight, mode="sum")
+    """Exact fp32 multi-order embedding lookup + sum (replaces ``F.embedding_bag``
+    which was both 0.30 ms/mb slower under ``torch.compile`` on RTX 5090 and the
+    prime suspect for the intermittent post-``f969da7`` eval-only NaNs)."""
+    cols = ids_flat.unbind(-1)
+    out = F.embedding(cols[0], weight).float()
+    for c in cols[1:]:
+        out = out + F.embedding(c, weight).float()
+    return out.type_as(weight)
 
 
 class EngramByteEmbed(nn.Module):
@@ -1038,12 +1069,18 @@ def deadband_compression_loss(
     deadband: float,
     mode: str = "deadband",
     rate_lambda: float = 0.0,
+    progress: float = 0.0,
+    rd_warmup_frac: float = 0.05,
+    rd_ramp_frac: float = 0.10,
 ) -> Tensor:
     """Compression budget objective:
     - ``deadband``: HiT-inspired batch-wide equality budget with a zero-grad
       deadband around ``rho = 1 / target``.
-    - ``lagrangian``: pure Rate-Distortion (``rate_lambda * E[p]``), NO target N:
-      cuts fire iff the extra trunk step saves more than ``rate_lambda`` nats.
+    - ``lagrangian``: pure Rate-Distortion (``rate_lambda * E[p]``), NO target N.
+    - ``rd_ramp``: continuation/homotopy RD: lambda=0 during ``rd_warmup_frac``,
+      linear ramp to ``rate_lambda`` over ``rd_ramp_frac``, then pure RD forever.
+    - ``rd_after_warmup``: deadband only during ``rd_warmup_frac`` (prevents
+      step-0 trunk starvation), then switches permanently to pure ``rate_lambda * E[p]``.
     - ``cap``: inequality-constrained budget: zero gradient whenever the batch
       hard rate is at or below ``1 / target``, restoring upward only when over.
     """
@@ -1051,6 +1088,20 @@ def deadband_compression_loss(
     f_s = torch.where(valid, p, p.new_zeros(())).sum().float() / n
     if mode == "lagrangian":
         return rate_lambda * f_s
+    if mode == "rd_ramp":
+        if progress < rd_warmup_frac:
+            return p.new_zeros((), dtype=torch.float32)
+        if rd_ramp_frac > 0:
+            scale = min(1.0, (progress - rd_warmup_frac) / rd_ramp_frac)
+        else:
+            scale = 1.0
+        return (rate_lambda * scale) * f_s
+    if mode == "rd_after_warmup" and progress >= rd_warmup_frac:
+        if rd_ramp_frac > 0:
+            scale = min(1.0, (progress - rd_warmup_frac) / rd_ramp_frac)
+        else:
+            scale = 1.0
+        return (rate_lambda * scale) * f_s
     rho = 1.0 / target
     f_h = ((p.detach() > 0.5) & valid).sum().float() / n
     diff = f_h - rho
@@ -1230,6 +1281,13 @@ class HNet3(nn.Module):
             else None
         )
         self.nextlat_head = Linear(config.main.dim, BYTE_VOCAB, bias=False) if config.nextlat_weight > 0 else None
+        # Content-addressed associative memory on main trunk z_k (e.g. 256^2 = 65,536 learned slots)
+        self.pkm = (
+            ProductKeyMemory(config.main.dim, config.pkm_n_sub, config.pkm_key_dim, config.pkm_val_dim, config.pkm_top_k)
+            if config.pkm_n_sub > 0
+            else None
+        )
+        self.register_buffer("voi_tau", torch.zeros(()), persistent=config.voi_weight > 0)
         self._max_ngram_order = max(config.engram_orders + config.trie_orders, default=0)
         self.powers: dict[int, Tensor] = {}
 
@@ -1292,6 +1350,8 @@ class HNet3(nn.Module):
         self.compiled[("readout",)] = torch.compile(self.readout, dynamic=False)
         if self.chunk_memory is not None:
             self.compiled[("chunk_memory",)] = torch.compile(self.chunk_memory, dynamic=False)
+        if self.pkm is not None:
+            self.compiled[("pkm",)] = torch.compile(self.pkm, dynamic=False)
 
     def graphs_compiled(self) -> int:
         return len(self._graphs)
@@ -1400,6 +1460,7 @@ class HNet3(nn.Module):
         layout: PackedLayout,
         inputs: Tensor,
         valid: Tensor,
+        p_flat: Tensor | None = None,
     ) -> Tensor:
         """Training-only Chunk-Level NextLat loss (0 inference FLOPs, 257-way KL):
 
@@ -1454,12 +1515,41 @@ class HNet3(nn.Module):
                 same_next = torch.zeros_like(same_doc)
                 same_next[:-1] = layout.valid_slot[1:-1] & layout.valid_slot[2:] & (layout.chunk_doc_id[1:-1] == layout.chunk_doc_id[2:])
                 has_next = has_next & same_next
+            else:
+                has_next = torch.zeros_like(same_doc)
+            has_next = has_next & same_doc
             tgt_b = torch.where(has_next, tgt_b, tgt_b.new_full((), -100))
         ce_loss = F.cross_entropy(logits_t_raw, tgt_b, ignore_index=-100)
         if not torch.isfinite(ce_loss):
             ce_loss = z_inner.new_zeros((), dtype=torch.float32)
 
-        return self.config.nextlat_cos_weight * cos_loss + self.config.nextlat_kl_weight * kl_loss + ce_loss
+        total = self.config.nextlat_weight * (
+            self.config.nextlat_cos_weight * cos_loss + self.config.nextlat_kl_weight * kl_loss + ce_loss
+        )
+
+        # 4. Counterfactual Value-of-Information (VoI) routing:
+        #    voi = NLL(next_byte_0 | z_k) - NLL(next_byte_0 | z_{k+1})
+        #    Normalized per VALID BYTE (exact nats/byte units; eliminates N_bar runaway!).
+        #    Tau is capped at voi_tau_cap (prevents moving-quantile ratchet; zero tax on
+        #    any chunk delivering >= voi_tau_cap nats; zero collapse at step 0 since tau=0).
+        if self.config.voi_weight > 0 and p_flat is not None and bool(has_next.any()):
+            with torch.no_grad():
+                logits_skip = softcap(self.nextlat_head(z_k.detach()).float())
+                nll_skip = F.cross_entropy(logits_skip, tgt_b, reduction="none", ignore_index=-100)
+                nll_upd = F.cross_entropy(logits_t_raw.detach(), tgt_b, reduction="none", ignore_index=-100)
+                voi = nll_skip - nll_upd
+                valid_voi = has_next & torch.isfinite(voi)
+                if bool(valid_voi.any()):
+                    q_val = torch.quantile(voi[valid_voi].float(), self.config.voi_quantile)
+                    if bool(torch.isfinite(q_val)):
+                        self.voi_tau.lerp_(q_val.to(self.voi_tau.dtype), 0.005)
+                tau = self.voi_tau.float().clamp(0.0, self.config.voi_tau_cap)
+                waste = F.relu(tau - voi) * valid_voi.float()
+            p_upd = p_flat[layout.end_pos[1:]]
+            voi_loss = (waste * p_upd.float()).sum() / valid.float().sum().clamp(min=1.0)
+            total = total + self.config.voi_weight * voi_loss
+
+        return total
 
     def _run_stage(
         self,
@@ -1506,13 +1596,20 @@ class HNet3(nn.Module):
                 logits = logits + self._entropy_prior_cur * stage.entropy_head.prior_zscore(h)
         p = torch.sigmoid(logits)
 
-        # Compression budget loss (deadband / lagrangian / inequality cap)
+        # Compression budget loss (deadband / lagrangian / homotopy RD / cap)
         target_s = self.effective_target(s)
         comp = deadband_compression_loss(
             p, valid, target_s, self.config.ratio_deadband,
             mode=self.config.ratio_mode, rate_lambda=self.config.rate_lambda,
+            progress=self._train_progress,
+            rd_warmup_frac=self.config.rd_warmup_frac,
+            rd_ramp_frac=self.config.rd_ramp_frac,
         )
-        aux = aux + (comp if self.config.ratio_mode == "lagrangian" else self.config.ratio_weight * comp)
+        pure_rd = (
+            self.config.ratio_mode in ("lagrangian", "rd_ramp")
+            or (self.config.ratio_mode == "rd_after_warmup" and self._train_progress >= self.config.rd_warmup_frac)
+        )
+        aux = aux + (comp if pure_rd else self.config.ratio_weight * comp)
 
         # Diagnostic override (random boundary counterfactual)
         if boundaries is not None and s == 0:
@@ -1607,10 +1704,12 @@ class HNet3(nn.Module):
                 layout.pos_in_doc,
                 layout.cu_seqlens_i32,
             )
+            if self.pkm is not None and s == 0 and not ablate_global:
+                z_inner = self.part(("pkm",), layout.capacity, self.pkm)(z_inner, layout.valid_slot)
             if self.training and self.mtp_heads is not None and self.config.mtp_weight > 0 and s == 0 and not ablate_global:
                 aux = aux + self.config.mtp_weight * self._next_chunk_mtp_loss(z_inner, layout, inputs, valid)
             if self.training and self.nextlat_dyn is not None and self.config.nextlat_weight > 0 and s == 0 and not ablate_global:
-                aux = aux + self.config.nextlat_weight * self._chunk_nextlat_loss(z_inner, lifted, layout, inputs, valid)
+                aux = aux + self._chunk_nextlat_loss(z_inner, lifted, layout, inputs, valid, p_flat=p.flatten())
 
         if ablate_global and s == 0:
             z_inner = torch.zeros_like(z_inner)
@@ -1784,7 +1883,10 @@ class HNet3(nn.Module):
                 lifted_b = stage.lift(pooled_h[b_idx : b_idx + 1].unsqueeze(0))  # (1, 1, dm)
                 chunk_hist[b_idx].append(lifted_b)
                 seq_b = torch.cat(chunk_hist[b_idx], dim=1)  # (1, k, dm)
-                z_b = self.main(seq_b)[0, -1].float()
+                z_seq = self.main(seq_b)
+                if self.pkm is not None:
+                    z_seq = self.pkm(z_seq)
+                z_b = z_seq[0, -1].float()
                 pb = torch.sigmoid(stage.ema_gate(ht[b_idx : b_idx + 1]).float()).squeeze() if stage.ema_gate is not None else pt[b_idx]
                 z_bar[b_idx] = pb * z_b + (1.0 - pb) * z_bar[b_idx]
             routed_steps.append(stage.route_norm(z_bar.type_as(ht)))
@@ -1829,6 +1931,10 @@ class HNet3(nn.Module):
         avg_main_len = self.last_trace[-1].capacity / max(B, 1)
         main = self.flop_costs["main"] + self.slot_flop_costs["main"] * avg_main_len
         stats["flops_per_byte"] = self.last_trace[0].p.new_tensor(float(flops + executed * main))
+        if self.config.voi_weight > 0:
+            stats["voi_tau"] = self.voi_tau.detach().float()
+        if self.pkm is not None:
+            stats["pkm_gain_rms"] = self.pkm.gain.detach().float().square().mean().sqrt()
         return stats
 
     @cached_property
@@ -1867,6 +1973,10 @@ class HNet3(nn.Module):
         costs["main"] = stack_cost(self.main)
         if self.chunk_memory is not None and self.chunk_memory.proj is not None:
             costs["main"] += 6 * self.chunk_memory.proj.weight.numel()
+        if self.pkm is not None:
+            pkm_lin = self.pkm.q_proj.weight.numel() + self.pkm.val_proj.weight.numel()
+            pkm_keys = 12 * self.pkm.n_sub * self.pkm.key_dim
+            costs["main"] += 6 * pkm_lin + pkm_keys
         keys = [f"stage{s}" for s in range(1, len(self.stages))] + ["main"]
         for key, stage in zip(keys, self.stages):
             costs[key] += 6 * stage.lift.proj.weight.numel()
@@ -1911,6 +2021,9 @@ def initialize(model: HNet3, seed: int) -> None:
                 m.weight.normal_(mean=0.0, std=0.02)
     if model.nextlat_head is not None:
         zero_init(model.nextlat_head)
+    if model.pkm is not None:
+        model.pkm.reset_parameters(normal_init)
+    model.voi_tau.zero_()
     if model.trie_readout is not None:
         model.trie_readout.prefix_embed.weight.normal_()
         if model.trie_readout.prefix_proj is not None:
@@ -1972,6 +2085,8 @@ def lookup_tables(model: HNet3) -> list[nn.Parameter]:
         tables.append(model.chunk_trie.prefix_out.weight)
         if model.chunk_trie.prev_out is not None:
             tables.append(model.chunk_trie.prev_out.weight)
+    if model.pkm is not None:
+        tables.append(model.pkm.values.weight)
     return tables
 
 

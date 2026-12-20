@@ -378,3 +378,56 @@ def test_fa4_varlen_matches_flex_and_benchmarks_v3():
         print(f"V3_BENCH {name}: {ms:.1f} ms/mb, est {ms*18:.0f} ms/step, peak={peak:.2f} GiB")
         del model
         torch.cuda.empty_cache()
+
+
+def test_v4_pkm_voi_cuda_bf16():
+    for name in ("g1_hybrid_pkm", "g1_hybrid_pkm_nl06", "g1_hybrid_v4_voi"):
+        cfg = dataclasses.replace(VARIANTS[name], seq_len=1024)
+        model = _live_gpu_model(cfg)
+        with torch.no_grad():
+            model.pkm.gain.fill_(0.2)
+        x = torch.randint(0, 256, (2, 1024), device="cuda")
+        y = torch.roll(x, -1, 1)
+        model.train()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            nll, aux = model(x, y)
+        (nll.mean() + aux.mean()).backward()
+        assert torch.isfinite(nll).all() and torch.isfinite(aux).all()
+        g = model.pkm.values.weight.grad
+        assert g is not None and torch.isfinite(g).all() and g.abs().sum() > 0
+        assert model.pkm.keys_0.grad is not None and torch.isfinite(model.pkm.keys_0.grad).all()
+        del model
+        torch.cuda.empty_cache()
+
+
+def test_eval_scale_segment_reset_ema_and_compiled_lookup_finite():
+    from pretraining.hnet3.scan import segment_reset_ema
+
+    # Large-M segment_reset_ema stress check (eval packed capacity up to ~32k).
+    torch.manual_seed(0)
+    M, D = 32768, 512
+    z = torch.randn(1, M, D, device="cuda", dtype=torch.bfloat16)
+    w = torch.sigmoid(torch.randn(1, M, 1, device="cuda", dtype=torch.bfloat16))
+    starts = torch.rand(1, M, device="cuda") < 0.02
+    starts[0, 0] = True
+    sv = torch.zeros(D, device="cuda", dtype=torch.bfloat16)
+    for _ in range(5):
+        out = segment_reset_ema(z, w, starts, sv)
+        assert torch.isfinite(out).all()
+
+    # Compiled embed + readout finiteness check (guards F.embedding_bag removal).
+    cfg = dataclasses.replace(VARIANTS["g1_hybrid_v2"], seq_len=4096)
+    model = _live_gpu_model(cfg)
+    model.eval()
+    model.compile_parts()
+    x = torch.randint(0, 256, (2, 4096), device="cuda")
+    x[:, 512] = 256  # include EOT doc boundary
+    y = torch.roll(x, -1, 1)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        h = model.part(("embed",), 4096, model.embed)(x, None)
+        assert torch.isfinite(h).all()
+        for _ in range(3):
+            out = model.part(("readout",), 4096, model.readout)(h, y, h, x)
+            assert torch.isfinite(out).all()
+    del model
+    torch.cuda.empty_cache()

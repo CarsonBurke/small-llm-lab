@@ -131,6 +131,27 @@ def test_deadband_compression_loss_is_zero_inside_band_and_restoring_outside():
     loss_cap_hi.backward()
     assert (p_cap_hi.grad > 0).all()
 
+    # Homotopy RD: zero during warmup, ramped during ramp, full lambda after.
+    p_h = torch.tensor([[0.2, 0.8]], requires_grad=True)
+    assert deadband_compression_loss(p_h, torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_ramp", rate_lambda=0.10, progress=0.02, rd_warmup_frac=0.05, rd_ramp_frac=0.10).item() == 0.0
+    l_mid = deadband_compression_loss(p_h, torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_ramp", rate_lambda=0.10, progress=0.10, rd_warmup_frac=0.05, rd_ramp_frac=0.10)
+    l_mid.backward()
+    torch.testing.assert_close(p_h.grad, torch.full_like(p_h, 0.025))  # 0.5 * 0.10 / 2
+    p_h2 = torch.tensor([[0.2, 0.8]], requires_grad=True)
+    l_full = deadband_compression_loss(p_h2, torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_after_warmup", rate_lambda=0.10, progress=0.50, rd_warmup_frac=0.15, rd_ramp_frac=0.10)
+    l_full.backward()
+    torch.testing.assert_close(p_h2.grad, torch.full_like(p_h2, 0.05))  # 1.0 * 0.10 / 2
+    # rd_after_warmup: uses deadband during warmup, 0 at exact switch boundary, linear ramp after.
+    p_w = torch.tensor([[0.9, 0.9]], requires_grad=True)
+    l_pre = deadband_compression_loss(p_w, torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_after_warmup", rate_lambda=0.10, progress=0.14, rd_warmup_frac=0.15, rd_ramp_frac=0.10)
+    l_pre.backward()
+    assert (p_w.grad > 0).all()  # deadband pushes hard rate 1.0 down toward 0.25
+    assert deadband_compression_loss(p_w.detach(), torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_after_warmup", rate_lambda=0.10, progress=0.15, rd_warmup_frac=0.15, rd_ramp_frac=0.10).item() == 0.0
+    p_m = torch.tensor([[0.2, 0.8]], requires_grad=True)
+    l_mr = deadband_compression_loss(p_m, torch.ones(1, 2, dtype=torch.bool), 4.0, 0.015, mode="rd_after_warmup", rate_lambda=0.10, progress=0.20, rd_warmup_frac=0.15, rd_ramp_frac=0.10)
+    l_mr.backward()
+    torch.testing.assert_close(p_m.grad, torch.full_like(p_m, 0.025))  # 0.5 * 0.10 / 2
+
 
 def test_packed_ema_matches_reference_and_resets_across_segments():
     torch.manual_seed(0)
@@ -305,6 +326,52 @@ def test_chunk_nextlat_trains_dynamics_and_skips_at_eval_and_is_causal():
     torch.testing.assert_close(other[:, :24], base[:, :24], atol=1e-5, rtol=1e-5)
 
 
+def test_pkm_and_counterfactual_voi_routing():
+    torch.manual_seed(0)
+    cfg = _small_attn_config(
+        pkm_n_sub=16,
+        pkm_key_dim=16,
+        pkm_val_dim=32,
+        pkm_top_k=4,
+        nextlat_weight=0.06,
+        nextlat_proj_factor=0.5,
+        voi_weight=0.30,
+        voi_quantile=0.50,
+        ratio_mode="lagrangian",
+        rate_lambda=0.0,
+        ratio_weight=0.0,
+    )
+    model = _live_model(cfg)
+    with torch.no_grad():
+        model.pkm.gain.fill_(0.3)
+    x = torch.randint(0, 256, (2, 48))
+    y = torch.roll(x, -1, 1)
+    model.train()
+    nll, aux = model(x, y)
+    assert torch.isfinite(nll).all() and torch.isfinite(aux).all()
+    (nll.mean() + aux.mean()).backward()
+    assert model.pkm.values.weight.grad is not None and model.pkm.values.weight.grad.abs().sum() > 0
+    assert model.pkm.keys_0.grad is not None and model.pkm.keys_0.grad.abs().sum() > 0
+    assert model.stages[0].router.out.weight.grad is not None
+    # Eval must skip VoI & NextLat completely (0 aux loss) and remain strictly causal!
+    model.eval()
+    base, aux_ev = model(x, y)
+    assert aux_ev.abs().max().item() == 0.0
+    x2 = x.clone()
+    x2[:, 24:] = torch.randint(0, 256, x2[:, 24:].shape)
+    other, _ = model(x2, y)
+    torch.testing.assert_close(other[:, :24], base[:, :24], atol=1e-5, rtol=1e-5)
+    # Invalid config guard: VoI requires nextlat_weight > 0.
+    with pytest.raises(ValueError, match="nextlat_weight"):
+        _small_attn_config(voi_weight=0.30, nextlat_weight=0.0)
+    # router_gradient_shares includes VoI gradient share cleanly.
+    from pretraining.hnet3.family import router_gradient_shares
+    with torch.no_grad():
+        model.voi_tau.fill_(0.2)
+    shares = router_gradient_shares(model, x, y)
+    assert shares["router_grad_comp_share"] >= 0.0 and torch.isfinite(torch.tensor(shares["router_grad_comp_share"]))
+
+
 def test_step_batch_matches_full_forward_exactly():
     torch.manual_seed(1)
     model = _live_model(_small_attn_config(engram_orders=(), trie_orders=()))
@@ -370,6 +437,7 @@ def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
         chunk_mem_bits=min(src.chunk_mem_bits, 6),
         chunk_trie_bits=min(src.chunk_trie_bits, 6),
         prev_chunk_bits=min(src.prev_chunk_bits, 6),
+        pkm_n_sub=min(src.pkm_n_sub, 16),
     )
     model = build_model(cfg)
     initialize(model, 0)

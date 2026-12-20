@@ -14,9 +14,12 @@ from torch import Tensor, nn
 from pretraining.engine import data as hdata
 from pretraining.engine.bytes import BYTE_CLASSES, CONTEXT_BINS, byte_classes, render_patches
 from pretraining.engine.family import DataPlan, Partition
+from pretraining.engine.layers import softcap
 from pretraining.hnet.context import chunk_probe, router_context
 from pretraining.hnet.family import boundary_behaviour, random_ends_at
 from pretraining.hnet3.model import (
+    BYTE_EOT,
+    BYTE_VOCAB,
     HNet3,
     HNet3Config,
     build_model,
@@ -97,8 +100,15 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             comp_raw = deadband_compression_loss(
                 p_comp, valid, stage.config.target, model.config.ratio_deadband,
                 mode=model.config.ratio_mode, rate_lambda=model.config.rate_lambda,
+                progress=model._train_progress,
+                rd_warmup_frac=model.config.rd_warmup_frac,
+                rd_ramp_frac=model.config.rd_ramp_frac,
             )
-            comp = (comp_raw if model.config.ratio_mode == "lagrangian" else model.config.ratio_weight * comp_raw) * valid.float().sum()
+            pure_rd = (
+                model.config.ratio_mode in ("lagrangian", "rd_ramp")
+                or (model.config.ratio_mode == "rd_after_warmup" and model._train_progress >= model.config.rd_warmup_frac)
+            )
+            comp = (comp_raw if pure_rd else model.config.ratio_weight * comp_raw) * valid.float().sum()
             ends = (p.detach() > 0.5) & ((p.detach() > 0.5).long().cumsum(1) <= model.stage_slots(0, T))
             pooled = stage.pool(h, p_pool, doc_starts)
             layout = pack_chunks(ends, doc_starts, B * model.stage_slots(0, T))
@@ -128,6 +138,8 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
                     lifted, None, mg, layout.cu_seqlens, layout.cu_seqlens_cpu, layout.pos_in_doc,
                     layout.cu_seqlens_i32,
                 )
+                if model.pkm is not None:
+                    z_inner = model.pkm(z_inner, layout.valid_slot)
             else:
                 z_inner, _, _ = model._run_stage(
                     1, lifted, layout.valid_slot.unsqueeze(0), layout.is_seg_start.unsqueeze(0),
@@ -147,6 +159,26 @@ def router_gradient_shares(model: HNet3, inputs: Tensor, targets: Tensor) -> dic
             dp_ema = torch.zeros_like(dp_pool)
         else:
             dp_pool, dp_ema = torch.autograd.grad(nll, (p_pool, p_ema), retain_graph=True)
+        if model.config.voi_weight > 0 and model.nextlat_head is not None and layout.capacity >= 3:
+            with torch.no_grad():
+                flat_in = inputs.flatten()
+                flat_v = valid.flatten()
+                BL = flat_in.numel()
+                pos = layout.end_pos[1:] + 1
+                same_doc = layout.valid_slot[:-1] & layout.valid_slot[1:] & (layout.chunk_doc_id[:-1] == layout.chunk_doc_id[1:])
+                same_next = torch.zeros_like(same_doc)
+                same_next[:-1] = layout.valid_slot[1:-1] & layout.valid_slot[2:] & (layout.chunk_doc_id[1:-1] == layout.chunk_doc_id[2:])
+                tgt_b = flat_in[pos.clamp(max=BL - 1)]
+                has_next = (pos < BL) & flat_v[layout.end_pos[1:].clamp(max=BL - 1)] & (tgt_b != BYTE_EOT) & (tgt_b >= 0) & (tgt_b < BYTE_VOCAB) & same_doc & same_next
+                tgt_b = torch.where(has_next, tgt_b, tgt_b.new_full((), -100))
+                z_k = z_inner[0, :-1].detach()
+                z_kp1 = z_inner[0, 1:].detach()
+                nll_skip = F.cross_entropy(softcap(model.nextlat_head(z_k).float()), tgt_b, reduction="none", ignore_index=-100)
+                nll_upd = F.cross_entropy(softcap(model.nextlat_head(z_kp1).float()), tgt_b, reduction="none", ignore_index=-100)
+                voi = nll_skip - nll_upd
+                tau = model.voi_tau.float().clamp(0.0, model.config.voi_tau_cap)
+                waste = F.relu(tau - voi) * (has_next & torch.isfinite(voi)).float()
+            comp = comp + model.config.voi_weight * (waste * p_comp.flatten()[layout.end_pos[1:]].float()).sum()
         dp_comp, = torch.autograd.grad(comp, (p_comp,), retain_graph=True)
 
         g_pool = flat_grad((p * dp_pool.detach()).sum())
@@ -208,6 +240,14 @@ def evaluate_panel(compiled, panel: hdata.EvalSet, microbatch: int, diagnostics:
             nll, _ = compiled(inputs, targets, **kwargs)
         valid = targets >= 0
         nll = torch.where(valid, nll.double(), 0.0)
+        if not bool(torch.isfinite(nll).all()):
+            tr = model.last_trace[0] if model.last_trace else None
+            print(
+                f"EVAL_NAN panel={panel.name} start={start} rows={rows} "
+                f"cap={tr.capacity if tr else None} chunks={tr.total_chunks if tr else None} "
+                f"n_nan={(~torch.isfinite(nll)).sum().item()} n_valid={valid.sum().item()}",
+                flush=True,
+            )
         total += nll.sum()
         for s, trace in enumerate(model.last_trace):
             elements[s] += trace.valid.sum()
@@ -307,7 +347,7 @@ class HNet3Family:
         def lr_scale(name: str) -> float:
             if name.startswith("stages."):
                 return scales[int(name.split(".")[1])]
-            if name.startswith("main."):
+            if name.startswith(("main.", "pkm.", "chunk_memory.", "nextlat_")):
                 return scales[-1]
             return scales[0]
 
