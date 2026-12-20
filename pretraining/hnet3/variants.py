@@ -371,6 +371,9 @@ _V5_VOI_BASE = replace(
     voi_probe_every=2,
     voi_warmup_frac=0.15,
 )
+G1_HYBRID_PKM_V5_VOI_003 = replace(_V5_VOI_BASE, voi_lambda=0.03)
+G1_HYBRID_PKM_V5_VOI_010 = replace(_V5_VOI_BASE, voi_lambda=0.10)
+G1_HYBRID_PKM_V5_VOI_020 = replace(_V5_VOI_BASE, voi_lambda=0.20)
 G1_HYBRID_PKM_V5_VOI_05 = replace(_V5_VOI_BASE, voi_lambda=0.50)
 G1_HYBRID_PKM_V5_VOI_10 = replace(_V5_VOI_BASE, voi_lambda=1.00)
 
@@ -402,6 +405,9 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_v4_voi": G1_HYBRID_V4_VOI,
     "g1_hybrid_pkm_rd_l03": G1_HYBRID_PKM_RD_L03,
     "g1_hybrid_pkm_3way_rd_l03": G1_HYBRID_PKM_3WAY_RD_L03,
+    "g1_hybrid_pkm_v5_voi_003": G1_HYBRID_PKM_V5_VOI_003,
+    "g1_hybrid_pkm_v5_voi_010": G1_HYBRID_PKM_V5_VOI_010,
+    "g1_hybrid_pkm_v5_voi_020": G1_HYBRID_PKM_V5_VOI_020,
     "g1_hybrid_pkm_v5_voi_05": G1_HYBRID_PKM_V5_VOI_05,
     "g1_hybrid_pkm_v5_voi_10": G1_HYBRID_PKM_V5_VOI_10,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
