@@ -35,6 +35,8 @@ class ProductKeyMemory(nn.Module):
         val_dim: int = 128,
         top_k: int = 8,
         n_heads: int = 1,
+        values_fp32: bool = False,
+        logit_out: int = 0,
     ):
         super().__init__()
         if n_sub < 2 or key_dim < 2 or val_dim < 2 or top_k < 1 or n_heads < 1:
@@ -54,6 +56,9 @@ class ProductKeyMemory(nn.Module):
         self.head_val_dim = val_dim // n_heads
         self.slots_per_head = n_sub * n_sub
         self.n_slots = n_heads * self.slots_per_head
+        self.values_fp32 = values_fp32
+        self.logit_out = logit_out
+        out_dim = logit_out if logit_out > 0 else dim
 
         # Per-head half-queries produce additive scores over each head's n_sub x n_sub product.
         self.q_proj = Linear(dim, n_heads * 2 * key_dim, bias=False)
@@ -61,10 +66,11 @@ class ProductKeyMemory(nn.Module):
         # and exact shape matches legacy n_heads=1 checkpoints for strict=True compat.
         self.keys_0 = nn.Parameter(torch.empty(n_heads * n_sub, key_dim))
         self.keys_1 = nn.Parameter(torch.empty(n_heads * n_sub, key_dim))
-        # Factored value table (in lookup_tables -> AdamW) + norm-guarded projection (Muon).
-        self.values = nn.Embedding(self.n_slots, self.head_val_dim).bfloat16()
-        self.val_proj = Linear(val_dim, dim, bias=False)
-        self.gain = nn.Parameter(torch.zeros(dim))
+        # Factored value table (fp32 optional for v8 to prevent bf16 ULP rounding stall at decaying LR).
+        emb = nn.Embedding(self.n_slots, self.head_val_dim)
+        self.values = emb.float() if values_fp32 else emb.bfloat16()
+        self.val_proj = Linear(val_dim, out_dim, bias=False)
+        self.gain = nn.Parameter(torch.zeros(out_dim))
 
     def reset_parameters(self, normal_init_fn) -> None:
         normal_init_fn(self.q_proj.weight)
@@ -107,7 +113,12 @@ class ProductKeyMemory(nn.Module):
         retrieved = (vals * weights.unsqueeze(-1)).sum(dim=-2).reshape(B, M, self.val_dim)
         retrieved = norm(retrieved)
         out = self.val_proj(retrieved.type_as(z)).float()
-        delta = (self.gain.float() * out).type_as(z)
+        delta = self.gain.float() * out
+        if self.logit_out > 0:
+            if valid_slot is not None:
+                delta = delta * valid_slot[None, :, None].float() if valid_slot.ndim == 1 else delta * valid_slot.unsqueeze(-1).float()
+            return delta
+        delta = delta.type_as(z)
         if valid_slot is not None:
             delta = delta * valid_slot[None, :, None].type_as(delta) if valid_slot.ndim == 1 else delta * valid_slot.unsqueeze(-1).type_as(delta)
         return z + delta

@@ -63,6 +63,8 @@ LR_MODES = ("uniform", "batch_only")
 ATTN_BACKENDS = ("flex", "fa4")
 RATIO_MODES = ("deadband", "lagrangian", "cap", "rd_ramp", "rd_after_warmup")
 VOI_MODES = ("none", "nextlat", "regress")
+PKM_PLACEMENTS = ("post", "mid", "both")
+PKM_OPT_MODES = ("legacy", "v8")
 CALIBRATION_STATES = 4096
 ROUTER_LOGIT_STD = 1.5
 RECOMPILE_LIMIT = 4096
@@ -227,6 +229,21 @@ class HNet3Config:
     dec_pkm_key_dim: int = 64
     dec_pkm_val_dim: int = 128
     dec_pkm_top_k: int = 8
+    # v8 PKM placement, stability, and direct-logit readout upgrades:
+    # - pkm_placement: "post" (after main.final_norm), "mid" (after main.blocks[mid-1] so k3T1
+    #   attends over retrieved facts!), or "both" (mid_pkm + post pkm).
+    # - pkm_values_fp32: store PKM value tables in fp32 to prevent bf16 ULP rounding stall.
+    # - pkm_opt_mode: "v8" gives PKM values AdamW lr=0.20, wd=0.0 and PKM keys per-head Muon wd=0.0.
+    # - dec_pkm_logit_out: dec_pkm projects directly to BYTE_VOCAB logits pre-softcap (no rank-256 bottleneck).
+    pkm_placement: str = "post"
+    pkm_values_fp32: bool = False
+    pkm_opt_mode: str = "legacy"
+    dec_pkm_logit_out: bool = False
+    # Training-only Chunk-Level InfoNCE loss (0 inference FLOPs): atomic whole-chunk identity
+    # gradient between z_k and stopgrad(lifted[k+1]) with same-hash false-negative masking.
+    chunk_infonce_weight: float = 0.0
+    chunk_infonce_dim: int = 128
+    chunk_infonce_temp: float = 0.1
     # Attention backend for packed variable-length sequences ("flex" or SM120 FA4 "fa4").
     attn_backend: str = "flex"
     # Optimizer LR mode
@@ -277,6 +294,16 @@ class HNet3Config:
             raise ValueError(f"invalid voi_shift_prob={self.voi_shift_prob} or voi_clip={self.voi_clip}")
         if self.pkm_n_sub < 0 or self.pkm_heads < 1 or self.dec_pkm_n_sub < 0 or self.dec_pkm_heads < 1:
             raise ValueError(f"invalid PKM config: pkm_n_sub={self.pkm_n_sub}, pkm_heads={self.pkm_heads}, dec_pkm_n_sub={self.dec_pkm_n_sub}, dec_pkm_heads={self.dec_pkm_heads}")
+        if self.pkm_placement not in PKM_PLACEMENTS:
+            raise ValueError(f"pkm_placement must be one of {PKM_PLACEMENTS}, got {self.pkm_placement!r}")
+        if self.pkm_opt_mode not in PKM_OPT_MODES:
+            raise ValueError(f"pkm_opt_mode must be one of {PKM_OPT_MODES}, got {self.pkm_opt_mode!r}")
+        if self.chunk_infonce_weight < 0.0 or self.chunk_infonce_dim < 2 or self.chunk_infonce_temp <= 0.0:
+            raise ValueError(
+                f"invalid chunk_infonce config: weight={self.chunk_infonce_weight}, dim={self.chunk_infonce_dim}, temp={self.chunk_infonce_temp}"
+            )
+        if self.chunk_infonce_weight > 0.0 and len(self.stages) > 1:
+            raise ValueError("chunk_infonce_weight > 0 is currently supported only for 1-stage models")
         if not self.stages:
             raise ValueError("hnet3 needs at least one chunking stage")
         if self.logit_cap <= 0:
@@ -661,6 +688,24 @@ class Stack(nn.Module):
         for block in self.blocks:
             x = block(x, local_mask, global_mask, cu_seqlens, cu_seqlens_cpu, pos_ids, cu_seqlens_i32)
         return self.final_norm(x)
+
+    def forward_range(
+        self,
+        x: Tensor,
+        local_mask: BlockMask | Tensor | None = None,
+        global_mask: BlockMask | Tensor | None = None,
+        cu_seqlens: Tensor | None = None,
+        cu_seqlens_cpu: Tensor | None = None,
+        pos_ids: Tensor | None = None,
+        cu_seqlens_i32: Tensor | None = None,
+        *,
+        start: int,
+        end: int,
+        apply_final_norm: bool = False,
+    ) -> Tensor:
+        for block in self.blocks[start:end]:
+            x = block(x, local_mask, global_mask, cu_seqlens, cu_seqlens_cpu, pos_ids, cu_seqlens_i32)
+        return self.final_norm(x) if apply_final_norm else x
 
 
 class FiLMDecoder(Stack):
@@ -1324,17 +1369,59 @@ class HNet3(nn.Module):
         )
         self.nextlat_head = Linear(config.main.dim, BYTE_VOCAB, bias=False) if config.nextlat_weight > 0 else None
         # Content-addressed associative memory on main trunk z_k (e.g. 256^2 or 4x128^2 = 65,536 slots)
+        self.mid_pkm = (
+            ProductKeyMemory(
+                config.main.dim,
+                config.pkm_n_sub,
+                config.pkm_key_dim,
+                config.pkm_val_dim,
+                config.pkm_top_k,
+                config.pkm_heads,
+                values_fp32=config.pkm_values_fp32,
+            )
+            if (config.pkm_n_sub > 0 and config.pkm_placement == "both")
+            else None
+        )
         self.pkm = (
-            ProductKeyMemory(config.main.dim, config.pkm_n_sub, config.pkm_key_dim, config.pkm_val_dim, config.pkm_top_k, config.pkm_heads)
+            ProductKeyMemory(
+                config.main.dim,
+                config.pkm_n_sub,
+                config.pkm_key_dim,
+                config.pkm_val_dim,
+                config.pkm_top_k,
+                config.pkm_heads,
+                values_fp32=config.pkm_values_fp32,
+            )
             if config.pkm_n_sub > 0
             else None
         )
         # Optional byte-level Product-Key Memory directly before `self.head` (0 chunking dependence!)
         self.dec_pkm = (
-            ProductKeyMemory(dims[0], config.dec_pkm_n_sub, config.dec_pkm_key_dim, config.dec_pkm_val_dim, config.dec_pkm_top_k, config.dec_pkm_heads)
+            ProductKeyMemory(
+                dims[0],
+                config.dec_pkm_n_sub,
+                config.dec_pkm_key_dim,
+                config.dec_pkm_val_dim,
+                config.dec_pkm_top_k,
+                config.dec_pkm_heads,
+                values_fp32=config.pkm_values_fp32,
+                logit_out=(BYTE_VOCAB if config.dec_pkm_logit_out else 0),
+            )
             if config.dec_pkm_n_sub > 0
             else None
         )
+        # Training-only Chunk-Level InfoNCE heads (0 inference FLOPs!)
+        self.chunk_infonce_q = (
+            Linear(config.main.dim, config.chunk_infonce_dim, bias=False)
+            if config.chunk_infonce_weight > 0.0
+            else None
+        )
+        self.chunk_infonce_k = (
+            Linear(config.main.dim, config.chunk_infonce_dim, bias=False)
+            if config.chunk_infonce_weight > 0.0
+            else None
+        )
+        self._last_infonce_loss: Tensor | None = None
         self.register_buffer("voi_tau", torch.zeros(()), persistent=(config.voi_weight > 0 and config.voi_mode in ("none", "nextlat")))
         # Persisted phase flag so standalone eval/benchmark of a trained voi_mode="regress"
         # checkpoint always uses voi_head > voi_lambda instead of the frozen warmup router.
@@ -1406,6 +1493,20 @@ class HNet3(nn.Module):
             self.compiled[("chunk_memory",)] = torch.compile(self.chunk_memory, dynamic=False)
         if self.pkm is not None:
             self.compiled[("pkm",)] = torch.compile(self.pkm, dynamic=False)
+        if self.mid_pkm is not None:
+            self.compiled[("mid_pkm",)] = torch.compile(self.mid_pkm, dynamic=False)
+        if self.pkm is not None and self.config.pkm_placement in ("mid", "both"):
+            mid = len(self.main.blocks) // 2
+            end = len(self.main.blocks)
+
+            def _main_lo(*args):
+                return self.main.forward_range(*args, start=0, end=mid, apply_final_norm=False)
+
+            def _main_hi(*args):
+                return self.main.forward_range(*args, start=mid, end=end, apply_final_norm=True)
+
+            self.compiled[("main_lo",)] = torch.compile(_main_lo, dynamic=False)
+            self.compiled[("main_hi",)] = torch.compile(_main_hi, dynamic=False)
 
     def graphs_compiled(self) -> int:
         return len(self._graphs)
@@ -1457,15 +1558,59 @@ class HNet3(nn.Module):
         raw_hashes: Tensor | None = None,
         prev_ids: Tensor | None = None,
     ) -> Tensor:
+        dec_pkm_logits: Tensor | None = None
         if self.dec_pkm is not None:
-            out = self.dec_pkm(out)
+            if self.dec_pkm.logit_out > 0:
+                dec_pkm_logits = self.dec_pkm(out)
+            else:
+                out = self.dec_pkm(out)
         logits = self.head(out)
+        if dec_pkm_logits is not None:
+            logits = logits.float() + dec_pkm_logits
         if self.trie_readout is not None and routed_inner is not None and inputs is not None:
             logits = logits + self.trie_readout(routed_inner, inputs, raw_hashes)
         if self.chunk_trie is not None and routed_inner is not None and prefix_ids is not None:
             logits = logits + self.chunk_trie(routed_inner, prefix_ids, prev_ids)
         logits = softcap(logits.float())
         return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none", ignore_index=-100).view_as(targets)
+
+    def _chunk_infonce_loss(
+        self,
+        z_inner: Tensor,
+        lifted: Tensor,
+        layout: PackedLayout,
+        chunk_hashes: Tensor,
+        max_pairs: int = 1024,
+    ) -> Tensor:
+        """Training-only atomic next-chunk InfoNCE loss (0 inference FLOPs).
+
+        Pairs every valid same-document chunk transition ``(k, k+1)`` and asks
+        ``z_inner[0, k]`` to retrieve ``stopgrad(lifted[0, k+1])`` from the
+        batch pool while masking identical-string false negatives via
+        ``chunk_hashes``.
+        """
+        M = layout.capacity
+        if M < 2 or self.chunk_infonce_q is None or self.chunk_infonce_k is None:
+            return z_inner.new_zeros((), dtype=torch.float32)
+        pair_ok = layout.valid_slot[:-1] & layout.valid_slot[1:] & (~layout.is_seg_start[1:])
+        idx = pair_ok.nonzero(as_tuple=False).squeeze(-1)
+        if idx.numel() < 2:
+            return z_inner.new_zeros((), dtype=torch.float32)
+        if idx.numel() > max_pairs:
+            perm = torch.randperm(idx.numel(), device=idx.device)[:max_pairs]
+            idx = idx[perm]
+        q = F.normalize(self.chunk_infonce_q(z_inner[0, idx]).float(), dim=-1, eps=1e-6)
+        k = F.normalize(self.chunk_infonce_k(lifted[0, idx + 1].detach()).float(), dim=-1, eps=1e-6)
+        sim = (q @ k.T) / self.config.chunk_infonce_temp
+        # Mask duplicate chunk strings (same 64-bit hash) so common words aren't false negatives.
+        h = chunk_hashes[idx + 1]
+        same_h = h[:, None] == h[None, :]
+        eye = torch.eye(idx.numel(), dtype=torch.bool, device=sim.device)
+        sim = sim.masked_fill(same_h & (~eye), -1e9)
+        targets = torch.arange(idx.numel(), device=sim.device)
+        loss = F.cross_entropy(sim, targets)
+        self._last_infonce_loss = loss.detach()
+        return loss
 
     def _next_chunk_mtp_loss(
         self,
@@ -1920,12 +2065,19 @@ class HNet3(nn.Module):
         # Optional chunk-anchored lexical word memory (into trunk) & prefix/prev ids (for readout)
         prefix_ids: Tensor | None = None
         prev_ids: Tensor | None = None
-        if s == 0 and (self.chunk_memory is not None or self.chunk_trie is not None):
+        chunk_hashes: Tensor | None = None
+        need_strings = s == 0 and (
+            self.chunk_memory is not None
+            or self.chunk_trie is not None
+            or (self.training and self.chunk_infonce_q is not None)
+        )
+        if need_strings:
             with torch.no_grad():
                 seg_ends = ends | (inputs == BYTE_EOT)
                 strings = block_prefix_hash(inputs, seg_ends, self.powers_for(L, inputs.device))
+                chunk_hashes = strings.flatten()[layout.end_pos]
             if self.chunk_memory is not None:
-                chunk_ids = self.chunk_memory.ids_from_strings(strings.flatten()[layout.end_pos], layout.valid_slot)
+                chunk_ids = self.chunk_memory.ids_from_strings(chunk_hashes, layout.valid_slot)
                 lifted = self.part(("chunk_memory",), layout.capacity, self.chunk_memory)(lifted, chunk_ids)
             if self.chunk_trie is not None:
                 prefix_ids = torch.where(seg_ends, strings.new_zeros(()), hash_bucket(strings, self.chunk_trie.bits))
@@ -1967,7 +2119,7 @@ class HNet3(nn.Module):
                 if (self.main.has_global and not use_fa4)
                 else None
             )
-            z_inner = self.part(("main",), layout.capacity, self.main)(
+            main_args = (
                 lifted,
                 main_local,
                 main_global,
@@ -1976,12 +2128,39 @@ class HNet3(nn.Module):
                 layout.pos_in_doc,
                 layout.cu_seqlens_i32,
             )
-            if self.pkm is not None and s == 0 and not ablate_global:
-                z_inner = self.part(("pkm",), layout.capacity, self.pkm)(z_inner, layout.valid_slot)
+            if self.pkm is not None and self.config.pkm_placement in ("mid", "both") and s == 0 and not ablate_global:
+                mid = len(self.main.blocks) // 2
+                end = len(self.main.blocks)
+                lo_fn = (
+                    self.compiled[("main_lo",)]
+                    if self._compile
+                    else (lambda *a: self.main.forward_range(*a, start=0, end=mid, apply_final_norm=False))
+                )
+                hi_fn = (
+                    self.compiled[("main_hi",)]
+                    if self._compile
+                    else (lambda *a: self.main.forward_range(*a, start=mid, end=end, apply_final_norm=True))
+                )
+                if self._compile:
+                    self._graphs.add(("main_lo", layout.capacity, torch.is_grad_enabled()))
+                    self._graphs.add(("main_hi", layout.capacity, torch.is_grad_enabled()))
+                z_mid = lo_fn(*main_args)
+                mid_mod = self.mid_pkm if self.mid_pkm is not None else self.pkm
+                mid_key = ("mid_pkm",) if self.mid_pkm is not None else ("pkm",)
+                z_mid = self.part(mid_key, layout.capacity, mid_mod)(z_mid, layout.valid_slot)
+                z_inner = hi_fn(z_mid, *main_args[1:])
+                if self.mid_pkm is not None:
+                    z_inner = self.part(("pkm",), layout.capacity, self.pkm)(z_inner, layout.valid_slot)
+            else:
+                z_inner = self.part(("main",), layout.capacity, self.main)(*main_args)
+                if self.pkm is not None and s == 0 and not ablate_global:
+                    z_inner = self.part(("pkm",), layout.capacity, self.pkm)(z_inner, layout.valid_slot)
             if self.training and self.mtp_heads is not None and self.config.mtp_weight > 0 and s == 0 and not ablate_global:
                 aux = aux + self.config.mtp_weight * self._next_chunk_mtp_loss(z_inner, layout, inputs, valid)
             if self.training and self.nextlat_dyn is not None and self.config.nextlat_weight > 0 and s == 0 and not ablate_global:
                 aux = aux + self._chunk_nextlat_loss(z_inner, lifted, layout, inputs, valid, p_flat=p.flatten())
+            if self.training and self.chunk_infonce_q is not None and self.config.chunk_infonce_weight > 0 and s == 0 and not ablate_global and chunk_hashes is not None:
+                aux = aux + self.config.chunk_infonce_weight * self._chunk_infonce_loss(z_inner, lifted, layout, chunk_hashes)
 
         if ablate_global and s == 0:
             z_inner = torch.zeros_like(z_inner)
@@ -2103,9 +2282,15 @@ class HNet3(nn.Module):
             x = self.embed(inputs)
             out, _, readout_ctx = self._run_stage(0, x, torch.ones_like(inputs, dtype=torch.bool), doc_starts, inputs, T, B, False, None)
             routed_inner, prefix_ids, prev_ids, _ = readout_ctx
+            dec_pkm_logits: Tensor | None = None
             if self.dec_pkm is not None:
-                out = self.dec_pkm(out)
+                if self.dec_pkm.logit_out > 0:
+                    dec_pkm_logits = self.dec_pkm(out)
+                else:
+                    out = self.dec_pkm(out)
             logits = self.head(out)
+            if dec_pkm_logits is not None:
+                logits = logits.float() + dec_pkm_logits
             if self.trie_readout is not None and routed_inner is not None:
                 logits = logits + self.trie_readout(routed_inner, inputs)
             if self.chunk_trie is not None and routed_inner is not None and prefix_ids is not None:
@@ -2163,9 +2348,18 @@ class HNet3(nn.Module):
                 lifted_b = stage.lift(pooled_h[b_idx : b_idx + 1].unsqueeze(0))  # (1, 1, dm)
                 chunk_hist[b_idx].append(lifted_b)
                 seq_b = torch.cat(chunk_hist[b_idx], dim=1)  # (1, k, dm)
-                z_seq = self.main(seq_b)
-                if self.pkm is not None:
-                    z_seq = self.pkm(z_seq)
+                if self.pkm is not None and self.config.pkm_placement in ("mid", "both"):
+                    mid = len(self.main.blocks) // 2
+                    end = len(self.main.blocks)
+                    z_seq = self.main.forward_range(seq_b, start=0, end=mid, apply_final_norm=False)
+                    z_seq = (self.mid_pkm if self.mid_pkm is not None else self.pkm)(z_seq)
+                    z_seq = self.main.forward_range(z_seq, start=mid, end=end, apply_final_norm=True)
+                    if self.mid_pkm is not None:
+                        z_seq = self.pkm(z_seq)
+                else:
+                    z_seq = self.main(seq_b)
+                    if self.pkm is not None:
+                        z_seq = self.pkm(z_seq)
                 z_b = z_seq[0, -1].float()
                 pb = torch.sigmoid(stage.ema_gate(ht[b_idx : b_idx + 1]).float()).squeeze() if stage.ema_gate is not None else pt[b_idx]
                 z_bar[b_idx] = pb * z_b + (1.0 - pb) * z_bar[b_idx]
@@ -2175,9 +2369,15 @@ class HNet3(nn.Module):
         routed = torch.stack(routed_steps, dim=1)
         dec_mask = build_window_mask(T, stage.decoder.window, inputs.device)
         out = stage.decoder(h_all + stage.skip_proj(h_all), routed, dec_mask)
+        dec_pkm_logits: Tensor | None = None
         if self.dec_pkm is not None:
-            out = self.dec_pkm(out)
+            if self.dec_pkm.logit_out > 0:
+                dec_pkm_logits = self.dec_pkm(out)
+            else:
+                out = self.dec_pkm(out)
         logits = self.head(out)
+        if dec_pkm_logits is not None:
+            logits = logits.float() + dec_pkm_logits
         if self.trie_readout is not None:
             logits = logits + self.trie_readout(routed, inputs)
         return softcap(logits.float())
@@ -2217,10 +2417,14 @@ class HNet3(nn.Module):
             stats["voi_tau"] = self.voi_tau.detach().float()
         if self.config.voi_mode == "regress" and self._last_voi_stats:
             stats |= self._last_voi_stats
+        if self.mid_pkm is not None:
+            stats["mid_pkm_gain_rms"] = self.mid_pkm.gain.detach().float().square().mean().sqrt()
         if self.pkm is not None:
             stats["pkm_gain_rms"] = self.pkm.gain.detach().float().square().mean().sqrt()
         if self.dec_pkm is not None:
             stats["dec_pkm_gain_rms"] = self.dec_pkm.gain.detach().float().square().mean().sqrt()
+        if self._last_infonce_loss is not None:
+            stats["infonce_loss"] = self._last_infonce_loss
         return stats
 
     @cached_property
@@ -2259,6 +2463,10 @@ class HNet3(nn.Module):
         costs["main"] = stack_cost(self.main)
         if self.chunk_memory is not None and self.chunk_memory.proj is not None:
             costs["main"] += 6 * self.chunk_memory.proj.weight.numel()
+        if self.mid_pkm is not None:
+            mpkm_lin = self.mid_pkm.q_proj.weight.numel() + self.mid_pkm.val_proj.weight.numel()
+            mpkm_keys = 12 * self.mid_pkm.n_heads * self.mid_pkm.n_sub * self.mid_pkm.key_dim
+            costs["main"] += 6 * mpkm_lin + mpkm_keys
         if self.pkm is not None:
             pkm_lin = self.pkm.q_proj.weight.numel() + self.pkm.val_proj.weight.numel()
             pkm_keys = 12 * self.pkm.n_heads * self.pkm.n_sub * self.pkm.key_dim
@@ -2286,6 +2494,26 @@ class HNet3(nn.Module):
         return costs
 
 
+    def optimizer_overrides(self) -> tuple[list[dict], list[tuple[nn.Parameter, int]]]:
+        """Per-parameter optimizer overrides for ``pkm_opt_mode='v8'``:
+        - PKM value tables get AdamW ``lr=0.20, weight_decay=0.0`` (stops high-LR
+          co-adaptation thrashing and idle-slot decay across 65k-131k slots).
+        - PKM keys get per-head Muon (``heads=n_heads``) with ``weight_decay=0.0``
+          (halves step size and stops angular velocity drift on cosine-normalized keys).
+        """
+        if self.config.pkm_opt_mode != "v8":
+            return [], []
+        pkm_vals: list[nn.Parameter] = []
+        pkm_keys: list[tuple[nn.Parameter, int]] = []
+        for mod in (self.mid_pkm, self.pkm, self.dec_pkm):
+            if mod is not None:
+                pkm_vals.append(mod.values.weight)
+                pkm_keys.append((mod.keys_0, mod.n_heads))
+                pkm_keys.append((mod.keys_1, mod.n_heads))
+        adam_specs = [dict(params=pkm_vals, lr=0.20, weight_decay=0.0)] if pkm_vals else []
+        return adam_specs, pkm_keys
+
+
 def build_model(config: HNet3Config) -> HNet3:
     return HNet3(config)
 
@@ -2311,10 +2539,15 @@ def initialize(model: HNet3, seed: int) -> None:
                 m.weight.normal_(mean=0.0, std=0.02)
     if model.nextlat_head is not None:
         zero_init(model.nextlat_head)
+    if model.mid_pkm is not None:
+        model.mid_pkm.reset_parameters(normal_init)
     if model.pkm is not None:
         model.pkm.reset_parameters(normal_init)
     if model.dec_pkm is not None:
         model.dec_pkm.reset_parameters(normal_init)
+    if model.chunk_infonce_q is not None and model.chunk_infonce_k is not None:
+        normal_init(model.chunk_infonce_q.weight)
+        normal_init(model.chunk_infonce_k.weight)
     model.voi_tau.zero_()
     model.voi_active_flag.zero_()
     if model.trie_readout is not None:
@@ -2383,6 +2616,8 @@ def lookup_tables(model: HNet3) -> list[nn.Parameter]:
         tables.append(model.chunk_trie.prefix_out.weight)
         if model.chunk_trie.prev_out is not None:
             tables.append(model.chunk_trie.prev_out.weight)
+    if model.mid_pkm is not None:
+        tables.append(model.mid_pkm.values.weight)
     if model.pkm is not None:
         tables.append(model.pkm.values.weight)
     if model.dec_pkm is not None:
@@ -2392,6 +2627,8 @@ def lookup_tables(model: HNet3) -> list[nn.Parameter]:
 
 def direct_outputs(model: HNet3) -> list[nn.Parameter]:
     outputs = [model.head.weight]
+    if model.dec_pkm is not None and model.dec_pkm.logit_out > 0:
+        outputs.append(model.dec_pkm.val_proj.weight)
     if model.mtp_heads is not None:
         outputs.append(model.mtp_heads.weight)
     if model.nextlat_head is not None:

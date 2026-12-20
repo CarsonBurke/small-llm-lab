@@ -447,6 +447,49 @@ G1_HYBRID_DUALPKM_V6_NOSHIFT_010 = replace(
     voi_spacing=320,
 )
 
+# v8 PKM placement, optimization stability, direct logit readout & hash-bloat reallocation:
+# - Fixes s2000 high-LR gain collapse: fp32 values @ AdamW lr=0.20, wd=0.0; keys @ per-head Muon wd=0.0.
+# - Moves trunk PKM inside main (after block 3: k3T1 -> PKM -> k3T1) so k3/T1 attend over retrieved facts.
+# - dec_pkm projects 512 -> 257 logits directly pre-softcap (+512 params, eliminates rank-256 bottleneck).
+G1_HYBRID_V8_DUALPKM_MID_OPT = replace(
+    G1_HYBRID_DUALPKM,
+    pkm_placement="mid",
+    pkm_values_fp32=True,
+    pkm_opt_mode="v8",
+    dec_pkm_logit_out=True,
+)
+
+G1_HYBRID_V8_DUALPKM_MID_OPT_V6_NOSHIFT_010 = replace(
+    G1_HYBRID_DUALPKM_V6_NOSHIFT_010,
+    pkm_placement="mid",
+    pkm_values_fp32=True,
+    pkm_opt_mode="v8",
+    dec_pkm_logit_out=True,
+)
+
+# Reallocates 17.84M random-hash table params (while INCREASING unique n-grams!) into:
+# - mid_pkm + post pkm (2x content-addressed trunk reasoning hops = 131k trunk slots)
+# - dec_pkm 8x128^2 = 131k byte-level slots with direct 1024 -> 257 logit head
+G1_HYBRID_V8_REALLOC_TRIPKM = replace(
+    G1_HYBRID_V8_DUALPKM_MID_OPT,
+    engram_dim=64,
+    engram_buckets=16_384,  # 5 x 16,384 x 64 + 64x256 = 5.26M (saves 10.47M, 1.33x unique n-grams!)
+    trie_dim=128,
+    trie_order_buckets=(257, 8_192, 16_384, 16_384, 16_384),  # 57,601 x 128 + 128x512 = 7.44M (saves 7.37M, 2x unique!)
+    pkm_placement="both",  # mid_pkm + post pkm (131k trunk slots!)
+    dec_pkm_heads=8,
+    dec_pkm_val_dim=1024,  # 8 x 128^2 = 131k byte-level slots, 128-dim per head!
+)
+
+# Adds train-only Chunk-Level InfoNCE (+0.13M params, 0 inference FLOPs) for atomic whole-chunk
+# identity gradients targeting entity/knowledge recall (basic_capitals / sciq).
+G1_HYBRID_V8_REALLOC_TRIPKM_INFONCE = replace(
+    G1_HYBRID_V8_REALLOC_TRIPKM,
+    chunk_infonce_weight=0.05,
+    chunk_infonce_dim=128,
+    chunk_infonce_temp=0.1,
+)
+
 VARIANTS: dict[str, HNet3Config] = {
     # Gate 1: matched-trunk mechanism isolation (12.5M KDA8 trunk)
     "g1_pure": G1_PURE,
@@ -488,6 +531,10 @@ VARIANTS: dict[str, HNet3Config] = {
     "g1_hybrid_dualpkm": G1_HYBRID_DUALPKM,
     "g1_hybrid_dualpkm_v5_voi_010": G1_HYBRID_DUALPKM_V5_VOI_010,
     "g1_hybrid_dualpkm_v6_noshift_010": G1_HYBRID_DUALPKM_V6_NOSHIFT_010,
+    "g1_hybrid_v8_dualpkm_mid_opt": G1_HYBRID_V8_DUALPKM_MID_OPT,
+    "g1_hybrid_v8_dualpkm_mid_opt_v6_noshift_010": G1_HYBRID_V8_DUALPKM_MID_OPT_V6_NOSHIFT_010,
+    "g1_hybrid_v8_realloc_tripkm": G1_HYBRID_V8_REALLOC_TRIPKM,
+    "g1_hybrid_v8_realloc_tripkm_infonce": G1_HYBRID_V8_REALLOC_TRIPKM_INFONCE,
     "g1_lex_gumbel": replace(G1_LEX, gumbel_tau=0.5),
     "g1_lex_ent": replace(G1_LEX, entropy_prior=1.0),
     "g1_lex_ste": replace(G1_LEX, confidence="ste"),

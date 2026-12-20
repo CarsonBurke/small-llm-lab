@@ -629,3 +629,113 @@ def test_every_variant_builds_initializes_partitions_and_stays_in_budget(name):
     full = build_model(VARIANTS[name])
     full_flops = sum(flops_per_byte(full).values())
     assert full_flops < 72.0e6, f"{name} exceeds GPT-2 71.1M FLOPs/byte: {full_flops/1e6:.2f}M"
+
+
+def test_v8_pkm_mid_both_fp32_opt_logit_out_and_infonce():
+    from pretraining.engine.layers import BYTE_VOCAB
+
+    torch.manual_seed(7)
+    cfg_base = _small_attn_config(
+        main=MainConfig(dim=128, layout="A1A1", kda_heads=1, mlp_hidden=256),
+        stages=(StageConfig(dim=128, encoder="a1", decoder="a1", target=2.0, kda_heads=1, encoder_window=16, decoder_window=16),),
+        seq_len=32,
+        pkm_n_sub=8,
+        pkm_heads=2,
+        pkm_key_dim=8,
+        pkm_val_dim=32,
+        pkm_top_k=4,
+        dec_pkm_n_sub=8,
+        dec_pkm_heads=2,
+        dec_pkm_key_dim=8,
+        dec_pkm_val_dim=32,
+        dec_pkm_top_k=4,
+        pkm_placement="both",
+        pkm_values_fp32=True,
+        pkm_opt_mode="v8",
+        dec_pkm_logit_out=True,
+        chunk_infonce_weight=0.1,
+        chunk_infonce_dim=16,
+        chunk_infonce_temp=0.1,
+    )
+    model = _live_model(cfg_base)
+    assert model.mid_pkm is not None and model.pkm is not None and model.dec_pkm is not None
+    assert model.mid_pkm.values.weight.dtype == torch.float32
+    assert model.pkm.values.weight.dtype == torch.float32
+    assert model.dec_pkm.values.weight.dtype == torch.float32
+    assert model.dec_pkm.logit_out == BYTE_VOCAB
+    assert model.dec_pkm.val_proj.out_features == BYTE_VOCAB
+
+    # Verify v8 optimizer overrides: values -> AdamW lr=0.20, wd=0.0; keys -> per-head Muon wd=0.0.
+    family = HNet3Family()
+    part = family.partition(model, None)
+    assert any(p is model.dec_pkm.val_proj.weight for p in part.head)
+    adam, muon = build_optimizers(model, part.lookup, part.head, OptimizerConfig(), part.lr_scale)
+    val_ids = {id(m.values.weight) for m in (model.mid_pkm, model.pkm, model.dec_pkm)}
+    key_ids = {id(k) for m in (model.mid_pkm, model.pkm, model.dec_pkm) for k in (m.keys_0, m.keys_1)}
+    matched_vals = [g for g in adam.param_groups if any(id(p) in val_ids for p in g["params"])]
+    assert len(matched_vals) == 1
+    assert matched_vals[0]["lr"] == pytest.approx(0.20)
+    assert matched_vals[0]["weight_decay"] == 0.0
+    assert {id(p) for p in matched_vals[0]["params"]} == val_ids
+    matched_keys = [g for g in muon.param_groups if any(id(p) in key_ids for p in g["params"])]
+    assert len(matched_keys) == 1
+    assert matched_keys[0]["weight_decay"] == 0.0
+    assert {id(p) for p in matched_keys[0]["params"]} == key_ids
+    for kid in key_ids:
+        assert muon.heads[kid] == 2
+
+    # Forward + backward + stats + InfoNCE loss + non-zero gain gradients.
+    x = torch.randint(0, 256, (2, 32))
+    y = torch.randint(0, 256, (2, 32))
+    with torch.no_grad():
+        model.mid_pkm.gain.fill_(0.1)
+        model.pkm.gain.fill_(0.1)
+        model.dec_pkm.gain.fill_(0.1)
+    model.train()
+    nll, aux = model(x, y)
+    loss = nll.mean() + aux.mean()
+    loss.backward()
+    stats = model.stats(aux.mean())
+    assert "mid_pkm_gain_rms" in stats and "pkm_gain_rms" in stats and "dec_pkm_gain_rms" in stats
+    assert "infonce_loss" in stats and torch.isfinite(stats["infonce_loss"])
+    for p in (model.mid_pkm.values.weight, model.pkm.values.weight, model.dec_pkm.values.weight,
+              model.chunk_infonce_q.weight, model.chunk_infonce_k.weight):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+    # Check eval parity for "mid" placement too (main_lo -> pkm -> main_hi) and exact identity at gain=0.
+    cfg_mid = dataclasses.replace(cfg_base, pkm_placement="mid", chunk_infonce_weight=0.0)
+    cfg_post = dataclasses.replace(cfg_mid, pkm_placement="post")
+    m_mid = _live_model(cfg_mid)
+    m_post = _live_model(cfg_post)
+    m_post.load_state_dict(m_mid.state_dict(), strict=True)
+    assert m_mid.mid_pkm is None and m_mid.pkm is not None
+    m_mid.eval()
+    m_post.eval()
+    with torch.no_grad():
+        n_mid0, _ = m_mid(x, y)
+        n_post0, _ = m_post(x, y)
+        assert (n_mid0 - n_post0).abs().max().item() == 0.0
+        z_probe = torch.randn(1, 8, cfg_mid.main.dim)
+        z_full = m_mid.main(z_probe)
+        z_split = m_mid.main.forward_range(
+            m_mid.main.forward_range(z_probe, start=0, end=1, apply_final_norm=False),
+            start=1,
+            end=2,
+            apply_final_norm=True,
+        )
+        assert (z_full - z_split).abs().max().item() == 0.0
+        m_mid.pkm.gain.fill_(0.1)
+        m_post.pkm.gain.fill_(0.1)
+        n_mid1, _ = m_mid(x, y)
+        n_post1, _ = m_post(x, y)
+        assert (n_mid1 - n_post1).abs().max().item() > 1e-4
+        m_mid.dec_pkm.gain.fill_(0.1)
+        lg = m_mid.step_batch(x)
+    assert lg.shape == (2, 32, BYTE_VOCAB) and torch.isfinite(lg).all()
+
+    # Check invalid configs rejected.
+    with pytest.raises(ValueError, match="pkm_placement"):
+        _small_attn_config(pkm_placement="bad")
+    with pytest.raises(ValueError, match="pkm_opt_mode"):
+        _small_attn_config(pkm_opt_mode="bad")
+

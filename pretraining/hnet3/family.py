@@ -379,7 +379,7 @@ class HNet3Family:
         def lr_scale(name: str) -> float:
             if name.startswith("stages."):
                 return scales[int(name.split(".")[1])]
-            if name.startswith(("main.", "pkm.", "chunk_memory.", "nextlat_")):
+            if name.startswith(("main.", "pkm.", "mid_pkm.", "chunk_memory.", "nextlat_", "chunk_infonce_")):
                 return scales[-1]
             return scales[0]
 

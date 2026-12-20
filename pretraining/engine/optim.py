@@ -45,13 +45,18 @@ class Muon(torch.optim.Optimizer):
     ``groups`` are ``(params_with_heads, lr)`` pairs, so a family can give its
     stages their own learning rates."""
 
-    def __init__(self, groups: Iterable[tuple[list[tuple[Tensor, int]], float]], weight_decay: float, mu: float):
+    def __init__(self, groups: Iterable[tuple], weight_decay: float, mu: float):
         self.heads: dict[int, int] = {}
         param_groups = []
-        for params_with_heads, lr in groups:
+        for entry in groups:
+            if len(entry) == 2:
+                params_with_heads, lr = entry
+                wd = weight_decay
+            else:
+                params_with_heads, lr, wd = entry
             self.heads |= {id(p): h for p, h in params_with_heads}
             params = sorted((p for p, _ in params_with_heads), key=lambda p: p.size(), reverse=True)
-            param_groups.append(dict(params=params, lr=lr))
+            param_groups.append(dict(params=params, lr=lr, weight_decay=wd))
         super().__init__(param_groups, dict(weight_decay=weight_decay, mu=mu))
 
     @torch.no_grad()
@@ -103,14 +108,30 @@ def build_optimizers(
         elif isinstance(module, (CausalSelfAttention, LocalAttention)):
             per_head += [(l.weight, module.num_heads) for l in (module.q, module.k, module.v)]
     heads = {id(p): h for p, h in per_head}
-    special = {id(p) for p in lookup + head + decay + conv} | set(heads)
+    extra_adam_specs: list[dict] = []
+    extra_muon_nd: list[tuple[nn.Parameter, int]] = []
+    if hasattr(model, "optimizer_overrides"):
+        extra_adam_specs, extra_muon_nd = model.optimizer_overrides()
+    extra_ids = {id(p) for g in extra_adam_specs for p in g["params"]} | {id(p) for p, _ in extra_muon_nd}
+    special = {id(p) for p in lookup + head + decay + conv} | set(heads) | extra_ids
     scales = {id(p): lr_scale(name) if lr_scale else 1.0 for name, p in model.named_parameters()}
 
     def scaled(params: list[nn.Parameter], lr: float, **options) -> list[dict]:
         by_scale: dict[float, list[nn.Parameter]] = {}
         for p in params:
+            if id(p) in extra_ids:
+                continue
             by_scale.setdefault(scales[id(p)], []).append(p)
         return [dict(params=ps, lr=lr * scale, **options) for scale, ps in sorted(by_scale.items())]
+
+    extra_adam_groups: list[dict] = []
+    for spec in extra_adam_specs:
+        opts = {k: v for k, v in spec.items() if k not in ("params", "lr")}
+        by_scale_spec: dict[float, list[nn.Parameter]] = {}
+        for p in spec["params"]:
+            by_scale_spec.setdefault(scales[id(p)], []).append(p)
+        for scale, ps in sorted(by_scale_spec.items()):
+            extra_adam_groups.append(dict(params=ps, lr=spec["lr"] * scale, **opts))
 
     scalars = [p for p in model.parameters() if p.ndim < 2 and id(p) not in special]
     matrices = [p for p in model.parameters() if p.ndim == 2 and id(p) not in special]
@@ -121,6 +142,7 @@ def build_optimizers(
             *scaled(scalars, config.scalar_lr),
             *scaled(conv, config.conv_lr),
             *scaled(decay, config.scalar_lr, weight_decay=0.0),
+            *extra_adam_groups,
         ],
         betas=(0.8, 0.95),
         eps=1e-10,
@@ -128,10 +150,20 @@ def build_optimizers(
         fused=True,
     )
     by_scale: dict[float, list[tuple[Tensor, int]]] = {}
-    for p, h in [(p, 1) for p in matrices] + per_head:
+    for p, h in [(p, 1) for p in matrices] + [(p, h) for p, h in per_head if id(p) not in extra_ids]:
         by_scale.setdefault(scales[id(p)], []).append((p, h))
+    muon_groups: list[tuple] = [
+        (params, config.muon_lr * scale) for scale, params in sorted(by_scale.items())
+    ]
+    if extra_muon_nd:
+        by_scale_nd: dict[float, list[tuple[Tensor, int]]] = {}
+        for p, h in extra_muon_nd:
+            by_scale_nd.setdefault(scales[id(p)], []).append((p, h))
+        muon_groups.extend(
+            (params, config.muon_lr * scale, 0.0) for scale, params in sorted(by_scale_nd.items())
+        )
     muon = Muon(
-        [(params, config.muon_lr * scale) for scale, params in sorted(by_scale.items())],
+        muon_groups,
         weight_decay=config.muon_wd,
         mu=0.85,
     )
